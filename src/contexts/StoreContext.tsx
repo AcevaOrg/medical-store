@@ -69,7 +69,14 @@ import {
   type ExchangeNewItem,
   type ExchangeReturn,
 } from '@/lib/exchange';
-import { cashOfOrder, findOpenShift, openShiftWithOrder, summarizeShift } from '@/lib/shifts';
+import {
+  cashOfOrder,
+  findOpenShift,
+  mergeCloudMovements,
+  mergeCloudShifts,
+  openShiftWithOrder,
+  summarizeShift,
+} from '@/lib/shifts';
 
 /** A tax % kept between 0 and 100; anything that isn't a number counts as 0. */
 const clampTaxRate = (rate: number) => (Number.isFinite(rate) ? Math.min(100, Math.max(0, rate)) : 0);
@@ -299,6 +306,13 @@ export interface SyncStatus {
   lastSyncedAt: string | null;
   /** The database still needs MULTI_PC_SETUP.sql; changes wait on this device until then. */
   needsDbUpdate: boolean;
+  /**
+   * The database works but has no shift tables yet (MULTI_PC_SETUP.sql not run for version 4):
+   * check-in/check-out stays on each PC. Nothing else is held up.
+   */
+  shiftsNeedDbUpdate: boolean;
+  /** Check-in/check-out changes kept on this device until the database has the shift tables. */
+  shiftsWaiting: number;
   /** Receiving other PCs' changes instantly. */
   live: boolean;
 }
@@ -331,6 +345,8 @@ type PendingSyncOperationType =
   | 'product_update'
   | 'product_delete'
   | 'db_writes'
+  /** Check-in/check-out data; held back while the database has no shift tables (see SHIFTS_SCHEMA_VERSION). */
+  | 'shift_writes'
   | 'stock_movement';
 
 interface PendingSyncOperation {
@@ -342,6 +358,14 @@ interface PendingSyncOperation {
   lastError?: string;
   /** Set aside after repeated database (not connection) errors so it can't block the queue. */
   parked?: boolean;
+}
+
+/** An upload of check-in/check-out data, which needs the shift tables (database version 4). */
+function isShiftOp(op: PendingSyncOperation): boolean {
+  if (op.type === 'shift_writes') return true;
+  // An earlier build of this feature queued them as plain db_writes.
+  const writes = op.type === 'db_writes' ? (op.payload as { writes?: DbWrite[] })?.writes : undefined;
+  return !!writes && writes.length > 0 && writes.every((w) => SHIFT_TABLES.includes(w.table));
 }
 
 interface SyncResult {
@@ -622,13 +646,20 @@ const MAX_DATABASE_ERROR_RETRIES = 5;
 // only happens every FULL_REFRESH_WHEN_LIVE_MS as a safety net.
 const BACKGROUND_REFRESH_MS = 60000;
 const FULL_REFRESH_WHEN_LIVE_MS = 10 * 60000;
-// The database version this app needs (see MULTI_PC_SETUP.sql). 4 = check-in/check-out shifts.
-const REQUIRED_SCHEMA_VERSION = 4;
-// Tables whose changes on other PCs are applied here as they happen.
+// The database version this app needs (see MULTI_PC_SETUP.sql); uploads wait until it is there.
+const REQUIRED_SCHEMA_VERSION = 3;
+// Check-in/check-out shifts need version 4, but it is optional: until the database has it, shifts
+// stay on this PC (and upload once it is there) while everything else uploads as usual.
+const SHIFTS_SCHEMA_VERSION = 4;
+const SHIFT_TABLES = ['cash_shifts', 'cash_movements'];
+// How often to look again whether the database has been updated for shifts.
+const SHIFTS_RECHECK_MS = 2 * 60000;
+// Tables whose changes on other PCs are applied here as they happen (plus SHIFT_TABLES once the
+// database has them).
 const LIVE_TABLES = [
   'products', 'orders', 'order_items', 'customers', 'customer_transactions', 'customer_reminders',
   'suppliers', 'supplier_purchases', 'supplier_payment_schedules', 'categories', 'units', 'store_settings',
-  'order_edit_logs', 'cash_shifts', 'cash_movements',
+  'order_edit_logs',
 ];
 
 interface LiveChange {
@@ -692,6 +723,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [isOnline, setIsOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
   const [needsDbUpdate, setNeedsDbUpdate] = useState(false);
+  // Whether the database has the shift tables: unknown until asked, then missing or ready.
+  const [shiftsDb, setShiftsDb] = useState<'unknown' | 'missing' | 'ready'>('unknown');
+  const shiftsReadyRef = useRef(false);
+  const lastShiftsCheckRef = useRef(0);
+  /** Records what the database said its version is (for the shift tables). */
+  const noteServerVersion = useCallback((version: number) => {
+    lastShiftsCheckRef.current = Date.now();
+    const ready = version >= SHIFTS_SCHEMA_VERSION;
+    shiftsReadyRef.current = ready;
+    setShiftsDb(ready ? 'ready' : 'missing');
+  }, []);
+  /** Uploads that wait without blocking the rest: set aside after errors, or shifts the database can't take yet. */
+  const isOnHold = useCallback(
+    (op: PendingSyncOperation) => !!op.parked || (!shiftsReadyRef.current && isShiftOp(op)),
+    []
+  );
   const [isLive, setIsLive] = useState(false);
   const isLiveRef = useRef(false);
   const serverReadyRef = useRef(false);
@@ -1169,7 +1216,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      case 'db_writes': {
+      case 'db_writes':
+      case 'shift_writes': {
         const payload = op.payload as { writes: DbWrite[] };
         // In order: e.g. new bill lines are written before the old ones are removed.
         for (const write of payload.writes) await runDbWrite(write);
@@ -1194,6 +1242,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setNeedsDbUpdate(true);
       return 'needs-update';
     }
+    noteServerVersion(Number(data));
     if (Number(data) < REQUIRED_SCHEMA_VERSION) {
       setNeedsDbUpdate(true);
       return 'needs-update';
@@ -1201,7 +1250,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     serverReadyRef.current = true;
     setNeedsDbUpdate(false);
     return 'ready';
-  }, []);
+  }, [noteServerVersion]);
+
+  /**
+   * Whether the database has the shift tables yet. Asks again at most every SHIFTS_RECHECK_MS (or
+   * straight away with `force`), so running MULTI_PC_SETUP.sql takes effect without a restart.
+   */
+  const checkShiftsReady = useCallback(
+    async (force = false): Promise<boolean> => {
+      if (shiftsReadyRef.current) return true;
+      if (!force && Date.now() - lastShiftsCheckRef.current < SHIFTS_RECHECK_MS) return false;
+      lastShiftsCheckRef.current = Date.now();
+      const { data, error } = await supabase.rpc('pos_schema_version');
+      if (error) return false;
+      noteServerVersion(Number(data));
+      return shiftsReadyRef.current;
+    },
+    [noteServerVersion]
+  );
 
   const processPendingSyncQueue = useCallback((): Promise<SyncResult> => {
     if (!import.meta.env.VITE_SUPABASE_URL) {
@@ -1218,14 +1284,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (processingRef.current) return processingRef.current;
 
     const run = async (): Promise<SyncResult> => {
-      const snapshot = pendingSyncOpsRef.current.filter((op) => !op.parked);
-      if (snapshot.length === 0) return { synced: 0, failed: 0 };
+      if (pendingSyncOpsRef.current.every((op) => isOnHold(op))) return { synced: 0, failed: 0 };
       setIsSyncing(true);
 
       const server = await checkServerReady();
       if (server !== 'ready') {
         scheduleSync(server === 'unreachable' ? 15000 : 60000);
-        return { synced: 0, failed: snapshot.length };
+        return { synced: 0, failed: pendingSyncOpsRef.current.filter((op) => !op.parked).length };
+      }
+      // Shift uploads waiting for the database: see whether it has been updated meanwhile.
+      if (pendingSyncOpsRef.current.some((op) => !op.parked && isShiftOp(op))) await checkShiftsReady();
+
+      // Shifts the database can't take yet are skipped here (they have no links to anything
+      // else), so they never hold up sales, payments or stock.
+      const snapshot = pendingSyncOpsRef.current.filter((op) => !isOnHold(op));
+      if (snapshot.length === 0) {
+        flushLiveBufferRef.current();
+        return { synced: 0, failed: 0 };
       }
 
       const succeeded = new Set<string>();
@@ -1267,12 +1342,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (waited) toast.success(`Back online: ${succeeded.size} saved change${succeeded.size === 1 ? '' : 's'} uploaded to the cloud.`);
       }
 
-      const remaining = pendingSyncOpsRef.current.filter((op) => !op.parked).length;
+      const remaining = pendingSyncOpsRef.current.filter((op) => !isOnHold(op)).length;
       if (remaining > 0) {
         // Retry with a growing delay when blocked; carry straight on with changes queued meanwhile.
         scheduleSync(blockedBy ? Math.min(60000, 5000 * blockedBy.retryCount) : 0);
       } else {
-        // Everything is uploaded: now apply what other PCs changed meanwhile.
+        // Everything is uploaded (shifts on hold aside): now apply what other PCs changed meanwhile.
         flushLiveBufferRef.current();
       }
 
@@ -1285,7 +1360,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     });
     processingRef.current = promise;
     return promise;
-  }, [executePendingSyncOperation, user, updateQueue, scheduleSync, checkServerReady]);
+  }, [executePendingSyncOperation, user, updateQueue, scheduleSync, checkServerReady, checkShiftsReady, isOnHold]);
   processQueueRef.current = processPendingSyncQueue;
 
   // Latest data, so the background refresh can tell whether anything changed on this device meanwhile.
@@ -1325,8 +1400,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (snap.supplierPaymentSchedules && changed(current.supplierPaymentSchedules, snap.supplierPaymentSchedules)) {
       setSupplierPaymentSchedules(snap.supplierPaymentSchedules);
     }
-    if (snap.cashShifts && changed(current.cashShifts, snap.cashShifts)) setCashShifts(snap.cashShifts);
-    if (snap.cashMovements && changed(current.cashMovements, snap.cashMovements)) setCashMovements(snap.cashMovements);
+    // Merged: shifts not uploaded yet (e.g. held until the database has the shift tables) stay.
+    if (snap.cashShifts) {
+      const next = mergeCloudShifts(snap.cashShifts, current.cashShifts);
+      if (changed(current.cashShifts, next)) setCashShifts(next);
+    }
+    if (snap.cashMovements) {
+      const next = mergeCloudMovements(snap.cashMovements, current.cashMovements);
+      if (changed(current.cashMovements, next)) setCashMovements(next);
+    }
     // Bill history is only ever added to, so entries kept only on this PC (saved before the cloud
     // kept them, or still waiting to upload) are merged in rather than dropped, and uploaded once.
     if (snap.orderEditLogs) {
@@ -1358,13 +1440,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const { writesInFlight, lastWriteStartedAt } = getCloudWriteActivity();
     const now = dataRef.current;
     return (
-      pendingSyncOpsRef.current.every((op) => op.parked) &&
+      // Shifts held for the database update don't count: the cloud copy is merged with them.
+      pendingSyncOpsRef.current.every((op) => isOnHold(op)) &&
       !processingRef.current &&
       writesInFlight === 0 &&
       lastWriteStartedAt < startedAt &&
       (Object.keys(before) as Array<keyof typeof before>).every((key) => before[key] === now[key])
     );
-  }, []);
+  }, [isOnHold]);
 
   /** Brings in changes made on other devices, in the background. Returns true if the cloud copy was applied. */
   const refreshFromCloud = useCallback(async (): Promise<boolean> => {
@@ -1442,9 +1525,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       case 'supplier_payment_schedules':
         upsert(setSupplierPaymentSchedules, isDelete ? null : mapSupplierPaymentSchedule(row), true);
         break;
-      case 'cash_shifts':
-        upsert(setCashShifts, isDelete ? null : mapCashShift(row), true);
+      case 'cash_shifts': {
+        const incoming = isDelete ? null : mapCashShift(row);
+        // A shift this PC has closed is never reopened by an older copy.
+        const mine = dataRef.current.cashShifts.find((s) => s.id === id);
+        if (incoming && mine?.closedAt && !incoming.closedAt) break;
+        upsert(setCashShifts, incoming, true);
         break;
+      }
       case 'cash_movements':
         upsert(setCashMovements, isDelete ? null : mapCashMovement(row));
         break;
@@ -1646,14 +1734,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!import.meta.env.VITE_SUPABASE_URL || !user) return;
     const timer = window.setInterval(() => {
-      if (pendingSyncOpsRef.current.some((op) => !op.parked)) {
+      if (pendingSyncOpsRef.current.some((op) => !isOnHold(op))) {
         void processQueueRef.current();
-      } else if (!isLiveRef.current || Date.now() - lastFullRefreshRef.current > FULL_REFRESH_WHEN_LIVE_MS) {
-        void refreshFromCloudRef.current();
+      } else {
+        if (!isLiveRef.current || Date.now() - lastFullRefreshRef.current > FULL_REFRESH_WHEN_LIVE_MS) {
+          void refreshFromCloudRef.current();
+        }
+        // Shifts held for the database update upload as soon as it has been run.
+        if (pendingSyncOpsRef.current.some((op) => !op.parked && isShiftOp(op))) {
+          void checkShiftsReady().then((ready) => ready && void processQueueRef.current());
+        }
       }
     }, BACKGROUND_REFRESH_MS);
     return () => window.clearInterval(timer);
-  }, [user]);
+  }, [user, isOnHold, checkShiftsReady]);
+
+  const shiftTablesLive = shiftsDb === 'ready';
 
   // Live updates: a sale, payment or stock change on the other PC shows up here within a second
   // or two. Changes arriving while this PC still has uploads waiting are held back and applied
@@ -1662,7 +1758,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!import.meta.env.VITE_SUPABASE_URL || !user) return;
     let subscribedBefore = false;
     const channel = supabase.channel(`pos-live-${user.id}`);
-    for (const table of LIVE_TABLES) {
+    // Shift tables only once the database has them, so a missing table can't upset the channel.
+    const tables = shiftTablesLive ? [...LIVE_TABLES, ...SHIFT_TABLES] : LIVE_TABLES;
+    for (const table of tables) {
       channel.on('postgres_changes', { event: '*', schema: 'public', table }, (payload) => {
         const change: LiveChange = {
           table,
@@ -1670,7 +1768,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           row: (payload.new || {}) as Record<string, unknown>,
           oldRow: (payload.old || {}) as Record<string, unknown>,
         };
-        const busy = processingRef.current !== null || pendingSyncOpsRef.current.some((op) => !op.parked);
+        const busy = processingRef.current !== null || pendingSyncOpsRef.current.some((op) => !isOnHold(op));
         if (!busy) {
           applyLiveChange(change);
         } else if (liveBufferRef.current.length < 5000) {
@@ -1695,7 +1793,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setIsLive(false);
       void supabase.removeChannel(channel);
     };
-  }, [user, applyLiveChange]);
+  }, [user, applyLiveChange, isOnHold, shiftTablesLive]);
 
   // Cancel a scheduled retry when the provider unmounts.
   useEffect(
@@ -2278,7 +2376,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     cashShiftsRef.current = put(cashShiftsRef.current);
     setCashShifts(put);
     if (import.meta.env.VITE_SUPABASE_URL) {
-      enqueuePendingSync('db_writes', { writes: [{ table: 'cash_shifts', kind: 'upsert', rows: cashShiftRow(shift) }] });
+      enqueuePendingSync('shift_writes', { writes: [{ table: 'cash_shifts', kind: 'upsert', rows: cashShiftRow(shift) }] });
     }
   };
 
@@ -2287,7 +2385,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     cashMovementsRef.current = [...cashMovementsRef.current, movement];
     setCashMovements((prev) => [...prev, movement]);
     if (import.meta.env.VITE_SUPABASE_URL) {
-      enqueuePendingSync('db_writes', { writes: [{ table: 'cash_movements', kind: 'upsert', rows: cashMovementRow(movement) }] });
+      enqueuePendingSync('shift_writes', { writes: [{ table: 'cash_movements', kind: 'upsert', rows: cashMovementRow(movement) }] });
     }
     return movement;
   };
@@ -3790,8 +3888,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       toast.error('Sign in to sync.');
       return;
     }
-    // Pressing Sync now also retries changes that were set aside after database errors.
+    // Pressing Sync now also retries changes that were set aside after database errors, and asks
+    // again straight away whether the database has the shift tables yet.
     updateQueue((ops) => ops.map((op) => (op.parked ? { ...op, parked: false, retryCount: 0 } : op)));
+    await checkShiftsReady(true);
     const pending = pendingSyncOpsRef.current.length;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       toast.error(
@@ -3819,16 +3919,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // Everything is on the server: reload from it without resetting the open cart.
     setRefreshKey((k) => k + 1);
     if (result.synced === 0) toast.success('Everything is up to date.');
-  }, [processPendingSyncQueue, user, updateQueue]);
+  }, [processPendingSyncQueue, user, updateQueue, checkShiftsReady]);
 
+  // `shiftsDb` is read so the counts below follow the database becoming ready for shifts.
+  const shiftsWaiting = shiftsDb === 'ready' ? 0 : pendingSyncOps.filter((op) => !op.parked && isShiftOp(op)).length;
   const syncStatus: SyncStatus = {
     online: isOnline,
     syncing: isSyncing,
-    pending: pendingSyncOps.filter((op) => !op.parked).length,
+    pending: pendingSyncOps.filter((op) => !op.parked).length - shiftsWaiting,
     failed: pendingSyncOps.filter((op) => op.parked).length,
     lastError: pendingSyncOps.find((op) => op.lastError)?.lastError,
     lastSyncedAt,
     needsDbUpdate,
+    shiftsNeedDbUpdate: shiftsDb === 'missing',
+    shiftsWaiting,
     live: isLive,
   };
 

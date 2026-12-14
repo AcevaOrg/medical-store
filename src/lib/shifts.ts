@@ -118,6 +118,27 @@ export function summarizeShift(
   return s;
 }
 
+/**
+ * The cloud copy of the shifts merged with this PC's. Shifts are never deleted and only ever go
+ * from open to closed, so a shift kept only here (not uploaded yet) stays, and a shift this PC has
+ * closed is never turned back into an open one by an older cloud copy.
+ */
+export function mergeCloudShifts(cloud: CashShift[], local: CashShift[]): CashShift[] {
+  const localById = new Map(local.map((s) => [s.id, s]));
+  const merged = cloud.map((c) => {
+    const mine = localById.get(c.id);
+    return mine && mine.closedAt && !c.closedAt ? mine : c;
+  });
+  const cloudIds = new Set(cloud.map((s) => s.id));
+  return [...merged, ...local.filter((s) => !cloudIds.has(s.id))];
+}
+
+/** Cash entries are never changed or deleted: everything from both copies. */
+export function mergeCloudMovements(cloud: CashMovement[], local: CashMovement[]): CashMovement[] {
+  const cloudIds = new Set(cloud.map((m) => m.id));
+  return [...cloud, ...local.filter((m) => !cloudIds.has(m.id))];
+}
+
 /** Plain-text day-close slip for WhatsApp or copying. `money` formats an amount. */
 export function shiftReportText(
   shift: CashShift,

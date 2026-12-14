@@ -10,6 +10,9 @@
 -- It only adds what is missing. (Version 3 adds returns/exchanges and bill history, section 5;
 -- version 4 adds check-in/check-out shifts, section 6. PCs still on an older app version keep
 -- working with it.)
+--
+-- Version 4 is optional: without it the app syncs everything as usual and only keeps
+-- check-in/check-out on each PC. Once this file has run, those shifts upload by themselves.
 
 -- ---------------------------------------------------------------------------
 -- 1. Stock movements
@@ -301,7 +304,7 @@ $$;
 -- 7. Tells the app which features this database is ready for
 -- ---------------------------------------------------------------------------
 -- 2 = several PCs (sections 1-4), 3 = returns/exchanges and bill history (section 5),
--- 4 = check-in/check-out shifts (section 6).
+-- 4 = check-in/check-out shifts (section 6). The app needs 3; 4 only adds shift sharing.
 create or replace function public.pos_schema_version()
 returns integer
 language sql
