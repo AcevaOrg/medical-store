@@ -10,6 +10,7 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover';
 import { useState } from 'react';
+import { toast } from 'sonner';
 import { Label } from '@/components/ui/label';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { formatPKR } from '@/pages/Analytics';
@@ -28,7 +29,7 @@ function discountLabel(value: number, type: DiscountType): string {
 }
 
 export function CartItemRow({ item }: CartItemRowProps) {
-  const { units, updateCartItem, removeFromCart, calculateItemDiscount } = useStore();
+  const { units, products, settings, updateCartItem, removeFromCart, calculateItemDiscount } = useStore();
   const [discountOpen, setDiscountOpen] = useState(false);
   const [tempDiscount, setTempDiscount] = useState('');
   const [tempType, setTempType] = useState<DiscountType>(item.discountType);
@@ -44,12 +45,22 @@ export function CartItemRow({ item }: CartItemRowProps) {
   const previewDiscount = lineDiscount(unitPrice, item.quantity, typed, tempType);
   const overLimit = tempType === 'percentage' ? typed > 100 : typed > unitPrice;
 
+  // Raising the quantity stops at what is in stock, unless the store allows selling below zero.
+  const setQuantity = (quantity: number) => {
+    const stock = products.find((p) => p.id === item.product.id)?.stockQuantity ?? item.product.stockQuantity;
+    if (quantity > item.quantity && quantity > stock && !settings.allowNegativeStock) {
+      toast.error(`Only ${stock} in stock`);
+      return;
+    }
+    updateCartItem(item.product.id, { quantity });
+  };
+
   const handleQuantityChange = (delta: number) => {
     const newQty = item.quantity + delta;
     if (newQty <= 0) {
       removeFromCart(item.product.id);
     } else {
-      updateCartItem(item.product.id, { quantity: newQty });
+      setQuantity(newQty);
     }
   };
 
@@ -81,7 +92,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
     <div className="px-4 py-3">
       <div className="flex items-start gap-2">
         <div className="flex-1 min-w-0">
-          <p className="font-medium text-sm truncate">{item.product.name}</p>
+          <p className="font-medium text-sm break-words">{item.product.name}</p>
           <p className="text-xs text-muted-foreground font-mono">
             {item.product.sku}
           </p>
@@ -111,9 +122,13 @@ export function CartItemRow({ item }: CartItemRowProps) {
             onChange={(e) => {
               const val = parseInt(e.target.value, 10);
               if (!isNaN(val) && val > 0) {
-                updateCartItem(item.product.id, { quantity: val });
+                setQuantity(val);
               }
             }}
+            onFocus={(e) => e.target.select()}
+            // Enter leaves the box, so the next barcode scan isn't typed into the quantity.
+            onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+            aria-label={`Quantity of ${item.product.name}`}
             className="w-14 h-8 text-center text-sm px-1"
           />
           <Button

@@ -110,7 +110,8 @@ export function Sidebar() {
 
       {/* Sidebar */}
       <aside className={cn(
-        "glass-sidebar text-sidebar-foreground flex flex-col h-full relative z-50 transition-transform duration-300",
+        // Scrolls as a whole on short screens, so Sign Out stays reachable.
+        "glass-sidebar text-sidebar-foreground flex flex-col h-full overflow-y-auto overflow-x-hidden relative z-50 transition-transform duration-300",
         // Mobile: fixed positioning with slide animation
         "fixed md:relative",
         "w-72 md:w-64",
