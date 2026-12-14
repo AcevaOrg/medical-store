@@ -2,7 +2,7 @@ import { useStore } from '@/contexts/useStore';
 import { CartItem } from '@/types/pos';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Minus, Plus, X, Percent, DollarSign } from 'lucide-react';
+import { Minus, Plus, X, Tag } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import {
   Popover,
@@ -13,21 +13,36 @@ import { useState } from 'react';
 import { Label } from '@/components/ui/label';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { formatPKR } from '@/pages/Analytics';
+import { lineDiscount, type DiscountType } from '@/lib/orderMath';
 
 interface CartItemRowProps {
   item: CartItem;
 }
 
+/** Makes the chosen discount type (Rs or %) stand out. */
+const SELECTED = 'data-[state=on]:bg-primary data-[state=on]:text-primary-foreground';
+
+/** "10%" or "Rs 5 / unit": how the discount was entered, shown next to the rupee amount. */
+function discountLabel(value: number, type: DiscountType): string {
+  return type === 'percentage' ? `${value}%` : `Rs ${value} / unit`;
+}
+
 export function CartItemRow({ item }: CartItemRowProps) {
   const { units, updateCartItem, removeFromCart, calculateItemDiscount } = useStore();
   const [discountOpen, setDiscountOpen] = useState(false);
-  const [tempDiscount, setTempDiscount] = useState(item.discountAmount.toString());
-  const [tempType, setTempType] = useState<'fixed' | 'percentage'>(item.discountType);
+  const [tempDiscount, setTempDiscount] = useState('');
+  const [tempType, setTempType] = useState<DiscountType>(item.discountType);
 
   const unitName = units.find(u => u.id === item.product.unitId)?.name || '';
-  const itemTotal = item.product.sellingPrice * item.quantity;
+  const unitPrice = item.product.sellingPrice;
+  const itemTotal = unitPrice * item.quantity;
   const discount = calculateItemDiscount(item);
   const finalTotal = itemTotal - discount;
+
+  // Preview of what the popover would apply, with the same limits the bill uses.
+  const typed = parseFloat(tempDiscount) || 0;
+  const previewDiscount = lineDiscount(unitPrice, item.quantity, typed, tempType);
+  const overLimit = tempType === 'percentage' ? typed > 100 : typed > unitPrice;
 
   const handleQuantityChange = (delta: number) => {
     const newQty = item.quantity + delta;
@@ -38,12 +53,27 @@ export function CartItemRow({ item }: CartItemRowProps) {
     }
   };
 
+  const handleOpenChange = (open: boolean) => {
+    if (open) {
+      // Start from what's on the line now, not what was last typed and abandoned.
+      setTempType(item.discountType);
+      setTempDiscount(item.discountAmount > 0 ? String(item.discountAmount) : '');
+    }
+    setDiscountOpen(open);
+  };
+
   const handleApplyDiscount = () => {
-    const amount = parseFloat(tempDiscount) || 0;
+    // Store the value within its limit so the bill and what was typed agree.
+    const amount = Math.max(0, Math.min(typed, tempType === 'percentage' ? 100 : unitPrice));
     updateCartItem(item.product.id, {
       discountAmount: amount,
       discountType: tempType,
     });
+    setDiscountOpen(false);
+  };
+
+  const handleRemoveDiscount = () => {
+    updateCartItem(item.product.id, { discountAmount: 0 });
     setDiscountOpen(false);
   };
 
@@ -102,7 +132,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
             {formatPKR(finalTotal)}
           </p>
           {discount > 0 && (
-            <p className="text-xs text-success line-through opacity-70">
+            <p className="text-xs text-muted-foreground line-through">
               {formatPKR(itemTotal)}
             </p>
           )}
@@ -111,56 +141,95 @@ export function CartItemRow({ item }: CartItemRowProps) {
 
       <div className="flex items-center gap-2 mt-2">
         <span className="text-xs text-muted-foreground">
-          @ {formatPKR(item.product.sellingPrice)} each
+          @ {formatPKR(unitPrice)} each
         </span>
 
-        <Popover open={discountOpen} onOpenChange={setDiscountOpen}>
+        <Popover open={discountOpen} onOpenChange={handleOpenChange}>
           <PopoverTrigger asChild>
             <Button
-              variant="ghost"
+              variant="outline"
               size="sm"
               className={cn(
-                'h-6 text-xs ml-auto',
-                discount > 0 && 'text-success'
+                'h-7 text-xs ml-auto gap-1',
+                discount > 0 && 'border-success/50 text-success hover:text-success'
               )}
             >
-              {discount > 0 ? `-${formatPKR(discount)}` : 'Add Discount'}
+              <Tag className="w-3 h-3" />
+              {discount > 0
+                ? `-${formatPKR(discount)} (${discountLabel(item.discountAmount, item.discountType)})`
+                : 'Discount'}
             </Button>
           </PopoverTrigger>
-          <PopoverContent className="w-56" align="end">
+          <PopoverContent className="w-64" align="end">
             <div className="space-y-3">
               <div>
-                <Label className="text-xs">Discount Type</Label>
+                <Label className="text-xs">Discount in</Label>
                 <ToggleGroup
                   type="single"
+                  variant="outline"
                   value={tempType}
-                  onValueChange={(v) => v && setTempType(v as 'fixed' | 'percentage')}
+                  onValueChange={(v) => v && setTempType(v as DiscountType)}
                   className="mt-1"
                 >
-                  <ToggleGroupItem value="fixed" size="sm" className="flex-1">
-                    <DollarSign className="w-3 h-3 mr-1" />
-                    Fixed
+                  <ToggleGroupItem value="percentage" className={cn('flex-1 font-semibold', SELECTED)}>
+                    % Percent
                   </ToggleGroupItem>
-                  <ToggleGroupItem value="percentage" size="sm" className="flex-1">
-                    <Percent className="w-3 h-3 mr-1" />
-                    Percent
+                  <ToggleGroupItem value="fixed" className={cn('flex-1 font-semibold', SELECTED)}>
+                    Rs Rupees
                   </ToggleGroupItem>
                 </ToggleGroup>
               </div>
               <div>
-                <Label className="text-xs">Amount</Label>
+                <Label className="text-xs" htmlFor={`discount-${item.product.id}`}>
+                  {tempType === 'percentage' ? '% off this item' : 'Rs off per unit'}
+                </Label>
                 <Input
+                  id={`discount-${item.product.id}`}
                   type="number"
+                  inputMode="decimal"
+                  autoFocus
                   value={tempDiscount}
                   onChange={(e) => setTempDiscount(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleApplyDiscount();
+                    }
+                  }}
                   min="0"
-                  step={tempType === 'percentage' ? '1' : '1'}
+                  max={tempType === 'percentage' ? 100 : unitPrice}
+                  step="any"
+                  placeholder="0"
                   className="mt-1"
                 />
+                {overLimit && (
+                  <p className="text-xs text-warning mt-1">
+                    {tempType === 'percentage'
+                      ? 'Max is 100%. 100% will be applied.'
+                      : `Max is the price, ${formatPKR(unitPrice)}. That will be applied.`}
+                  </p>
+                )}
               </div>
-              <Button size="sm" className="w-full" onClick={handleApplyDiscount}>
-                Apply
-              </Button>
+              <div className="rounded-md bg-muted/50 p-2 text-xs space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Discount</span>
+                  <span className="text-success font-medium">-{formatPKR(previewDiscount)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Item total</span>
+                  <span className="font-medium">{formatPKR(itemTotal - previewDiscount)}</span>
+                </div>
+              </div>
+              <div className="flex gap-2">
+                {discount > 0 && (
+                  <Button size="sm" variant="outline" className="flex-1" onClick={handleRemoveDiscount}>
+                    Remove
+                  </Button>
+                )}
+                <Button size="sm" className="flex-1" onClick={handleApplyDiscount}>
+                  Apply
+                </Button>
+              </div>
             </div>
           </PopoverContent>
         </Popover>

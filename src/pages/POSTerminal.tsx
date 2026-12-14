@@ -12,6 +12,8 @@ import { HeldCartsPanel } from '@/components/pos/HeldCartsPanel';
 import { printOrderReceipt } from '@/components/pos/Receipt';
 import { CancelBillDialog } from '@/components/pos/CancelBillDialog';
 import { ExchangeDialog } from '@/components/pos/ExchangeDialog';
+import { ShiftBar } from '@/components/shift/ShiftBar';
+import { StartShiftDialog } from '@/components/shift/StartShiftDialog';
 import {
   Dialog,
   DialogContent,
@@ -90,10 +92,22 @@ export default function POSTerminal() {
     getOrderEditLogs,
     customers,
     getCustomerById,
+    currentShift,
   } = useStore();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
+  const [isStartShiftOpen, setIsStartShiftOpen] = useState(false);
+
+  // Sales need an open shift (check-in), so the cash count at check-out includes every bill.
+  const openCheckout = useCallback(() => {
+    if (!currentShift) {
+      toast.error('Check in first to start selling.');
+      setIsStartShiftOpen(true);
+      return;
+    }
+    setIsCheckoutOpen(true);
+  }, [currentShift]);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [lastOrder, setLastOrder] = useState<Order | null>(null);
   const [showReceipt, setShowReceipt] = useState(false);
@@ -426,9 +440,14 @@ export default function POSTerminal() {
         searchInputRef.current?.focus();
       } else if (e.key === 'F12') {
         e.preventDefault();
-        if (cart.length > 0 && !billDialogOpen) setIsCheckoutOpen(true);
+        if (cart.length > 0 && !billDialogOpen) openCheckout();
       } else if (e.key === 'Escape') {
         if (billDialogOpen) return; // the dialog closes itself
+        // Other dialogs (check-in, cash in/out, check-out) close themselves too; Esc there must
+        // never clear the cart.
+        const inOtherDialog =
+          !isCheckoutOpen && !isCartOpen && !showReceipt && !!target?.closest('[role="dialog"], [role="alertdialog"]');
+        if (isStartShiftOpen || inOtherDialog) return;
         e.preventDefault();
         if (isCheckoutOpen) {
           setIsCheckoutOpen(false);
@@ -448,7 +467,8 @@ export default function POSTerminal() {
           toast.success('Bill placed on hold');
         }
       } else if (e.key === '+' || e.key === 'Add' || e.key === '-' || e.key === 'Subtract') {
-        if (anyDialogOpen || showReceipt || isTypingElsewhere || cart.length === 0) return;
+        if (anyDialogOpen || isStartShiftOpen || showReceipt || isTypingElsewhere || cart.length === 0) return;
+        if (target?.closest('[role="dialog"], [role="alertdialog"]')) return;
         // In the search box these keys only work while it is empty (SKUs like GROC-001 contain "-").
         if (isSearchBox && (target as HTMLInputElement).value !== '') return;
 
@@ -490,6 +510,8 @@ export default function POSTerminal() {
     holdCart,
     updateCartItem,
     removeFromCart,
+    openCheckout,
+    isStartShiftOpen,
   ]);
 
   useEffect(() => {
@@ -521,6 +543,11 @@ export default function POSTerminal() {
           <span className="flex items-center gap-1.5"><span className="hotkey bg-primary/10 text-primary border-primary/20">+/-</span> Qty</span>
         </div>
         
+        {/* Check-in / check-out */}
+        <div className="max-w-3xl mx-auto mt-4">
+          <ShiftBar onCheckIn={() => setIsStartShiftOpen(true)} />
+        </div>
+
         {/* Bill Management */}
         <div className="flex justify-between items-center mt-4 px-2">
           <Button
@@ -630,25 +657,31 @@ export default function POSTerminal() {
 
       {/* Bottom Cart Button */}
       <div className="p-6 border-t border-border/50 bg-background/60 backdrop-blur-md">
-        <Button
-          size="lg"
-          className="w-full h-16 text-lg relative overflow-hidden group bg-primary hover:bg-primary/90 text-primary-foreground shadow-[0_0_20px_hsl(var(--primary)/0.3)] hover:shadow-[0_0_30px_hsl(var(--primary)/0.5)] transition-all duration-300 rounded-xl"
-          onClick={() => setIsCartOpen(true)}
-          disabled={cart.length === 0}
-        >
-          <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/20 to-transparent -translate-x-full group-hover:animate-[shimmer_1.5s_infinite]" />
-          <ShoppingCart className="w-6 h-6 mr-3" />
-          <span className="font-bold tracking-wide">View Cart</span>
+        {/* The count badge sits outside the button: the button clips its shimmer (overflow-hidden),
+            which also cut off a badge placed inside it. */}
+        <div className="relative">
+          <Button
+            size="lg"
+            className="w-full h-16 text-lg relative overflow-hidden group bg-primary hover:bg-primary/90 text-primary-foreground shadow-[0_0_20px_hsl(var(--primary)/0.3)] hover:shadow-[0_0_30px_hsl(var(--primary)/0.5)] transition-all duration-300 rounded-xl"
+            onClick={() => setIsCartOpen(true)}
+            disabled={cart.length === 0}
+          >
+            <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/20 to-transparent -translate-x-full group-hover:animate-[shimmer_1.5s_infinite]" />
+            <ShoppingCart className="w-6 h-6 mr-3" />
+            <span className="font-bold tracking-wide">View Cart</span>
+            {cartItemsCount > 0 && (
+              <>
+                <Separator orientation="vertical" className="mx-6 h-8 bg-primary-foreground/20" />
+                <span className="font-mono font-bold text-xl">{formatPKR(calculateTotal())}</span>
+              </>
+            )}
+          </Button>
           {cartItemsCount > 0 && (
-            <>
-              <Separator orientation="vertical" className="mx-6 h-8 bg-primary-foreground/20" />
-              <span className="font-mono font-bold text-xl">{formatPKR(calculateTotal())}</span>
-              <Badge className="absolute -top-2 -right-2 w-6 h-6 p-0 flex items-center justify-center rounded-full bg-destructive text-white border-2 border-background shadow-lg animate-in zoom-in">
-                {cartItemsCount}
-              </Badge>
-            </>
+            <Badge className="pointer-events-none absolute -top-2.5 -right-2.5 h-7 min-w-7 px-1.5 flex items-center justify-center rounded-full bg-destructive text-white text-xs font-bold border-2 border-background shadow-lg animate-in zoom-in hover:bg-destructive">
+              {cartItemsCount}
+            </Badge>
           )}
-        </Button>
+        </div>
       </div>
       </div>
 
@@ -664,9 +697,11 @@ export default function POSTerminal() {
         onOpenChange={setIsCartOpen}
         onCheckout={() => {
           setIsCartOpen(false);
-          setIsCheckoutOpen(true);
+          openCheckout();
         }}
       />
+
+      <StartShiftDialog open={isStartShiftOpen} onOpenChange={setIsStartShiftOpen} />
 
       {/* Bill Management Modal */}
       <Dialog open={isManageBillsDialogOpen} onOpenChange={setIsManageBillsDialogOpen}>

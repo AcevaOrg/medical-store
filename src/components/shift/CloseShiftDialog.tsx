@@ -1,0 +1,198 @@
+import { useState } from 'react';
+import { LogOut } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
+import { useAuth } from '@/contexts/useAuth';
+import { useStore } from '@/contexts/useStore';
+import { DENOMINATIONS, denominationTotal } from '@/lib/shifts';
+import { formatPKR } from '@/pages/Analytics';
+import type { CashShift } from '@/types/pos';
+import { DifferenceBadge, ShiftShareButtons, ShiftSummaryView } from './ShiftSummaryView';
+
+interface CloseShiftDialogProps {
+  /** The shift to close. Kept on screen after closing even when the parent clears it. */
+  shift: CashShift | null;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}
+
+/**
+ * Check-out: the cashier counts the drawer note by note, then sees what it should have held and
+ * the difference. Cashiers count blind (the expected amount shows only after submitting); admins
+ * see it all along.
+ */
+export function CloseShiftDialog({ shift, open, onOpenChange }: CloseShiftDialogProps) {
+  const { isAdmin, user } = useAuth();
+  const { closeShift, getShiftSummary } = useStore();
+  const [counts, setCounts] = useState<Record<string, string>>({});
+  const [coins, setCoins] = useState('');
+  const [note, setNote] = useState('');
+  const [confirming, setConfirming] = useState(false);
+  const [closed, setClosed] = useState<CashShift | null>(null);
+
+  const numbers: Record<string, number> = {};
+  for (const d of DENOMINATIONS) {
+    const n = Number(counts[d] || 0);
+    if (n > 0) numbers[String(d)] = n;
+  }
+  const coinsAmount = Number(coins || 0);
+  if (coinsAmount > 0) numbers.coins = coinsAmount;
+  const total = denominationTotal(numbers);
+  const badInput =
+    Object.values(counts).some((v) => v !== '' && !(Number.isInteger(Number(v)) && Number(v) >= 0)) ||
+    (coins !== '' && !(coinsAmount >= 0));
+
+  const reset = () => {
+    setCounts({});
+    setCoins('');
+    setNote('');
+    setConfirming(false);
+    setClosed(null);
+  };
+
+  const handleOpenChange = (next: boolean) => {
+    if (!next) reset();
+    onOpenChange(next);
+  };
+
+  const handleConfirm = () => {
+    if (!shift) return;
+    const result = closeShift(shift.id, { countedCash: total, denominations: numbers, note });
+    if (result) setClosed(result);
+    setConfirming(false);
+  };
+
+  const shown = closed ?? shift;
+  const someoneElse = shown && user && shown.userId !== user.id;
+
+  return (
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <LogOut className="w-5 h-5 text-primary" />
+            {closed ? 'Shift Closed' : 'Check Out - Close Shift'}
+          </DialogTitle>
+          <DialogDescription>
+            {closed
+              ? 'Here is how the cash drawer added up.'
+              : someoneElse
+                ? `Closing ${shown?.userName}'s shift. Count the cash in their drawer.`
+                : 'Count the cash in the drawer, note by note.'}
+          </DialogDescription>
+        </DialogHeader>
+
+        {!shown ? null : closed ? (
+          <div className="space-y-4">
+            <ShiftSummaryView shift={closed} summary={closed.summary ?? getShiftSummary(closed)} />
+            <ShiftShareButtons shift={closed} summary={closed.summary ?? getShiftSummary(closed)} />
+            <Button className="w-full" onClick={() => handleOpenChange(false)}>
+              Done
+            </Button>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="rounded-md border">
+              <div className="grid grid-cols-[1fr_6rem_7rem] gap-2 px-3 py-2 text-xs text-muted-foreground border-b">
+                <span>Note</span>
+                <span className="text-center">How many</span>
+                <span className="text-right">Amount</span>
+              </div>
+              {DENOMINATIONS.map((d) => (
+                <div key={d} className="grid grid-cols-[1fr_6rem_7rem] items-center gap-2 px-3 py-1">
+                  <Label htmlFor={`note-${d}`} className="font-medium">
+                    Rs {d.toLocaleString('en-PK')}
+                  </Label>
+                  <Input
+                    id={`note-${d}`}
+                    type="number"
+                    inputMode="numeric"
+                    min="0"
+                    step="1"
+                    value={counts[d] ?? ''}
+                    onChange={(e) => setCounts((prev) => ({ ...prev, [d]: e.target.value }))}
+                    placeholder="0"
+                    className="h-8 text-center"
+                    disabled={confirming}
+                  />
+                  <span className="text-right text-sm">{formatPKR(d * (Number(counts[d]) || 0))}</span>
+                </div>
+              ))}
+              <div className="grid grid-cols-[1fr_6rem_7rem] items-center gap-2 px-3 py-1 border-t">
+                <Label htmlFor="note-coins" className="font-medium">
+                  Coins / other
+                </Label>
+                <Input
+                  id="note-coins"
+                  type="number"
+                  inputMode="decimal"
+                  min="0"
+                  step="any"
+                  value={coins}
+                  onChange={(e) => setCoins(e.target.value)}
+                  placeholder="Rs"
+                  className="h-8 text-center"
+                  disabled={confirming}
+                />
+                <span className="text-right text-sm">{formatPKR(coinsAmount || 0)}</span>
+              </div>
+              <div className="flex justify-between px-3 py-2 border-t bg-muted/50 text-base font-bold">
+                <span>Total counted</span>
+                <span>{formatPKR(total)}</span>
+              </div>
+            </div>
+
+            {isAdmin && (
+              <div className="rounded-md bg-muted/40 p-3 text-sm space-y-1">
+                <p className="text-xs text-muted-foreground">Admin view (the cashier does not see this before counting)</p>
+                <div className="flex items-center justify-between">
+                  <span>Should be in drawer: {formatPKR(getShiftSummary(shown).expectedCash)}</span>
+                  <DifferenceBadge difference={total - getShiftSummary(shown).expectedCash} />
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <Label htmlFor="closing-note">Note (optional)</Label>
+              <Textarea
+                id="closing-note"
+                rows={2}
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder="e.g. Rs 500 kept aside for tomorrow's change"
+                disabled={confirming}
+              />
+            </div>
+
+            {badInput && <p className="text-xs text-destructive">Note counts must be whole numbers, 0 or more.</p>}
+
+            {confirming ? (
+              <div className="rounded-md border border-warning/50 bg-warning/10 p-3 space-y-3">
+                <p className="text-sm">
+                  You counted <span className="font-bold">{formatPKR(total)}</span>. After you check out, this count
+                  can't be changed.
+                </p>
+                <div className="flex gap-2">
+                  <Button variant="outline" className="flex-1" onClick={() => setConfirming(false)}>
+                    Back
+                  </Button>
+                  <Button className="flex-1" onClick={handleConfirm}>
+                    Yes, check out
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <Button className="w-full h-11" disabled={badInput} onClick={() => setConfirming(true)}>
+                <LogOut className="w-4 h-4 mr-2" />
+                Submit count and check out
+              </Button>
+            )}
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}

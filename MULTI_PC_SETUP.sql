@@ -8,7 +8,8 @@
 --
 -- Updating the app later: when it says the database needs an update, run this whole file again.
 -- It only adds what is missing. (Version 3 adds returns/exchanges and bill history, section 5;
--- PCs still on the previous app version keep working with it.)
+-- version 4 adds check-in/check-out shifts, section 6. PCs still on an older app version keep
+-- working with it.)
 
 -- ---------------------------------------------------------------------------
 -- 1. Stock movements
@@ -226,13 +227,85 @@ end;
 $$;
 
 -- ---------------------------------------------------------------------------
--- 6. Tells the app which features this database is ready for
+-- 6. Check-in / check-out shifts and day close (database version 4)
 -- ---------------------------------------------------------------------------
--- 2 = several PCs (sections 1-4), 3 = returns/exchanges and bill history (section 5).
+-- One row per cashier shift: opening cash at check-in; at check-out the counted cash, what the
+-- drawer should have held, the difference, and the figures behind it (frozen at check-out).
+create table if not exists public.cash_shifts (
+  id text primary key,
+  user_id text not null,
+  user_name text,
+  opened_at timestamp with time zone not null default now(),
+  opening_cash numeric not null default 0,
+  opening_note text,
+  closed_at timestamp with time zone,
+  closed_by text,
+  counted_cash numeric,
+  expected_cash numeric,
+  difference numeric,
+  summary jsonb,
+  denominations jsonb,
+  closing_note text,
+  created_at timestamp with time zone not null default now()
+);
+create index if not exists idx_cash_shifts_user_id on public.cash_shifts(user_id);
+create index if not exists idx_cash_shifts_opened_at on public.cash_shifts(opened_at);
+
+-- Cash into or out of a shift's drawer other than a sale: by hand, udhaar paid back in cash, or an
+-- older bill cancelled/edited.
+create table if not exists public.cash_movements (
+  id text primary key,
+  shift_id text not null,
+  type text not null check (type in ('in', 'out')),
+  kind text not null default 'manual',
+  amount numeric not null check (amount >= 0),
+  reason text,
+  order_id text,
+  customer_transaction_id text,
+  created_by text,
+  created_at timestamp with time zone not null default now()
+);
+create index if not exists idx_cash_movements_shift_id on public.cash_movements(shift_id);
+
+alter table public.cash_shifts enable row level security;
+drop policy if exists "Authenticated access to cash_shifts" on public.cash_shifts;
+create policy "Authenticated access to cash_shifts" on public.cash_shifts
+  for all to authenticated
+  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+
+alter table public.cash_movements enable row level security;
+drop policy if exists "Authenticated access to cash_movements" on public.cash_movements;
+create policy "Authenticated access to cash_movements" on public.cash_movements
+  for all to authenticated
+  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+
+-- Live updates, so a shift opened or closed on one PC shows on the others.
+do $$
+declare
+  t text;
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    foreach t in array array['cash_shifts', 'cash_movements'] loop
+      if not exists (
+        select 1 from pg_publication_tables
+        where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = t
+      ) then
+        execute format('alter publication supabase_realtime add table public.%I', t);
+      end if;
+    end loop;
+  end if;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- 7. Tells the app which features this database is ready for
+-- ---------------------------------------------------------------------------
+-- 2 = several PCs (sections 1-4), 3 = returns/exchanges and bill history (section 5),
+-- 4 = check-in/check-out shifts (section 6).
 create or replace function public.pos_schema_version()
 returns integer
 language sql
 stable
-as $$ select 3 $$;
+as $$ select 4 $$;
 
 notify pgrst, 'reload schema';

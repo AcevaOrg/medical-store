@@ -8,6 +8,7 @@ import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ReportTable, StatCard } from '@/components/reports/ReportTable';
+import { ShiftsReport } from '@/components/reports/ShiftsReport';
 import { formatCell, formatMoney as money, type ReportColumn } from '@/lib/reportExport';
 import { parseLocalDate, toLocalISODate, todayLocal } from '@/lib/dates';
 import {
@@ -159,6 +160,7 @@ export default function Reports() {
         <Tabs value={tab} onValueChange={setTab} className="space-y-4">
           <TabsList className="flex h-auto flex-wrap justify-start">
             <TabsTrigger value="sales">Sales &amp; Profit</TabsTrigger>
+            <TabsTrigger value="day-close">Day Close</TabsTrigger>
             <TabsTrigger value="outstanding">Customer Bakaya</TabsTrigger>
             <TabsTrigger value="customer-ledger">Customer Ledger</TabsTrigger>
             <TabsTrigger value="suppliers">Supplier Payables</TabsTrigger>
@@ -221,6 +223,10 @@ export default function Reports() {
               creditLabel="Paid"
               balanceLabel="Balance payable"
             />
+          </TabsContent>
+
+          <TabsContent value="day-close">
+            <ShiftsReport range={range} period={period} />
           </TabsContent>
 
           <TabsContent value="stock">

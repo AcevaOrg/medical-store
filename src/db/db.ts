@@ -14,6 +14,8 @@ import {
   SupplierPurchase,
   SupplierPaymentSchedule,
   HeldCart,
+  CashShift,
+  CashMovement,
 } from '@/types/pos';
 
 export class POSDatabase extends Dexie {
@@ -31,6 +33,8 @@ export class POSDatabase extends Dexie {
   supplierPaymentSchedules!: Table<SupplierPaymentSchedule, string>;
   settings!: Table<StoreSettings, string>;
   heldCarts!: Table<HeldCart, string>;
+  cashShifts!: Table<CashShift, string>;
+  cashMovements!: Table<CashMovement, string>;
 
   syncQueue!: Table<{
     id: string;
@@ -60,6 +64,12 @@ export class POSDatabase extends Dexie {
       settings: 'storeName',
       heldCarts: 'id',
       syncQueue: 'id, createdAt'
+    });
+
+    // Check-in / check-out (day close). Adding tables keeps everything already stored.
+    this.version(3).stores({
+      cashShifts: 'id, userId, openedAt',
+      cashMovements: 'id, shiftId',
     });
   }
 }

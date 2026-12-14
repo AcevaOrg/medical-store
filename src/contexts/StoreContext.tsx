@@ -20,12 +20,17 @@ import {
   SupplierPurchase,
   SupplierPaymentSchedule,
   ScheduleFrequency,
+  CashShift,
+  CashMovement,
+  ShiftSummary,
 } from '@/types/pos';
 import { useAuth } from './useAuth';
 import { StoreContext } from './StoreContextValue';
 import { supabase, getCloudWriteActivity } from '@/lib/supabase';
 import {
   fetchCloudSnapshot,
+  mapCashMovement,
+  mapCashShift,
   mapCustomer,
   mapCustomerReminder,
   mapCustomerTransaction,
@@ -51,7 +56,7 @@ import {
   isValidAmount,
 } from '@/lib/ledger';
 import { db, saveArrayToDexie, loadArrayFromDexie, saveSettingsToDexie, loadSettingsFromDexie } from '@/db/db';
-import { computeEditedOrderTotals } from '@/lib/orderMath';
+import { billDiscount, computeEditedOrderTotals, lineDiscount } from '@/lib/orderMath';
 import {
   billNumber,
   cancelBlockReason,
@@ -64,12 +69,18 @@ import {
   type ExchangeNewItem,
   type ExchangeReturn,
 } from '@/lib/exchange';
+import { cashOfOrder, findOpenShift, openShiftWithOrder, summarizeShift } from '@/lib/shifts';
+
+/** A tax % kept between 0 and 100; anything that isn't a number counts as 0. */
+const clampTaxRate = (rate: number) => (Number.isFinite(rate) ? Math.min(100, Math.max(0, rate)) : 0);
 
 interface CreateOrderOptions {
   items: CartItem[];
   paymentMethod: PaymentMethod;
   globalDiscount: number;
   globalDiscountType: 'fixed' | 'percentage';
+  /** Tax % for this sale (the cart's cartTaxRate). Defaults to the store's tax rate. */
+  taxRate?: number;
   amountTendered?: number;
   clientName?: string;
   clientPhone?: string;
@@ -235,6 +246,10 @@ export interface StoreContextType {
   globalDiscount: number;
   globalDiscountType: 'fixed' | 'percentage';
   setGlobalDiscount: (amount: number, type: 'fixed' | 'percentage') => void;
+  /** Tax % on the open sale: the store's tax rate unless changed for this bill. */
+  cartTaxRate: number;
+  /** Change the open sale's tax % (kept between 0 and 100); null goes back to the store's rate. */
+  setCartTaxRate: (rate: number | null) => void;
 
   // Held carts
   heldCarts: HeldCart[];
@@ -248,6 +263,27 @@ export interface StoreContextType {
   calculateTotal: () => number;
   calculateItemDiscount: (item: CartItem) => number;
   calculateGlobalDiscountAmount: () => number;
+
+  // Check-in / check-out (day close)
+  cashShifts: CashShift[];
+  cashMovements: CashMovement[];
+  /** The signed-in user's open shift; sales need one. */
+  currentShift: CashShift | null;
+  /** Check-in with the cash in the drawer. */
+  startShift: (openingCash: number, note?: string) => boolean;
+  /** Cash put into or taken out of the drawer by hand during the open shift. */
+  addCashMovement: (type: 'in' | 'out', amount: number, reason: string) => boolean;
+  /**
+   * Check-out: saves the counted cash with the expected figures worked out now. The cashier closes
+   * their own shift; an admin can close anyone's (e.g. a forgotten one). Returns the closed shift.
+   */
+  closeShift: (
+    shiftId: string,
+    count: { countedCash: number; denominations?: Record<string, number>; note?: string }
+  ) => CashShift | null;
+  /** Figures of a shift: the saved ones once closed, worked out live while open. */
+  getShiftSummary: (shift: CashShift) => ShiftSummary;
+
   manualSync: () => Promise<void>;
   syncStatus: SyncStatus;
 }
@@ -439,6 +475,44 @@ const orderEditLogRow = (log: OrderEditLog) => ({
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
+/** Saved rows plus what is already in memory; the in-memory copy wins (it is the newer one). */
+function mergeById<T extends { id: string }>(stored: T[], current: T[]): T[] {
+  if (current.length === 0) return stored;
+  const ids = new Set(current.map((item) => item.id));
+  return [...current, ...stored.filter((item) => !ids.has(item.id))];
+}
+
+/** Database row for a shift. Empty fields are sent as null so a re-upload clears them too. */
+const cashShiftRow = (s: CashShift) => ({
+  id: s.id,
+  user_id: s.userId,
+  user_name: s.userName,
+  opened_at: s.openedAt,
+  opening_cash: s.openingCash,
+  opening_note: s.openingNote ?? null,
+  closed_at: s.closedAt ?? null,
+  closed_by: s.closedBy ?? null,
+  counted_cash: s.countedCash ?? null,
+  expected_cash: s.expectedCash ?? null,
+  difference: s.difference ?? null,
+  summary: s.summary ?? null,
+  denominations: s.denominations ?? null,
+  closing_note: s.closingNote ?? null,
+});
+
+const cashMovementRow = (m: CashMovement) => ({
+  id: m.id,
+  shift_id: m.shiftId,
+  type: m.type,
+  kind: m.kind,
+  amount: m.amount,
+  reason: m.reason,
+  order_id: m.orderId ?? null,
+  customer_transaction_id: m.customerTransactionId ?? null,
+  created_by: m.createdBy,
+  created_at: m.createdAt,
+});
+
 /**
  * A plain database write. Used for queued changes that have no dedicated operation type.
  * Inserts are sent as upserts so a retry after a lost response never creates a duplicate.
@@ -548,13 +622,13 @@ const MAX_DATABASE_ERROR_RETRIES = 5;
 // only happens every FULL_REFRESH_WHEN_LIVE_MS as a safety net.
 const BACKGROUND_REFRESH_MS = 60000;
 const FULL_REFRESH_WHEN_LIVE_MS = 10 * 60000;
-// The database version this app needs (see MULTI_PC_SETUP.sql).
-const REQUIRED_SCHEMA_VERSION = 3;
+// The database version this app needs (see MULTI_PC_SETUP.sql). 4 = check-in/check-out shifts.
+const REQUIRED_SCHEMA_VERSION = 4;
 // Tables whose changes on other PCs are applied here as they happen.
 const LIVE_TABLES = [
   'products', 'orders', 'order_items', 'customers', 'customer_transactions', 'customer_reminders',
   'suppliers', 'supplier_purchases', 'supplier_payment_schedules', 'categories', 'units', 'store_settings',
-  'order_edit_logs',
+  'order_edit_logs', 'cash_shifts', 'cash_movements',
 ];
 
 interface LiveChange {
@@ -580,6 +654,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [cart, setCart] = useState<CartItem[]>([]);
   const [globalDiscount, setGlobalDiscountState] = useState(0);
   const [globalDiscountType, setGlobalDiscountType] = useState<'fixed' | 'percentage'>('fixed');
+  // Tax % typed for the open sale; null = use the store's tax rate (settings.taxRate).
+  const [cartTaxOverride, setCartTaxOverride] = useState<number | null>(null);
   const [heldCarts, setHeldCarts] = useState<HeldCart[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [customerTransactions, setCustomerTransactions] = useState<CustomerTransaction[]>([]);
@@ -588,6 +664,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [supplierPurchases, setSupplierPurchases] = useState<SupplierPurchase[]>([]);
   const [supplierPaymentSchedules, setSupplierPaymentSchedules] = useState<SupplierPaymentSchedule[]>([]);
   const [orderEditLogs, setOrderEditLogs] = useState<OrderEditLog[]>([]);
+  const [cashShifts, setCashShifts] = useState<CashShift[]>([]);
+  const [cashMovements, setCashMovements] = useState<CashMovement[]>([]);
   const [pendingSyncOps, setPendingSyncOps] = useState<PendingSyncOperation[]>(() => loadPendingSyncQueue());
   const [loading, setLoading] = useState(true);
   // Local (IndexedDB) copies are only written once the initial load has finished,
@@ -1214,10 +1292,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const dataRef = useRef({
     products, units, categories, orders, orderItems, settings, customers, customerTransactions,
     customerReminders, suppliers, supplierPurchases, supplierPaymentSchedules, orderEditLogs,
+    cashShifts, cashMovements,
   });
   dataRef.current = {
     products, units, categories, orders, orderItems, settings, customers, customerTransactions,
     customerReminders, suppliers, supplierPurchases, supplierPaymentSchedules, orderEditLogs,
+    cashShifts, cashMovements,
   };
   const cloudLoadInProgressRef = useRef(false);
   // Bill history entries found only on this PC that were queued for upload this session.
@@ -1245,6 +1325,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (snap.supplierPaymentSchedules && changed(current.supplierPaymentSchedules, snap.supplierPaymentSchedules)) {
       setSupplierPaymentSchedules(snap.supplierPaymentSchedules);
     }
+    if (snap.cashShifts && changed(current.cashShifts, snap.cashShifts)) setCashShifts(snap.cashShifts);
+    if (snap.cashMovements && changed(current.cashMovements, snap.cashMovements)) setCashMovements(snap.cashMovements);
     // Bill history is only ever added to, so entries kept only on this PC (saved before the cloud
     // kept them, or still waiting to upload) are merged in rather than dropped, and uploaded once.
     if (snap.orderEditLogs) {
@@ -1359,6 +1441,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         break;
       case 'supplier_payment_schedules':
         upsert(setSupplierPaymentSchedules, isDelete ? null : mapSupplierPaymentSchedule(row), true);
+        break;
+      case 'cash_shifts':
+        upsert(setCashShifts, isDelete ? null : mapCashShift(row), true);
+        break;
+      case 'cash_movements':
+        upsert(setCashMovements, isDelete ? null : mapCashMovement(row));
         break;
       case 'categories':
         upsert(setCategories, isDelete ? null : (row as unknown as Category));
@@ -1511,6 +1599,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setSupplierPurchases(await loadArrayFromDexie('supplierPurchases'));
       setSupplierPaymentSchedules(await loadArrayFromDexie('supplierPaymentSchedules'));
       setOrderEditLogs(await loadArrayFromDexie('orderEditLogs'));
+      // Merged, not replaced: this also runs again right after sign-in, and a check-in made while it
+      // was still reading must not be wiped by the older saved copy.
+      const storedShifts: CashShift[] = await loadArrayFromDexie('cashShifts');
+      setCashShifts((prev) => mergeById(storedShifts, prev));
+      const storedMovements: CashMovement[] = await loadArrayFromDexie('cashMovements');
+      setCashMovements((prev) => mergeById(storedMovements, prev));
       setIsHydrated(true);
     };
 
@@ -1671,6 +1765,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!isHydrated) return;
     void saveArrayToDexie('supplierPaymentSchedules', supplierPaymentSchedules);
   }, [supplierPaymentSchedules, isHydrated]);
+
+  // Shifts and their cash entries are kept on this PC too, so check-in works offline.
+  useEffect(() => {
+    if (!isHydrated) return;
+    void saveArrayToDexie('cashShifts', cashShifts);
+  }, [cashShifts, isHydrated]);
+
+  useEffect(() => {
+    if (!isHydrated) return;
+    void saveArrayToDexie('cashMovements', cashMovements);
+  }, [cashMovements, isHydrated]);
 
   useEffect(() => {
     document.title = settings.storeName?.trim() || 'Point of Sale';
@@ -2024,12 +2129,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   };
 
   // Cart calculations
-  const calculateItemDiscount = (item: CartItem): number => {
-    if (item.discountType === 'percentage') {
-      return (item.product.sellingPrice * item.quantity * item.discountAmount) / 100;
-    }
-    return item.discountAmount * item.quantity;
-  };
+  const calculateItemDiscount = (item: CartItem): number =>
+    lineDiscount(item.product.sellingPrice, item.quantity, item.discountAmount, item.discountType);
 
   const calculateSubtotal = (): number => {
     return cart.reduce((sum, item) => {
@@ -2039,17 +2140,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }, 0);
   };
 
-  const calculateGlobalDiscountAmount = (): number => {
-    const subtotal = calculateSubtotal();
-    if (globalDiscountType === 'percentage') {
-      return (subtotal * globalDiscount) / 100;
-    }
-    return globalDiscount;
+  const calculateGlobalDiscountAmount = (): number =>
+    billDiscount(calculateSubtotal(), globalDiscount, globalDiscountType);
+
+  const cartTaxRate = cartTaxOverride ?? settings.taxRate;
+
+  const setCartTaxRate = (rate: number | null) => {
+    setCartTaxOverride(rate === null ? null : clampTaxRate(rate));
   };
 
   const calculateTax = (): number => {
     const subtotalAfterDiscount = calculateSubtotal() - calculateGlobalDiscountAmount();
-    return (subtotalAfterDiscount * settings.taxRate) / 100;
+    return (subtotalAfterDiscount * cartTaxRate) / 100;
   };
 
   const calculateTotal = (): number => {
@@ -2087,6 +2189,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setCart([]);
     setGlobalDiscountState(0);
     setGlobalDiscountType('fixed');
+    setCartTaxOverride(null);
   };
 
   const setGlobalDiscount = (amount: number, type: 'fixed' | 'percentage') => {
@@ -2102,6 +2205,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       items: [...cart],
       globalDiscount,
       globalDiscountType,
+      taxRate: cartTaxOverride ?? undefined,
       heldAt: new Date().toISOString(),
       note,
     };
@@ -2115,11 +2219,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // Recalling over an unfinished sale would lose it, so that sale is held instead.
     const open: HeldCart | null =
       cart.length > 0
-        ? { id: generateId(), items: [...cart], globalDiscount, globalDiscountType, heldAt: new Date().toISOString() }
+        ? {
+            id: generateId(),
+            items: [...cart],
+            globalDiscount,
+            globalDiscountType,
+            taxRate: cartTaxOverride ?? undefined,
+            heldAt: new Date().toISOString(),
+          }
         : null;
     setCart(held.items);
     setGlobalDiscountState(held.globalDiscount);
     setGlobalDiscountType(held.globalDiscountType);
+    setCartTaxOverride(held.taxRate ?? null);
     setHeldCarts((prev) => [...prev.filter((h) => h.id !== id), ...(open ? [open] : [])]);
     if (open) toast.info('The sale that was open has been put on hold.');
   };
@@ -2147,13 +2259,168 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }, [products, cart, heldCarts, isHydrated]);
 
+  // ---------------------------------------------------------------------------
+  // Check-in / check-out (day close)
+  // ---------------------------------------------------------------------------
+  // Latest copies, so two quick actions never work from an outdated list.
+  const cashShiftsRef = useRef(cashShifts);
+  cashShiftsRef.current = cashShifts;
+  const cashMovementsRef = useRef(cashMovements);
+  cashMovementsRef.current = cashMovements;
+
+  const currentShift = findOpenShift(cashShifts, user?.id) ?? null;
+  const userLabel = () => user?.fullName || user?.email || 'Unknown';
+
+  /** Adds or replaces a shift here and uploads it. */
+  const saveShift = (shift: CashShift) => {
+    const put = (list: CashShift[]) =>
+      list.some((s) => s.id === shift.id) ? list.map((s) => (s.id === shift.id ? shift : s)) : [shift, ...list];
+    cashShiftsRef.current = put(cashShiftsRef.current);
+    setCashShifts(put);
+    if (import.meta.env.VITE_SUPABASE_URL) {
+      enqueuePendingSync('db_writes', { writes: [{ table: 'cash_shifts', kind: 'upsert', rows: cashShiftRow(shift) }] });
+    }
+  };
+
+  const recordCashMovement = (entry: Omit<CashMovement, 'id' | 'createdAt' | 'createdBy'>): CashMovement => {
+    const movement: CashMovement = { ...entry, id: generateId(), createdAt: new Date().toISOString(), createdBy: userLabel() };
+    cashMovementsRef.current = [...cashMovementsRef.current, movement];
+    setCashMovements((prev) => [...prev, movement]);
+    if (import.meta.env.VITE_SUPABASE_URL) {
+      enqueuePendingSync('db_writes', { writes: [{ table: 'cash_movements', kind: 'upsert', rows: cashMovementRow(movement) }] });
+    }
+    return movement;
+  };
+
+  const startShift = (openingCash: number, note?: string): boolean => {
+    if (!user) {
+      toast.error('Sign in first');
+      return false;
+    }
+    if (findOpenShift(cashShiftsRef.current, user.id)) {
+      toast.error('Your shift is already open.');
+      return false;
+    }
+    if (!Number.isFinite(openingCash) || openingCash < 0) {
+      toast.error('Enter the cash in the drawer (0 or more).');
+      return false;
+    }
+    saveShift({
+      id: generateId(),
+      userId: user.id,
+      userName: userLabel(),
+      openedAt: new Date().toISOString(),
+      openingCash: round2(openingCash),
+      openingNote: note?.trim() || undefined,
+    });
+    toast.success('Checked in. Your shift has started.');
+    return true;
+  };
+
+  const addCashMovement = (type: 'in' | 'out', amount: number, reason: string): boolean => {
+    const shift = findOpenShift(cashShiftsRef.current, user?.id);
+    if (!shift) {
+      toast.error('Start your shift first.');
+      return false;
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      toast.error('Enter an amount more than 0.');
+      return false;
+    }
+    if (!reason.trim()) {
+      toast.error('Write what the cash was for.');
+      return false;
+    }
+    recordCashMovement({ shiftId: shift.id, type, kind: 'manual', amount: round2(amount), reason: reason.trim() });
+    toast.success(type === 'in' ? 'Cash in recorded' : 'Cash out recorded');
+    return true;
+  };
+
+  const getShiftSummary = (shift: CashShift): ShiftSummary =>
+    shift.closedAt && shift.summary
+      ? shift.summary
+      : summarizeShift(shift, { orders, movements: cashMovements, customerTransactions });
+
+  const closeShift = (
+    shiftId: string,
+    count: { countedCash: number; denominations?: Record<string, number>; note?: string }
+  ): CashShift | null => {
+    const shift = cashShiftsRef.current.find((s) => s.id === shiftId);
+    if (!shift) {
+      toast.error('Shift not found');
+      return null;
+    }
+    if (shift.closedAt) {
+      toast.error('This shift is already closed.');
+      return null;
+    }
+    if (!user || (shift.userId !== user.id && user.role !== 'admin')) {
+      toast.error('Only the cashier or an admin can close this shift.');
+      return null;
+    }
+    if (!Number.isFinite(count.countedCash) || count.countedCash < 0) {
+      toast.error('Enter the cash you counted (0 or more).');
+      return null;
+    }
+    const closedAt = new Date().toISOString();
+    // Frozen here: editing an old bill later must not change a shift that is already counted.
+    const summary = summarizeShift(
+      { ...shift, closedAt },
+      { orders, movements: cashMovementsRef.current, customerTransactions: customerTransactionsRef.current }
+    );
+    const countedCash = round2(count.countedCash);
+    const closed: CashShift = {
+      ...shift,
+      closedAt,
+      closedBy: userLabel(),
+      countedCash,
+      expectedCash: summary.expectedCash,
+      difference: round2(countedCash - summary.expectedCash),
+      summary,
+      denominations: count.denominations,
+      closingNote: count.note?.trim() || undefined,
+    };
+    saveShift(closed);
+    return closed;
+  };
+
+  /**
+   * Cash that moves because a bill was cancelled or edited. A bill counted live by an open shift
+   * needs nothing (that shift's figures follow the bill). An older bill (from a closed shift, or from
+   * before shifts existed) moves cash now, so it is recorded in the signed-in user's shift.
+   */
+  const recordOlderBillCash = (before: Order, after: Order | null, label: string) => {
+    const delta = round2((after ? cashOfOrder(after) : 0) - cashOfOrder(before));
+    if (Math.abs(delta) < 0.005 || openShiftWithOrder(cashShiftsRef.current, before)) return;
+    const shift = findOpenShift(cashShiftsRef.current, user?.id);
+    if (!shift) {
+      toast.warning(
+        `No shift is open, so the Rs ${Math.abs(delta).toLocaleString('en-PK')} ${delta < 0 ? 'given back' : 'taken'} for this bill is not counted in any cash drawer.`
+      );
+      return;
+    }
+    recordCashMovement({
+      shiftId: shift.id,
+      type: delta > 0 ? 'in' : 'out',
+      kind: 'bill_adjustment',
+      amount: Math.abs(delta),
+      reason: label,
+      orderId: before.id,
+    });
+  };
+
   // Order functions
   const createOrder = async (options: CreateOrderOptions): Promise<Order> => {
+    // Every sale belongs to a shift, so the cash count at check-out includes it.
+    if (!findOpenShift(cashShiftsRef.current, user?.id)) {
+      throw new Error('Check in first: start your shift before making a sale.');
+    }
     const {
       items,
       paymentMethod,
       globalDiscount: orderGlobalDiscount,
       globalDiscountType: orderGlobalDiscountType,
+      taxRate: orderTaxRate,
       amountTendered,
       clientName,
       clientPhone,
@@ -2167,21 +2434,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       throw new Error('A credit sale needs a customer.');
     }
 
-    const subtotal = items.reduce((sum, item) => {
-      const itemTotal = item.product.sellingPrice * item.quantity;
-      const discount =
-        item.discountType === 'percentage'
-          ? (itemTotal * item.discountAmount) / 100
-          : item.discountAmount * item.quantity;
-      return sum + itemTotal - discount;
-    }, 0);
+    // Same figures the cart showed (calculateItemDiscount / calculateGlobalDiscountAmount).
+    const itemDiscounts = items.map((item) =>
+      lineDiscount(item.product.sellingPrice, item.quantity, item.discountAmount, item.discountType)
+    );
+    const itemDiscountTotal = itemDiscounts.reduce((sum, d) => sum + d, 0);
+    const subtotal = items.reduce((sum, item) => sum + item.product.sellingPrice * item.quantity, 0) - itemDiscountTotal;
 
-    const globalDiscountAmt =
-      orderGlobalDiscountType === 'percentage'
-        ? (subtotal * orderGlobalDiscount) / 100
-        : orderGlobalDiscount;
+    const globalDiscountAmt = billDiscount(subtotal, orderGlobalDiscount, orderGlobalDiscountType);
 
-    const taxAmount = ((subtotal - globalDiscountAmt) * settings.taxRate) / 100;
+    const taxAmount = ((subtotal - globalDiscountAmt) * clampTaxRate(orderTaxRate ?? settings.taxRate)) / 100;
 
     // Card fee (if payment by card) - applied on post-tax amount
     const baseTotal = subtotal - globalDiscountAmt + taxAmount;
@@ -2198,11 +2460,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       cashierName: user?.fullName || 'Unknown',
       subtotal,
       taxAmount,
-      discountAmount: globalDiscountAmt + items.reduce((sum, item) => {
-        return sum + (item.discountType === 'percentage'
-          ? (item.product.sellingPrice * item.quantity * item.discountAmount) / 100
-          : item.discountAmount * item.quantity);
-      }, 0),
+      discountAmount: globalDiscountAmt + itemDiscountTotal,
       totalAmount,
       cardFeeAmount: cardFeeAmount || undefined,
       cardFeeRate: cardFeeRate || undefined,
@@ -2217,7 +2475,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       customerId,
     };
 
-    const newOrderItems: OrderItem[] = items.map((item) => ({
+    const newOrderItems: OrderItem[] = items.map((item, index) => ({
       id: generateId(),
       orderId: order.id,
       productId: item.product.id,
@@ -2226,10 +2484,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       quantity: item.quantity,
       unitPriceAtSale: item.product.sellingPrice,
       unitCostAtSale: item.product.costPrice,
-      discountAmount:
-        item.discountType === 'percentage'
-          ? (item.product.sellingPrice * item.quantity * item.discountAmount) / 100
-          : item.discountAmount * item.quantity,
+      discountAmount: itemDiscounts[index],
     }));
 
     // Optimistic update
@@ -2378,6 +2633,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
 
     await updateOrder(id, { status: 'refunded' });
+    recordOlderBillCash(order, null, `${exchange ? 'Exchange' : 'Bill'} #${billNumber(id)} cancelled`);
 
     reverseOrderLedger(id, `Cancelled ${exchange ? 'exchange' : 'order'} #${billNumber(id)}`);
 
@@ -2568,6 +2824,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     setOrderItems((prev) => [...prev.filter((item) => item.orderId !== id), ...newOrderItems]);
     setOrders((prev) => prev.map((o) => (o.id === id ? updatedOrder : o)));
+    recordOlderBillCash(existingOrder, updatedOrder, `Bill #${billNumber(id)} edited`);
 
     if (import.meta.env.VITE_SUPABASE_URL) {
       // The whole bill is uploaded again (so cleared fields are cleared in the cloud too), then the old lines removed.
@@ -2593,6 +2850,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     newItems: Array<{ productId: string; quantity: number; unitPrice: number; discountAmount: number }>,
     settlement: ExchangeSettlement
   ): Promise<Order> => {
+    if (!findOpenShift(cashShiftsRef.current, user?.id)) {
+      throw new Error('Check in first: start your shift before an exchange or return.');
+    }
     const original = orders.find((o) => o.id === originalOrderId);
     if (!original) throw new Error('Bill not found.');
     const blocked = exchangeBlockReason(original);
@@ -2850,6 +3110,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (import.meta.env.VITE_SUPABASE_URL) {
       // The customer's totals follow from the entry in the database.
       enqueuePendingSync('customer_payment', { transaction });
+    }
+
+    // Udhaar paid in cash goes into the drawer of whoever took it.
+    if (paymentMethod === 'cash') {
+      const shift = findOpenShift(cashShiftsRef.current, user?.id);
+      if (shift) {
+        const name = customers.find((c) => c.id === customerId)?.name || 'customer';
+        recordCashMovement({
+          shiftId: shift.id,
+          type: 'in',
+          kind: 'customer_payment',
+          amount: value,
+          reason: `Udhaar received from ${name}`,
+          customerTransactionId: transaction.id,
+        });
+      } else {
+        toast.warning('No shift is open, so this cash is not counted in any cash drawer.');
+      }
     }
     return true;
   };
@@ -3629,6 +3907,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         globalDiscount,
         globalDiscountType,
         setGlobalDiscount,
+        cartTaxRate,
+        setCartTaxRate,
         heldCarts,
         holdCart,
         recallCart,
@@ -3638,6 +3918,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         calculateTotal,
         calculateItemDiscount,
         calculateGlobalDiscountAmount,
+        cashShifts,
+        cashMovements,
+        currentShift,
+        startShift,
+        addCashMovement,
+        closeShift,
+        getShiftSummary,
         manualSync,
         syncStatus,
       }}

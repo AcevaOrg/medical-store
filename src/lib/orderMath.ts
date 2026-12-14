@@ -2,6 +2,36 @@ import type { Order, OrderItem } from '@/types/pos';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
+/** How a discount was entered at the till: rupees ('fixed') or percent ('percentage'). */
+export type DiscountType = 'fixed' | 'percentage';
+
+/** Typed value with junk (blank, NaN, negative) read as no discount. */
+const discountValue = (value: number) => (Number.isFinite(value) && value > 0 ? value : 0);
+
+/**
+ * Rupees taken off one cart line. A percent is of the line (unit price x quantity); a rupee
+ * discount is per unit, so it scales with the quantity. Never more than the line is worth, so a
+ * line can't go below zero however much is typed.
+ */
+export function lineDiscount(unitPrice: number, quantity: number, value: number, type: DiscountType): number {
+  const v = discountValue(value);
+  const lineTotal = unitPrice * quantity;
+  if (lineTotal <= 0) return 0;
+  const discount = type === 'percentage' ? (lineTotal * Math.min(v, 100)) / 100 : Math.min(v, unitPrice) * quantity;
+  return round2(discount);
+}
+
+/**
+ * Rupees taken off the whole bill (after item discounts): a percent of `subtotal`, or a rupee
+ * amount. Never more than the subtotal, so the bill can't go below zero.
+ */
+export function billDiscount(subtotal: number, value: number, type: DiscountType): number {
+  const v = discountValue(value);
+  if (subtotal <= 0) return 0;
+  const discount = type === 'percentage' ? (subtotal * Math.min(v, 100)) / 100 : Math.min(v, subtotal);
+  return round2(discount);
+}
+
 export interface OrderBreakdown {
   /** Sum of unit price x quantity, before any discount (what the printed item lines add up to). */
   subtotal: number;
