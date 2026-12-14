@@ -1,4 +1,5 @@
-import type { Order, OrderItem, PaymentMethod } from '@/types/pos';
+import type { BatchAllocation, Order, OrderItem, PaymentMethod } from '@/types/pos';
+import { averageCost } from '@/lib/batches';
 import { getOrderBreakdown, getOrderGlobalDiscount } from '@/lib/orderMath';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -105,6 +106,8 @@ export interface ExchangeReturn {
   alreadyReturned: number;
   /** Units coming back now. */
   quantity: number;
+  /** The batches those units go back to. */
+  allocations?: BatchAllocation[];
 }
 
 export interface ExchangeNewItem {
@@ -114,6 +117,8 @@ export interface ExchangeNewItem {
   quantity: number;
   unitPrice: number;
   unitCost?: number;
+  /** The batches the units come from. */
+  allocations?: BatchAllocation[];
   /** Discount on the whole line, not per unit. */
   discountAmount: number;
 }
@@ -191,7 +196,8 @@ export function computeExchange(args: {
       productSku: r.item.productSku,
       quantity: -r.quantity,
       unitPriceAtSale: r.item.unitPriceAtSale,
-      unitCostAtSale: r.item.unitCostAtSale,
+      unitCostAtSale: (r.allocations && averageCost(r.allocations)) ?? r.item.unitCostAtSale,
+      batchAllocations: r.allocations?.map((a) => ({ ...a, quantity: -a.quantity })),
       discountAmount: -discount,
     });
   }
@@ -209,6 +215,7 @@ export function computeExchange(args: {
       quantity: n.quantity,
       unitPriceAtSale: n.unitPrice,
       unitCostAtSale: n.unitCost,
+      batchAllocations: n.allocations,
       discountAmount: discount,
     });
   }

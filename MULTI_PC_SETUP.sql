@@ -11,8 +11,8 @@
 -- version 4 adds check-in/check-out shifts, section 6. PCs still on an older app version keep
 -- working with it.)
 --
--- Version 4 is optional: without it the app syncs everything as usual and only keeps
--- check-in/check-out on each PC. Once this file has run, those shifts upload by themselves.
+-- Version 5 adds supplier batches (section 7). This app needs it: until this file has been run,
+-- changes are kept on the PC and upload afterwards.
 
 -- ---------------------------------------------------------------------------
 -- 1. Stock movements
@@ -301,14 +301,98 @@ end;
 $$;
 
 -- ---------------------------------------------------------------------------
--- 7. Tells the app which features this database is ready for
+-- 7. Supplier batches (database version 5)
+-- ---------------------------------------------------------------------------
+-- One row per delivery of a product: supplier, cost, expiry and how much is left. No foreign key
+-- to products, so a queued upload for a product deleted meanwhile can't get stuck.
+create table if not exists public.stock_batches (
+  id text primary key,
+  product_id text not null,
+  supplier_id text,
+  purchase_id text,
+  invoice_number text,
+  unit_cost numeric not null default 0,
+  quantity_received numeric not null default 0,
+  quantity_remaining numeric not null default 0,
+  expiry_date date,
+  received_at timestamp with time zone not null default now(),
+  note text,
+  created_at timestamp with time zone not null default now()
+);
+create index if not exists idx_stock_batches_product_id on public.stock_batches(product_id);
+create index if not exists idx_stock_batches_supplier_id on public.stock_batches(supplier_id);
+
+alter table public.stock_batches enable row level security;
+drop policy if exists "Authenticated access to stock_batches" on public.stock_batches;
+create policy "Authenticated access to stock_batches" on public.stock_batches
+  for all to authenticated
+  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+
+alter table public.stock_movements add column if not exists batch_id text;
+-- Which batches each bill line took its units from.
+alter table public.order_items add column if not exists batch_allocations jsonb;
+
+-- Changes a product's stock and one batch of it, exactly once per id.
+create or replace function public.apply_batch_movement(
+  p_id text,
+  p_product_id text,
+  p_batch_id text,
+  p_delta numeric,
+  p_reason text default null,
+  p_order_id text default null,
+  p_created_at timestamp with time zone default now()
+) returns void
+language plpgsql
+security invoker
+set search_path = public
+as $$
+begin
+  insert into public.stock_movements (id, product_id, batch_id, delta, reason, order_id, created_at)
+  values (p_id, p_product_id, p_batch_id, p_delta, p_reason, p_order_id, coalesce(p_created_at, now()))
+  on conflict (id) do nothing;
+
+  if not found then
+    return; -- already applied
+  end if;
+
+  update public.products
+  set stock_quantity = stock_quantity + p_delta
+  where id = p_product_id;
+
+  update public.stock_batches
+  set quantity_remaining = quantity_remaining + p_delta
+  where id = p_batch_id;
+end;
+$$;
+
+-- Stock already on the shelf becomes an opening batch (no supplier).
+insert into public.stock_batches (id, product_id, unit_cost, quantity_received, quantity_remaining, expiry_date)
+select 'open-' || p.id, p.id, p.cost_price, p.stock_quantity, p.stock_quantity, p.expiry_date
+from public.products p
+where p.stock_quantity > 0
+  and not exists (select 1 from public.stock_batches b where b.product_id = p.id)
+on conflict (id) do nothing;
+
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime') and not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'stock_batches'
+  ) then
+    alter publication supabase_realtime add table public.stock_batches;
+  end if;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- 8. Tells the app which features this database is ready for
 -- ---------------------------------------------------------------------------
 -- 2 = several PCs (sections 1-4), 3 = returns/exchanges and bill history (section 5),
--- 4 = check-in/check-out shifts (section 6). The app needs 3; 4 only adds shift sharing.
+-- 4 = check-in/check-out shifts (section 6), 5 = supplier batches (section 7).
 create or replace function public.pos_schema_version()
 returns integer
 language sql
 stable
-as $$ select 4 $$;
+as $$ select 5 $$;
 
 notify pgrst, 'reload schema';

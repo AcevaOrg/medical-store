@@ -16,6 +16,7 @@ import {
   HeldCart,
   CashShift,
   CashMovement,
+  StockBatch,
 } from '@/types/pos';
 
 export class POSDatabase extends Dexie {
@@ -35,6 +36,7 @@ export class POSDatabase extends Dexie {
   heldCarts!: Table<HeldCart, string>;
   cashShifts!: Table<CashShift, string>;
   cashMovements!: Table<CashMovement, string>;
+  stockBatches!: Table<StockBatch, string>;
 
   syncQueue!: Table<{
     id: string;
@@ -70,6 +72,11 @@ export class POSDatabase extends Dexie {
     this.version(3).stores({
       cashShifts: 'id, userId, openedAt',
       cashMovements: 'id, shiftId',
+    });
+
+    // Supplier batches.
+    this.version(4).stores({
+      stockBatches: 'id, productId, supplierId',
     });
   }
 }

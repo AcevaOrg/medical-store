@@ -1,6 +1,8 @@
 import { todayLocal } from '@/lib/dates';
 import { useMemo, useState } from 'react';
 import { useStore } from '@/contexts/useStore';
+import { stockBySupplier } from '@/lib/batches';
+import { NO_SUPPLIER_KEY, supplierLabel } from '@/lib/reports';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -23,7 +25,18 @@ export function ReceiveSupplierStockModal({
   open,
   onOpenChange,
 }: ReceiveSupplierStockModalProps) {
-  const { products, suppliers, receiveSupplierStockBatch } = useStore();
+  const { products, suppliers, stockBatches, receiveSupplierStockBatch } = useStore();
+
+  /** e.g. "In stock 50: Getz 30 · Ali Traders 20" */
+  const currentStock = (productId: string) => {
+    const product = products.find((p) => p.id === productId);
+    if (!product) return '';
+    const split = stockBySupplier(product.stockQuantity, stockBatches.filter((b) => b.productId === productId));
+    const detail = split.some((s) => s.supplierId)
+      ? `: ${split.map((s) => `${supplierLabel(s.supplierId || NO_SUPPLIER_KEY, suppliers)} ${s.quantity}`).join(' \u00b7 ')}`
+      : '';
+    return `In stock ${product.stockQuantity}${detail}`;
+  };
 
   const [selectedSupplierId, setSelectedSupplierId] = useState('');
   const [scanInput, setScanInput] = useState('');
@@ -85,7 +98,7 @@ export function ReceiveSupplierStockModal({
           productId: product.id,
           quantity: '1',
           unitCost: String(product.costPrice),
-          expiryDate: product.expiryDate || '',
+          expiryDate: '',
         },
       ];
     });
@@ -116,7 +129,7 @@ export function ReceiveSupplierStockModal({
         const product = products.find((p) => p.id === value);
         if (product) {
           next[index].unitCost = String(product.costPrice);
-          next[index].expiryDate = product.expiryDate || '';
+          next[index].expiryDate = '';
         }
       }
       return next;
@@ -325,6 +338,9 @@ export function ReceiveSupplierStockModal({
                         <Trash2 className="w-4 h-4 text-destructive" />
                       </Button>
                     </div>
+                    {item.productId && (
+                      <p className="col-span-12 text-xs text-muted-foreground">{currentStock(item.productId)}</p>
+                    )}
                   </div>
                 ))
               )}

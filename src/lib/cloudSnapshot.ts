@@ -11,6 +11,7 @@ import type {
   OrderEditLog,
   OrderItem,
   Product,
+  StockBatch,
   StoreSettings,
   Supplier,
   SupplierPaymentSchedule,
@@ -42,6 +43,8 @@ export interface CloudSnapshot {
   /** null when the table is missing (database not updated yet): keep the local shifts. */
   cashShifts: CashShift[] | null;
   cashMovements: CashMovement[] | null;
+  /** null when the table is missing (database not updated yet): keep the local batches. */
+  stockBatches: StockBatch[] | null;
 }
 
 const PAGE_SIZE = 1000;
@@ -134,6 +137,21 @@ export const mapOrderItem = (i: any): OrderItem => ({
   unitPriceAtSale: i.unit_price_at_sale,
   unitCostAtSale: i.unit_cost_at_sale ?? undefined,
   discountAmount: i.discount_amount,
+  batchAllocations: i.batch_allocations ?? undefined,
+});
+
+export const mapStockBatch = (b: any): StockBatch => ({
+  id: b.id,
+  productId: b.product_id,
+  supplierId: b.supplier_id ?? undefined,
+  purchaseId: b.purchase_id ?? undefined,
+  invoiceNumber: b.invoice_number ?? undefined,
+  unitCost: Number(b.unit_cost ?? 0),
+  quantityReceived: Number(b.quantity_received ?? 0),
+  quantityRemaining: Number(b.quantity_remaining ?? 0),
+  expiryDate: b.expiry_date ?? undefined,
+  receivedAt: b.received_at,
+  note: b.note ?? undefined,
 });
 
 export const mapOrderEditLog = (l: any): OrderEditLog => ({
@@ -278,6 +296,7 @@ export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
     schedulesData,
     shiftsData,
     movementsData,
+    batchesData,
   ] = await Promise.all([
     fetchAllRows('categories', false),
     fetchOptional('units', false),
@@ -294,6 +313,7 @@ export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
     fetchOptional('supplier_payment_schedules', true),
     fetchOptional('cash_shifts', true),
     fetchOptional('cash_movements', true),
+    fetchOptional('stock_batches', true),
   ]);
 
   return {
@@ -312,5 +332,6 @@ export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
     supplierPaymentSchedules: schedulesData?.map(mapSupplierPaymentSchedule) ?? null,
     cashShifts: shiftsData?.map(mapCashShift) ?? null,
     cashMovements: movementsData?.map(mapCashMovement) ?? null,
+    stockBatches: batchesData?.map(mapStockBatch) ?? null,
   };
 }

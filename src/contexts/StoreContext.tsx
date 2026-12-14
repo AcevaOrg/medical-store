@@ -1,8 +1,21 @@
 import { APP_NAME } from '@/lib/brand';
+import {
+  allocationMoves,
+  applyMoves,
+  averageCost,
+  nearestExpiry,
+  openingBatchId,
+  pickBatches,
+  releaseAllocations,
+  remainingAllocations,
+  type StockMove,
+} from '@/lib/batches';
 import { todayLocal, nextDueDate, isValidLocalDate, toLocalISODate } from '@/lib/dates';
 import React, { useState, useEffect, useRef, useCallback, ReactNode, type Dispatch, type SetStateAction } from 'react';
 import {
   Product,
+  StockBatch,
+  BatchAllocation,
   Category,
   Unit,
   Order,
@@ -39,6 +52,7 @@ import {
   mapOrderEditLog,
   mapOrderItem,
   mapProduct,
+  mapStockBatch,
   mapSettings,
   mapSupplier,
   mapSupplierPaymentSchedule,
@@ -65,6 +79,7 @@ import {
   describeExchange,
   editBlockReason,
   exchangeBlockReason,
+  getActiveExchanges,
   getReturnableLines,
   isExchangeOrder,
   type ExchangeNewItem,
@@ -124,7 +139,8 @@ export interface BillEditLine {
 export interface StoreContextType {
   // Products (the functions returning boolean say whether the change was made; refusals are shown as a toast)
   products: Product[];
-  addProduct: (product: Omit<Product, 'id'>) => boolean;
+  /** `supplierId` records who the opening stock came from. */
+  addProduct: (product: Omit<Product, 'id'>, supplierId?: string) => boolean;
   updateProduct: (id: string, product: Partial<Product>) => boolean;
   deleteProducts: (ids: string[]) => void;
   adjustProductStock: (productId: string, delta: number, reason?: string, orderId?: string) => Promise<void>;
@@ -204,6 +220,10 @@ export interface StoreContextType {
     note?: string;
   }) => boolean;
   getSupplierPurchases: (supplierId: string) => SupplierPurchase[];
+  /** Deliveries of every product, with what is left of each (see StockBatch). */
+  stockBatches: StockBatch[];
+  /** Corrects a batch's cost, expiry or supplier. Quantities only change through stock changes. */
+  updateStockBatch: (id: string, updates: StockBatchUpdates) => boolean;
   /** `amount` is signed (negative = payment); `purchaseDate` is YYYY-MM-DD; an empty invoice number clears it. */
   updateSupplierPurchase: (
     id: string,
@@ -295,6 +315,8 @@ export interface StoreContextType {
   manualSync: () => Promise<void>;
   syncStatus: SyncStatus;
 }
+
+export type StockBatchUpdates = Partial<Pick<StockBatch, 'unitCost' | 'expiryDate' | 'supplierId'>>;
 
 export interface SyncStatus {
   online: boolean;
@@ -460,6 +482,7 @@ const orderItemRow = (item: OrderItem) => ({
   quantity: item.quantity,
   unit_price_at_sale: item.unitPriceAtSale,
   unit_cost_at_sale: item.unitCostAtSale ?? null,
+  batch_allocations: item.batchAllocations ?? null,
   discount_amount: item.discountAmount,
 });
 type OrderItemRow = ReturnType<typeof orderItemRow>;
@@ -538,7 +561,7 @@ const cashMovementRow = (m: CashMovement) => ({
  * Inserts are sent as upserts so a retry after a lost response never creates a duplicate.
  */
 type DbWrite =
-  | { table: string; kind: 'upsert'; rows: Record<string, unknown> | Record<string, unknown>[] }
+  | { table: string; kind: 'upsert'; rows: Record<string, unknown> | Record<string, unknown>[]; ignoreDuplicates?: boolean }
   | { table: string; kind: 'update'; values: Record<string, unknown>; eq: [string, unknown] }
   | { table: string; kind: 'delete'; eq?: [string, unknown]; in?: [string, unknown[]] };
 
@@ -579,6 +602,24 @@ function supplierPurchaseRow(p: SupplierPurchase) {
   };
 }
 
+/**
+ * A new batch as a database row. It is uploaded empty: its units arrive as movements, so a retried
+ * upload can never reset a quantity another PC has changed since.
+ */
+const stockBatchRow = (b: StockBatch) => ({
+  id: b.id,
+  product_id: b.productId,
+  supplier_id: b.supplierId ?? null,
+  purchase_id: b.purchaseId ?? null,
+  invoice_number: b.invoiceNumber ?? null,
+  unit_cost: b.unitCost,
+  quantity_received: b.quantityReceived,
+  quantity_remaining: 0,
+  expiry_date: b.expiryDate || null,
+  received_at: b.receivedAt,
+  note: b.note ?? null,
+});
+
 /** A stock change, applied by the database exactly once (see apply_stock_movement). */
 interface StockMovement {
   id: string;
@@ -587,12 +628,15 @@ interface StockMovement {
   reason: string;
   orderId?: string;
   createdAt: string;
+  /** The batch that changes too. */
+  batchId?: string;
 }
 
 async function applyStockMovement(m: StockMovement) {
-  const { error } = await supabase.rpc('apply_stock_movement', {
+  const { error } = await supabase.rpc(m.batchId ? 'apply_batch_movement' : 'apply_stock_movement', {
     p_id: m.id,
     p_product_id: m.productId,
+    ...(m.batchId ? { p_batch_id: m.batchId } : {}),
     p_delta: m.delta,
     p_reason: m.reason,
     p_order_id: m.orderId ?? null,
@@ -605,7 +649,7 @@ async function runDbWrite(write: DbWrite): Promise<void> {
   const table = supabase.from(write.table);
   let result: { error: { message?: string } | null };
   if (write.kind === 'upsert') {
-    result = await table.upsert(write.rows, { onConflict: 'id' });
+    result = await table.upsert(write.rows, { onConflict: 'id', ignoreDuplicates: write.ignoreDuplicates });
     if (isMissingCostColumnError(result.error) && Array.isArray(write.rows)) {
       result = await supabase.from(write.table).upsert(withoutCostColumn(write.rows), { onConflict: 'id' });
     }
@@ -643,7 +687,7 @@ const MAX_DATABASE_ERROR_RETRIES = 5;
 const BACKGROUND_REFRESH_MS = 60000;
 const FULL_REFRESH_WHEN_LIVE_MS = 10 * 60000;
 // The database version this app needs (see MULTI_PC_SETUP.sql); uploads wait until it is there.
-const REQUIRED_SCHEMA_VERSION = 3;
+const REQUIRED_SCHEMA_VERSION = 5;
 // Check-in/check-out shifts need version 4, but it is optional: until the database has it, shifts
 // stay on this PC (and upload once it is there) while everything else uploads as usual.
 const SHIFTS_SCHEMA_VERSION = 4;
@@ -655,7 +699,7 @@ const SHIFTS_RECHECK_MS = 2 * 60000;
 const LIVE_TABLES = [
   'products', 'orders', 'order_items', 'customers', 'customer_transactions', 'customer_reminders',
   'suppliers', 'supplier_purchases', 'supplier_payment_schedules', 'categories', 'units', 'store_settings',
-  'order_edit_logs',
+  'order_edit_logs', 'stock_batches',
 ];
 
 interface LiveChange {
@@ -663,6 +707,17 @@ interface LiveChange {
   eventType: 'INSERT' | 'UPDATE' | 'DELETE';
   row: Record<string, unknown>;
   oldRow: Record<string, unknown>;
+}
+
+/** Two sets of allocations as one, adding up units from the same batch. */
+function mergeAllocations(first: BatchAllocation[], second: BatchAllocation[]): BatchAllocation[] {
+  const merged = first.map((a) => ({ ...a }));
+  for (const a of second) {
+    const same = merged.find((m) => m.batchId === a.batchId);
+    if (same) same.quantity += a.quantity;
+    else merged.push({ ...a });
+  }
+  return merged;
 }
 
 function generateId(): string {
@@ -693,6 +748,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [orderEditLogs, setOrderEditLogs] = useState<OrderEditLog[]>([]);
   const [cashShifts, setCashShifts] = useState<CashShift[]>([]);
   const [cashMovements, setCashMovements] = useState<CashMovement[]>([]);
+  const [stockBatches, setStockBatches] = useState<StockBatch[]>([]);
   const [pendingSyncOps, setPendingSyncOps] = useState<PendingSyncOperation[]>(() => loadPendingSyncQueue());
   const [loading, setLoading] = useState(true);
   // Local (IndexedDB) copies are only written once the initial load has finished,
@@ -1051,6 +1107,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           /** Newer entries: received stock arrives as movements and product rows carry no stock figure. */
           stockMovements?: StockMovement[];
           purchases: SupplierPurchase[];
+          batches?: StockBatch[];
         };
         const viaMovements = Array.isArray(payload.stockMovements);
 
@@ -1083,6 +1140,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               .eq('id', item.productId);
             if (error) throw error;
           }
+        }
+        if (payload.batches && payload.batches.length > 0) {
+          const { error } = await supabase
+            .from('stock_batches')
+            .upsert(payload.batches.map(stockBatchRow), { onConflict: 'id', ignoreDuplicates: true });
+          if (error) throw error;
         }
         for (const movement of payload.stockMovements || []) await applyStockMovement(movement);
 
@@ -1363,12 +1426,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const dataRef = useRef({
     products, units, categories, orders, orderItems, settings, customers, customerTransactions,
     customerReminders, suppliers, supplierPurchases, supplierPaymentSchedules, orderEditLogs,
-    cashShifts, cashMovements,
+    cashShifts, cashMovements, stockBatches,
   });
   dataRef.current = {
     products, units, categories, orders, orderItems, settings, customers, customerTransactions,
     customerReminders, suppliers, supplierPurchases, supplierPaymentSchedules, orderEditLogs,
-    cashShifts, cashMovements,
+    cashShifts, cashMovements, stockBatches,
   };
   const cloudLoadInProgressRef = useRef(false);
   // Bill history entries found only on this PC that were queued for upload this session.
@@ -1401,6 +1464,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const next = mergeCloudShifts(snap.cashShifts, current.cashShifts);
       if (changed(current.cashShifts, next)) setCashShifts(next);
     }
+    if (snap.stockBatches && changed(current.stockBatches, snap.stockBatches)) setStockBatches(snap.stockBatches);
     if (snap.cashMovements) {
       const next = mergeCloudMovements(snap.cashMovements, current.cashMovements);
       if (changed(current.cashMovements, next)) setCashMovements(next);
@@ -1529,6 +1593,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         upsert(setCashShifts, incoming, true);
         break;
       }
+      case 'stock_batches':
+        upsert(setStockBatches, isDelete ? null : mapStockBatch(row));
+        break;
       case 'cash_movements':
         upsert(setCashMovements, isDelete ? null : mapCashMovement(row));
         break;
@@ -1683,6 +1750,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setSupplierPurchases(await loadArrayFromDexie('supplierPurchases'));
       setSupplierPaymentSchedules(await loadArrayFromDexie('supplierPaymentSchedules'));
       setOrderEditLogs(await loadArrayFromDexie('orderEditLogs'));
+      setStockBatches(await loadArrayFromDexie('stockBatches'));
       // Merged, not replaced: this also runs again right after sign-in, and a check-in made while it
       // was still reading must not be wiped by the older saved copy.
       const storedShifts: CashShift[] = await loadArrayFromDexie('cashShifts');
@@ -1872,6 +1940,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [cashMovements, isHydrated]);
 
   useEffect(() => {
+    if (!isHydrated) return;
+    void saveArrayToDexie('stockBatches', stockBatches);
+  }, [stockBatches, isHydrated]);
+
+  useEffect(() => {
     document.title = settings.storeName?.trim() || APP_NAME;
   }, [settings.storeName]);
 
@@ -1927,14 +2000,119 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return null;
   };
 
+  // Like productsRef: the latest batches, so two changes in a row build on each other.
+  const stockBatchesRef = useRef(stockBatches);
+  stockBatchesRef.current = stockBatches;
+
+  /** A product shows the nearest expiry of the stock it still has, once its batches carry dates. */
+  const expiryFor = (product: Product, batches: StockBatch[]) => {
+    const own = batches.filter((b) => b.productId === product.id);
+    return own.some((b) => b.expiryDate) ? nearestExpiry(own) : product.expiryDate;
+  };
+
+  const saveStockBatches = (added: StockBatch[]) => {
+    if (added.length === 0 || !import.meta.env.VITE_SUPABASE_URL) return;
+    enqueuePendingSync('db_writes', {
+      writes: [{ table: 'stock_batches', kind: 'upsert', ignoreDuplicates: true, rows: added.map(stockBatchRow) }],
+    });
+  };
+
+  /**
+   * The one place stock changes: moves units in or out of batches and the product's total with
+   * them. Each move is uploaded as a movement the database applies once, so sales on several PCs
+   * add up instead of overwriting each other.
+   */
+  const moveStock = (productId: string, moves: StockMove[], reason: string, orderId?: string) => {
+    const current = productsRef.current.find((p) => p.id === productId);
+    const real = moves.filter((m) => m.delta !== 0);
+    if (!current || real.length === 0) return;
+    const createdAt = new Date().toISOString();
+    const { batches, created } = applyMoves(stockBatchesRef.current, productId, real, createdAt);
+    stockBatchesRef.current = batches;
+    setStockBatches((prev) => applyMoves(prev, productId, real, createdAt).batches);
+
+    const stockQuantity = current.stockQuantity + real.reduce((sum, m) => sum + m.delta, 0);
+    const expiryDate = expiryFor(current, batches);
+    const changes = { stockQuantity, expiryDate };
+    productsRef.current = productsRef.current.map((p) => (p.id === productId ? { ...p, ...changes } : p));
+    setProducts((prev) => prev.map((p) => (p.id === productId ? { ...p, ...changes } : p)));
+
+    if (!import.meta.env.VITE_SUPABASE_URL) return;
+    saveStockBatches(created);
+    for (const move of real) {
+      enqueuePendingSync('stock_movement', {
+        movement: { id: generateId(), productId, batchId: move.batchId, delta: move.delta, reason, orderId, createdAt },
+      });
+    }
+    if (expiryDate !== current.expiryDate) {
+      enqueuePendingSync('product_update', { id: productId, dbUpdates: { expiry_date: expiryDate || null } });
+    }
+  };
+
+  /** Stock that did not come through a supplier delivery (its supplier may still be noted). */
+  const addStockAsBatch = (product: Product, quantity: number, reason: string, supplierId?: string) => {
+    const opening = openingBatchId(product.id);
+    const batch: StockBatch = {
+      id: stockBatchesRef.current.some((b) => b.id === opening) ? generateId() : opening,
+      productId: product.id,
+      supplierId: supplierId || undefined,
+      unitCost: product.costPrice,
+      quantityReceived: quantity,
+      quantityRemaining: 0,
+      expiryDate: product.expiryDate || undefined,
+      receivedAt: new Date().toISOString(),
+    };
+    stockBatchesRef.current = [...stockBatchesRef.current, batch];
+    setStockBatches((prev) => [...prev, batch]);
+    saveStockBatches([batch]);
+    moveStock(product.id, [{ batchId: batch.id, supplierId: batch.supplierId, unitCost: batch.unitCost, delta: quantity }], reason);
+  };
+
+  const updateStockBatch = (id: string, updates: StockBatchUpdates): boolean => {
+    const old = stockBatchesRef.current.find((b) => b.id === id);
+    if (!old) return false;
+    if (updates.unitCost !== undefined && !(updates.unitCost >= 0)) {
+      toast.error('Cost must be 0 or more');
+      return false;
+    }
+    const next = { ...old, ...updates };
+    const batches = stockBatchesRef.current.map((b) => (b.id === id ? next : b));
+    stockBatchesRef.current = batches;
+    setStockBatches((prev) => prev.map((b) => (b.id === id ? next : b)));
+
+    const product = productsRef.current.find((p) => p.id === old.productId);
+    const expiryDate = product ? expiryFor(product, batches) : undefined;
+    if (product && expiryDate !== product.expiryDate) {
+      productsRef.current = productsRef.current.map((p) => (p.id === product.id ? { ...p, expiryDate } : p));
+      setProducts((prev) => prev.map((p) => (p.id === product.id ? { ...p, expiryDate } : p)));
+      if (import.meta.env.VITE_SUPABASE_URL) {
+        enqueuePendingSync('product_update', { id: product.id, dbUpdates: { expiry_date: expiryDate || null } });
+      }
+    }
+    if (import.meta.env.VITE_SUPABASE_URL) {
+      enqueuePendingSync('db_writes', {
+        writes: [
+          {
+            table: 'stock_batches',
+            kind: 'update',
+            eq: ['id', id],
+            values: { unit_cost: next.unitCost, expiry_date: next.expiryDate || null, supplier_id: next.supplierId ?? null },
+          },
+        ],
+      });
+    }
+    return true;
+  };
+
   // Product functions
-  const addProduct = (product: Omit<Product, 'id'>): boolean => {
+  const addProduct = (product: Omit<Product, 'id'>, supplierId?: string): boolean => {
     const problem = missingProductReference(product);
     if (problem) {
       toast.error(problem);
       return false;
     }
-    const newProduct = { ...product, id: generateId() };
+    // The product starts empty; its opening stock arrives as a batch.
+    const newProduct = { ...product, id: generateId(), stockQuantity: 0 };
 
     // Optimistic update
     productsRef.current = [...productsRef.current, newProduct];
@@ -1942,20 +2120,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     if (import.meta.env.VITE_SUPABASE_URL) {
       enqueuePendingSync('product_add', { newProduct, omitStock: true });
-      if (newProduct.stockQuantity) {
-        enqueuePendingSync('stock_movement', {
-          movement: {
-            id: generateId(),
-            productId: newProduct.id,
-            delta: newProduct.stockQuantity,
-            reason: 'Opening stock',
-            createdAt: new Date().toISOString(),
-          },
-        });
-      }
     } else {
       void saveArrayToDexie('products', productsRef.current);
     }
+    if (product.stockQuantity > 0) addStockAsBatch(newProduct, product.stockQuantity, 'Opening stock', supplierId);
+    else if (product.stockQuantity < 0) void adjustProductStock(newProduct.id, product.stockQuantity, 'Opening stock');
     return true;
   };
 
@@ -1965,17 +2134,33 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       toast.error(problem);
       return false;
     }
-    // A changed stock figure (e.g. a stock count typed in on the product form) is uploaded as the
+    // A changed stock figure (e.g. a stock count typed in on the product form) is applied as the
     // difference, so sales made meanwhile on the other PC are not wiped out.
-    const stockBefore = productsRef.current.find((p) => p.id === id)?.stockQuantity;
+    const before = productsRef.current.find((p) => p.id === id);
     const stockDelta =
-      updates.stockQuantity !== undefined && stockBefore !== undefined ? updates.stockQuantity - stockBefore : 0;
-    productsRef.current = productsRef.current.map((p) => (p.id === id ? { ...p, ...updates } : p));
+      updates.stockQuantity !== undefined && before ? updates.stockQuantity - before.stockQuantity : 0;
+    const { stockQuantity: _stock, ...fields } = updates;
+    productsRef.current = productsRef.current.map((p) => (p.id === id ? { ...p, ...fields } : p));
 
     // Optimistic update
     setProducts((prev) =>
-      prev.map((p) => (p.id === id ? { ...p, ...updates } : p))
+      prev.map((p) => (p.id === id ? { ...p, ...fields } : p))
     );
+
+    // A corrected cost or expiry also applies to the stock it describes: the batches with no
+    // supplier, or the only batch left. Supplier batches are corrected under Batches.
+    const costChanged = updates.costPrice !== undefined && updates.costPrice !== before?.costPrice;
+    const expiryChanged =
+      updates.expiryDate !== undefined && (updates.expiryDate || undefined) !== (before?.expiryDate || undefined);
+    if (costChanged || expiryChanged) {
+      const inStock = stockBatchesRef.current.filter((b) => b.productId === id && b.quantityRemaining > 0);
+      for (const batch of inStock) {
+        const changes: StockBatchUpdates = {};
+        if (costChanged && !batch.supplierId) changes.unitCost = updates.costPrice;
+        if (expiryChanged && (!batch.supplierId || inStock.length === 1)) changes.expiryDate = updates.expiryDate || undefined;
+        if (Object.keys(changes).length > 0) updateStockBatch(batch.id, changes);
+      }
+    }
 
     if (import.meta.env.VITE_SUPABASE_URL) {
       const dbUpdates: Record<string, unknown> = {};
@@ -1991,11 +2176,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (updates.barcode !== undefined) dbUpdates.barcode = updates.barcode || null;
       if (updates.barcodeEnabled !== undefined) dbUpdates.barcode_enabled = updates.barcodeEnabled;
 
-      if (stockDelta !== 0) {
-        enqueuePendingSync('stock_movement', {
-          movement: { id: generateId(), productId: id, delta: stockDelta, reason: 'Stock adjusted', createdAt: new Date().toISOString() },
-        });
-      }
       // Avoid a DB call with an empty update payload (can cause a 400 in PostgREST).
       if (Object.keys(dbUpdates).length > 0) {
         enqueuePendingSync('product_update', { id, dbUpdates });
@@ -2003,23 +2183,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     } else {
       void saveArrayToDexie('products', productsRef.current);
     }
+    if (stockDelta !== 0) void adjustProductStock(id, stockDelta);
     return true;
   };
 
-  // Change stock by an amount (negative = sold) starting from the current value, not from a copy
-  // of the product taken earlier (cart item, open dialog, ...). Uploaded as a movement the
-  // database applies once, so sales on several PCs add up instead of overwriting each other.
+  // A manual change of stock (stock count, quick add, a bill line without batch records). Added
+  // units become a batch with no supplier; removed ones leave the earliest expiry first.
   const adjustProductStock = (productId: string, delta: number, reason = 'Stock adjusted', orderId?: string) => {
     const current = productsRef.current.find((p) => p.id === productId);
     if (!current || delta === 0) return Promise.resolve();
-    const stockQuantity = current.stockQuantity + delta;
-    productsRef.current = productsRef.current.map((p) => (p.id === productId ? { ...p, stockQuantity } : p));
-    setProducts((prev) => prev.map((p) => (p.id === productId ? { ...p, stockQuantity } : p)));
-
-    if (import.meta.env.VITE_SUPABASE_URL) {
-      enqueuePendingSync('stock_movement', {
-        movement: { id: generateId(), productId, delta, reason, orderId, createdAt: new Date().toISOString() },
-      });
+    if (delta > 0) {
+      addStockAsBatch(current, delta, reason);
+    } else {
+      const picked = pickBatches(stockBatchesRef.current, productId, -delta, current.costPrice);
+      moveStock(productId, allocationMoves(picked, -1), reason, orderId);
     }
     return Promise.resolve();
   };
@@ -2030,9 +2207,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const removing = new Set(ids);
     productsRef.current = productsRef.current.filter((p) => !removing.has(p.id));
     setProducts((prev) => prev.filter((p) => !removing.has(p.id)));
+    stockBatchesRef.current = stockBatchesRef.current.filter((b) => !removing.has(b.productId));
+    setStockBatches((prev) => prev.filter((b) => !removing.has(b.productId)));
 
     if (import.meta.env.VITE_SUPABASE_URL) {
       enqueuePendingSync('product_delete', { ids });
+      enqueuePendingSync('db_writes', { writes: [{ table: 'stock_batches', kind: 'delete', in: ['product_id', ids] }] });
     } else {
       void saveArrayToDexie('products', productsRef.current);
     }
@@ -2569,26 +2749,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       customerId,
     };
 
-    const newOrderItems: OrderItem[] = items.map((item, index) => ({
-      id: generateId(),
-      orderId: order.id,
-      productId: item.product.id,
-      productName: item.product.name,
-      productSku: item.product.sku,
-      quantity: item.quantity,
-      unitPriceAtSale: item.product.sellingPrice,
-      unitCostAtSale: item.product.costPrice,
-      discountAmount: itemDiscounts[index],
-    }));
+    // Each line records the batches it takes from, earliest expiry first, and their cost.
+    const newOrderItems: OrderItem[] = items.map((item, index) => {
+      const product = productsRef.current.find((p) => p.id === item.product.id);
+      const allocations = product
+        ? pickBatches(stockBatchesRef.current, product.id, item.quantity, product.costPrice, todayLocal())
+        : undefined;
+      if (product && allocations) moveStock(product.id, allocationMoves(allocations, -1), 'Sale', order.id);
+      return {
+        id: generateId(),
+        orderId: order.id,
+        productId: item.product.id,
+        productName: item.product.name,
+        productSku: item.product.sku,
+        quantity: item.quantity,
+        unitPriceAtSale: item.product.sellingPrice,
+        unitCostAtSale: (allocations && averageCost(allocations)) ?? item.product.costPrice,
+        batchAllocations: allocations,
+        discountAmount: itemDiscounts[index],
+      };
+    });
 
     // Optimistic update
     setOrders((prev) => [order, ...prev]);
     setOrderItems((prev) => [...prev, ...newOrderItems]);
-
-    // Update stock from the current level (the cart's product copy may be out of date)
-    items.forEach((item) => {
-      void adjustProductStock(item.product.id, -item.quantity, 'Sale', order.id);
-    });
 
     // If credit sale with customer, add credit transaction (Digi Khata)
     if (paymentMethod === 'credit' && customerId) {
@@ -2723,7 +2907,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     // Put stock back. On an exchange the returned goods (negative lines) go out of stock again.
     for (const item of relatedItems) {
-      await adjustProductStock(item.productId, item.quantity, exchange ? 'Exchange cancelled' : 'Bill cancelled', id);
+      const reason = exchange ? 'Exchange cancelled' : 'Bill cancelled';
+      if (item.batchAllocations) moveStock(item.productId, allocationMoves(item.batchAllocations, 1), reason, id);
+      else await adjustProductStock(item.productId, item.quantity, reason, id);
     }
 
     await updateOrder(id, { status: 'refunded' });
@@ -2838,8 +3024,40 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
     }
 
-    for (const [productId, delta] of stockDeltas) {
-      if (delta !== 0) await adjustProductStock(productId, delta, 'Bill edited', id);
+    // Batch by batch: units coming off a line go back where they came from, then the lines that
+    // grew take theirs.
+    const used = new Set<string>();
+    const plan = newItems.map((line) => {
+      const source = sourceOf(line);
+      const own = source && !used.has(source.id) && source.productId === (line.productId || '') ? source : undefined;
+      if (own) used.add(own.id);
+      return { source: own, allocations: own?.batchAllocations };
+    });
+    for (const old of oldItems) {
+      if (used.has(old.id)) continue;
+      if (old.batchAllocations) moveStock(old.productId, allocationMoves(old.batchAllocations, 1), 'Bill edited', id);
+      else await adjustProductStock(old.productId, old.quantity, 'Bill edited', id);
+    }
+    for (const [index, line] of newItems.entries()) {
+      const { source } = plan[index];
+      if (!source) continue;
+      const fewer = source.quantity - line.quantity;
+      if (!source.batchAllocations) {
+        if (fewer !== 0) await adjustProductStock(line.productId, fewer, 'Bill edited', id);
+      } else if (fewer > 0) {
+        const { released, kept } = releaseAllocations(source.batchAllocations, fewer);
+        moveStock(line.productId, allocationMoves(released, 1), 'Bill edited', id);
+        plan[index].allocations = kept;
+      }
+    }
+    for (const [index, line] of newItems.entries()) {
+      const { source, allocations } = plan[index];
+      const more = line.quantity - (source?.quantity ?? 0);
+      const product = productsRef.current.find((p) => p.id === line.productId);
+      if (!product || more <= 0 || (source && !source.batchAllocations)) continue;
+      const picked = pickBatches(stockBatchesRef.current, product.id, more, product.costPrice, todayLocal());
+      moveStock(product.id, allocationMoves(picked, -1), 'Bill edited', id);
+      plan[index].allocations = mergeAllocations(allocations ?? [], picked);
     }
 
     // --- Recalculate totals (keeps the bill's cart-wide discount and the tax rate it was sold with) ---
@@ -2873,8 +3091,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
 
     // --- New lines ---
-    const newOrderItems: OrderItem[] = newItems.map((item) => {
+    const newOrderItems: OrderItem[] = newItems.map((item, index) => {
       const source = sourceOf(item);
+      const { allocations } = plan[index];
       const product = item.productId ? productsRef.current.find((p) => p.id === item.productId) : undefined;
       return {
         id: generateId(),
@@ -2886,7 +3105,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         quantity: item.quantity,
         unitPriceAtSale: item.unitPrice,
         // Keep the cost recorded when the bill was made; only newly added products use today's cost.
-        unitCostAtSale: source?.unitCostAtSale ?? product?.costPrice,
+        unitCostAtSale: (allocations && averageCost(allocations)) ?? source?.unitCostAtSale ?? product?.costPrice,
+        batchAllocations: allocations,
         discountAmount: item.discountAmount,
       };
     });
@@ -2964,7 +3184,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (!Number.isInteger(quantity) || quantity < 0 || quantity > line.returnable) {
         throw new Error(`Only ${line.returnable} x ${line.item.productName} can be returned.`);
       }
-      returnInputs.push({ item: line.item, alreadyReturned: line.returned, quantity });
+      // The units go back to the batches this line took them from, less what came back before.
+      let allocations: BatchAllocation[] | undefined;
+      if (line.item.batchAllocations) {
+        const exchangeIds = new Set(getActiveExchanges(original.id, orders).map((o) => o.id));
+        const returnedBefore = orderItems
+          .filter((i) => exchangeIds.has(i.orderId) && i.quantity < 0 && i.productId === line.item.productId)
+          .flatMap((i) => i.batchAllocations ?? []);
+        const { released } = releaseAllocations(remainingAllocations(line.item.batchAllocations, returnedBefore), quantity);
+        if (released.reduce((sum, a) => sum + a.quantity, 0) === quantity) allocations = released;
+      }
+      returnInputs.push({ item: line.item, alreadyReturned: line.returned, quantity, allocations });
     }
     if (returnInputs.length === 0) throw new Error('Choose at least one item the customer is bringing back.');
 
@@ -3007,6 +3237,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const customer = settlement.customerId ? customers.find((c) => c.id === settlement.customerId) : undefined;
     if (paymentMethod === 'credit' && !customer) {
       throw new Error('Choose the customer whose account this goes on.');
+    }
+
+    // Which batches the new goods come from, counting the returned units as back on the shelf.
+    let shelf = stockBatchesRef.current;
+    const now = new Date().toISOString();
+    for (const r of returnInputs) {
+      if (r.allocations) shelf = applyMoves(shelf, r.item.productId, allocationMoves(r.allocations, 1), now).batches;
+    }
+    for (const n of newInputs) {
+      const allocations = pickBatches(shelf, n.productId, n.quantity, n.unitCost ?? 0, todayLocal());
+      shelf = applyMoves(shelf, n.productId, allocationMoves(allocations, -1), now).batches;
+      n.allocations = allocations;
+      n.unitCost = averageCost(allocations) ?? n.unitCost;
     }
 
     const { lines, totals } = computeExchange({
@@ -3063,7 +3306,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     // Returned goods go back into stock, new goods come out of it (deleted products are skipped).
     for (const item of exchangeItems) {
-      await adjustProductStock(item.productId, -item.quantity, item.quantity < 0 ? 'Exchange return' : 'Exchange', id);
+      const reason = item.quantity < 0 ? 'Exchange return' : 'Exchange';
+      if (item.batchAllocations) moveStock(item.productId, allocationMoves(item.batchAllocations, -1), reason, id);
+      else await adjustProductStock(item.productId, -item.quantity, reason, id);
     }
 
     // Settled on the customer's account: what they owe goes up, or a refund takes it down.
@@ -3570,14 +3815,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       ? input.invoiceNumber.trim()
       : `INV-${purchaseDate.replace(/-/g, '')}-${Date.now().toString().slice(-6)}`;
 
-    const productsToUpdate = [...productsRef.current];
     let totalPurchaseAmount = 0;
-
     const itemSummaries: string[] = [];
-
-    // Track which products actually changed for Supabase sync, and how much stock each received.
-    const changedProductIds = new Set<string>();
-    const receivedQuantities = new Map<string, number>();
+    const purchaseId = generateId();
+    // One batch per row: the same product bought from another supplier stays a separate batch.
+    const batches: StockBatch[] = [];
 
     for (const item of input.items) {
       const quantity = Math.floor(item.quantity);
@@ -3586,64 +3828,33 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return false;
       }
 
-      const originalProduct = productsRef.current.find((p) => p.id === item.productId);
-      if (!originalProduct) {
+      const product = productsRef.current.find((p) => p.id === item.productId);
+      if (!product) {
         toast.error('One or more products were not found');
         return false;
       }
 
-      const resolvedUnitCost = item.unitCost !== undefined ? item.unitCost : originalProduct.costPrice;
-      if (!Number.isFinite(resolvedUnitCost) || resolvedUnitCost < 0) {
+      const unitCost = item.unitCost !== undefined ? item.unitCost : product.costPrice;
+      if (!Number.isFinite(unitCost) || unitCost < 0) {
         toast.error('Unit cost must be a valid non-negative number');
         return false;
       }
 
-      const itemExpiry = item.expiryDate || originalProduct.expiryDate;
-      const newBatchSku = itemExpiry
-        ? `${originalProduct.sku}-EXP-${itemExpiry.replace(/-/g, '')}`
-        : `${originalProduct.sku}-B${Date.now().toString().slice(-4)}`;
-
-      // Find if a product with same SKU AND same Expiry exists, or the batch made for that expiry
-      // last time (otherwise a second delivery would create another product with the same SKU).
-      let targetProduct = productsToUpdate.find(
-        (p) =>
-          (p.sku === originalProduct.sku && (p.expiryDate === itemExpiry || (!p.expiryDate && !itemExpiry))) ||
-          (!!itemExpiry && p.sku === newBatchSku)
-      );
-
-      if (!targetProduct) {
-        // Create a new batch clone
-        targetProduct = {
-          ...originalProduct,
-          id: generateId(),
-          sku: newBatchSku,
-          expiryDate: itemExpiry,
-          stockQuantity: 0,
-          costPrice: resolvedUnitCost,
-        };
-        productsToUpdate.push(targetProduct);
-        toast.info(`Created new batch for ${originalProduct.name} (Exp: ${itemExpiry || 'None'})`);
-      }
-
-      const amount = Number((resolvedUnitCost * quantity).toFixed(2));
-      totalPurchaseAmount += amount;
-
-      itemSummaries.push(`${originalProduct.name} x${quantity}`);
-
-      // Update the target product
-      const targetIndex = productsToUpdate.findIndex(p => p.id === targetProduct!.id);
-      productsToUpdate[targetIndex] = {
-        ...productsToUpdate[targetIndex],
-        stockQuantity: productsToUpdate[targetIndex].stockQuantity + quantity,
-        costPrice: resolvedUnitCost,
-      };
-      
-      changedProductIds.add(productsToUpdate[targetIndex].id);
-      receivedQuantities.set(
-        productsToUpdate[targetIndex].id,
-        (receivedQuantities.get(productsToUpdate[targetIndex].id) || 0) + quantity
-      );
-
+      totalPurchaseAmount += Number((unitCost * quantity).toFixed(2));
+      itemSummaries.push(`${product.name} x${quantity}`);
+      batches.push({
+        id: generateId(),
+        productId: product.id,
+        supplierId: supplier.id,
+        purchaseId,
+        invoiceNumber: resolvedInvoiceNumber,
+        unitCost,
+        quantityReceived: quantity,
+        quantityRemaining: 0,
+        expiryDate: item.expiryDate || undefined,
+        receivedAt: createdAt,
+        note: item.note || undefined,
+      });
     }
 
     const paidAmount = Number((input.paidAmount ?? 0).toFixed(2));
@@ -3657,7 +3868,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
 
     const invoicePurchase: SupplierPurchase = {
-      id: generateId(),
+      id: purchaseId,
       supplierId: supplier.id,
       // Always starts with "Stock intake" so the ledger can tell this entry also added stock.
       description:
@@ -3684,21 +3895,37 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const ledgerEntries = paymentPurchase ? [invoicePurchase, paymentPurchase] : [invoicePurchase];
 
     // Optimistic Update
-    productsRef.current = productsToUpdate;
-    setProducts(productsToUpdate);
+    const received = batches.map((b) => ({ ...b, quantityRemaining: b.quantityReceived }));
+    const nextBatches = [...stockBatchesRef.current, ...received];
+    stockBatchesRef.current = nextBatches;
+    setStockBatches((prev) => [...prev, ...received]);
+
+    const changedProducts = new Map<string, Product>();
+    for (const batch of received) {
+      const product = changedProducts.get(batch.productId) ?? productsRef.current.find((p) => p.id === batch.productId)!;
+      changedProducts.set(batch.productId, {
+        ...product,
+        stockQuantity: product.stockQuantity + batch.quantityReceived,
+        costPrice: batch.unitCost,
+        expiryDate: expiryFor(product, nextBatches),
+      });
+    }
+    productsRef.current = productsRef.current.map((p) => changedProducts.get(p.id) ?? p);
+    setProducts((prev) => prev.map((p) => changedProducts.get(p.id) ?? p));
     supplierPurchasesRef.current = [...ledgerEntries, ...supplierPurchasesRef.current];
     setSupplierPurchases((prev) => [...ledgerEntries, ...prev]);
     setSuppliers((prev) => prev.map((s) => (s.id === supplier.id ? applySupplierLedger(s, { added: ledgerEntries }) : s)));
 
     // Uploaded in the background through the sync queue.
     if (import.meta.env.VITE_SUPABASE_URL) {
-      const productsToSync = productsToUpdate.filter((p) => changedProductIds.has(p.id));
       enqueuePendingSync('supplier_stock_receive_batch', {
-        productUpserts: productsToSync,
-        stockMovements: [...receivedQuantities].map(([productId, delta]) => ({
+        productUpserts: [...changedProducts.values()],
+        batches,
+        stockMovements: batches.map((b) => ({
           id: generateId(),
-          productId,
-          delta,
+          productId: b.productId,
+          batchId: b.id,
+          delta: b.quantityReceived,
           reason: `Received from ${supplier.name} (${resolvedInvoiceNumber})`,
           createdAt,
         })),
@@ -3986,6 +4213,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         getSupplierPaymentSchedules,
         getDueSupplierPaymentSchedules,
         markSupplierSchedulePaid,
+        stockBatches,
+        updateStockBatch,
         orders,
         orderItems,
         orderEditLogs,
