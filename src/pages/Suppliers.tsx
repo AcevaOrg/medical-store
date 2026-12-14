@@ -47,6 +47,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { toast } from 'sonner';
 import { Building2, Plus, ReceiptText, CalendarClock, CalendarDays, Wrench, CheckCircle2, Printer, Trash2, Edit2 } from 'lucide-react';
+import { SupplierProducts } from '@/components/suppliers/SupplierProducts';
 
 function formatPKR(amount: number) {
   return `Rs. ${amount.toLocaleString()}`;
@@ -844,6 +845,7 @@ export default function Suppliers() {
         <TabsList>
           <TabsTrigger value="records">Supplier Records</TabsTrigger>
           <TabsTrigger value="purchases">Ledger</TabsTrigger>
+          <TabsTrigger value="products">Products</TabsTrigger>
           <TabsTrigger value="schedules">Payment Schedules</TabsTrigger>
           <TabsTrigger value="quality">Quality Checks</TabsTrigger>
         </TabsList>
@@ -909,6 +911,10 @@ export default function Suppliers() {
               </div>
             </CardContent>
           </Card>
+        </TabsContent>
+
+        <TabsContent value="products">
+          <SupplierProducts />
         </TabsContent>
 
         <TabsContent value="purchases" className="space-y-4">

@@ -56,13 +56,16 @@ import { ProductForm } from '@/components/inventory/ProductForm';
 import { QuickAddModal } from '@/components/inventory/QuickAddModal';
 import { ReceiveSupplierStockModal } from '@/components/inventory/ReceiveSupplierStockModal';
 import { UnitsModal } from '@/components/inventory/UnitsModal';
+import { ProductBatchesDialog } from '@/components/inventory/ProductBatchesDialog';
+import { stockBySupplier } from '@/lib/batches';
+import { NO_SUPPLIER_KEY, supplierLabel } from '@/lib/reports';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { parseLocalDate } from '@/lib/dates';
 import { formatPKR } from '@/pages/Analytics';
 
 export default function Inventory() {
-  const { products, units, categories, suppliers, cart, heldCarts, deleteProducts, addCategory, updateCategory, deleteCategory } =
+  const { products, units, categories, suppliers, stockBatches, cart, heldCarts, deleteProducts, addCategory, updateCategory, deleteCategory } =
     useStore();
   const [sorting, setSorting] = useState<SortingState>([]);
   const [globalFilter, setGlobalFilter] = useState('');
@@ -80,6 +83,28 @@ export default function Inventory() {
   const [deleteCategoryId, setDeleteCategoryId] = useState<string | null>(null);
   const [replacementCategoryId, setReplacementCategoryId] = useState('');
   const [bulkDeleteIds, setBulkDeleteIds] = useState<string[] | null>(null);
+  const [supplierFilter, setSupplierFilter] = useState('all');
+  const [batchesProductId, setBatchesProductId] = useState<string | null>(null);
+
+  // Batches that still have stock, per product.
+  const stockedBatches = useMemo(() => {
+    const map = new Map<string, typeof stockBatches>();
+    for (const batch of stockBatches) {
+      if (batch.quantityRemaining <= 0) continue;
+      const list = map.get(batch.productId);
+      if (list) list.push(batch);
+      else map.set(batch.productId, [batch]);
+    }
+    return map;
+  }, [stockBatches]);
+
+  const visibleProducts = useMemo(
+    () =>
+      supplierFilter === 'all'
+        ? products
+        : products.filter((p) => (stockedBatches.get(p.id) || []).some((b) => b.supplierId === supplierFilter)),
+    [products, stockedBatches, supplierFilter]
+  );
 
   const getCategoryName = (categoryId: string) => {
     return categories.find((c) => c.id === categoryId)?.name || 'Unknown';
@@ -193,16 +218,28 @@ export default function Inventory() {
         cell: ({ row }) => {
           const product = row.original;
           const status = getStockStatus(product);
+          const split = stockBySupplier(product.stockQuantity, stockedBatches.get(product.id) || []);
           return (
-            <span
-              className={cn(
-                status === 'critical' && 'stock-critical',
-                status === 'low' && 'stock-low',
-                status === 'ok' && 'stock-ok'
+            <div className="flex flex-col items-start gap-1">
+              <span
+                className={cn(
+                  status === 'critical' && 'stock-critical',
+                  status === 'low' && 'stock-low',
+                  status === 'ok' && 'stock-ok'
+                )}
+              >
+                {product.stockQuantity}
+              </span>
+              {split.some((s) => s.supplierId) && (
+                <span className="flex flex-col text-[11px] leading-tight text-muted-foreground">
+                  {split.map((s) => (
+                    <span key={s.supplierId || NO_SUPPLIER_KEY} className="whitespace-nowrap">
+                      {supplierLabel(s.supplierId || NO_SUPPLIER_KEY, suppliers)} {s.quantity}
+                    </span>
+                  ))}
+                </span>
               )}
-            >
-              {product.stockQuantity}
-            </span>
+            </div>
           );
         },
       },
@@ -210,9 +247,19 @@ export default function Inventory() {
         // Amounts without "PKR" (the header says Rs) so they stay on one line in a narrow table.
         accessorKey: 'costPrice',
         header: 'Cost (Rs)',
-        cell: ({ row }) => (
-          <span className="whitespace-nowrap">{(row.getValue('costPrice') as number).toLocaleString('en-PK')}</span>
-        ),
+        cell: ({ row }) => {
+          // A range when the stock on hand was bought at different prices.
+          const costs = (stockedBatches.get(row.original.id) || []).map((b) => b.unitCost);
+          if (costs.length === 0) costs.push(row.original.costPrice);
+          const low = Math.min(...costs);
+          const high = Math.max(...costs);
+          return (
+            <span className="whitespace-nowrap">
+              {low.toLocaleString('en-PK')}
+              {high !== low && ` – ${high.toLocaleString('en-PK')}`}
+            </span>
+          );
+        },
       },
       {
         accessorKey: 'sellingPrice',
@@ -277,21 +324,22 @@ export default function Inventory() {
       {
         id: 'actions',
         cell: ({ row }) => (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setEditingProduct(row.original)}
-          >
-            Edit
-          </Button>
+          <div className="flex flex-col items-start">
+            <Button variant="ghost" size="sm" onClick={() => setBatchesProductId(row.original.id)}>
+              Batches
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => setEditingProduct(row.original)}>
+              Edit
+            </Button>
+          </div>
         ),
       },
     ],
-    [categories, units]
+    [categories, units, suppliers, stockedBatches]
   );
 
   const table = useReactTable({
-    data: products,
+    data: visibleProducts,
     columns,
     getRowId: (row) => row.id,
     state: {
@@ -468,6 +516,27 @@ export default function Inventory() {
             className="pl-10"
           />
         </div>
+        {suppliers.length > 0 && (
+          <Select
+            value={supplierFilter}
+            onValueChange={(value) => {
+              setSupplierFilter(value);
+              setRowSelection({});
+            }}
+          >
+            <SelectTrigger className="w-52" aria-label="Supplier">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All suppliers</SelectItem>
+              {suppliers.map((s) => (
+                <SelectItem key={s.id} value={s.id}>
+                  {s.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
         {selectedCount > 0 && (
           <Button variant="destructive" size="sm" onClick={handleBulkDelete}>
             <Trash2 className="w-4 h-4 mr-2" />
@@ -755,6 +824,7 @@ export default function Inventory() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      <ProductBatchesDialog productId={batchesProductId} onClose={() => setBatchesProductId(null)} />
     </div>
   );
 }

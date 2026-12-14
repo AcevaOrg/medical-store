@@ -23,6 +23,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
 
 const productSchema = z.object({
@@ -52,7 +53,8 @@ interface ProductFormProps {
 }
 
 export function ProductForm({ product, onSuccess }: ProductFormProps) {
-  const { categories, units, products, addProduct, updateProduct } = useStore();
+  const { categories, units, products, suppliers, addProduct, updateProduct } = useStore();
+  const [supplierId, setSupplierId] = useState('none');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const form = useForm<ProductFormData>({
@@ -147,7 +149,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
         expiryDate: data.expiryDate || undefined,
         barcode: data.barcode || undefined,
         barcodeEnabled: data.barcodeEnabled || false,
-      });
+      }, supplierId === 'none' ? undefined : supplierId);
       if (!saved) {
         setIsSubmitting(false);
         return;
@@ -347,6 +349,28 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
             )}
           />
         </div>
+
+        {!product && suppliers.length > 0 && (
+          <div className="space-y-2">
+            <Label>Received from (opening stock)</Label>
+            <Select value={supplierId} onValueChange={setSupplierId}>
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">No supplier</SelectItem>
+                {suppliers.map((s) => (
+                  <SelectItem key={s.id} value={s.id}>
+                    {s.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              Only records where the stock came from. Use Receive Supplier Stock to also add the invoice to the supplier ledger.
+            </p>
+          </div>
+        )}
 
         <FormField
           control={form.control}

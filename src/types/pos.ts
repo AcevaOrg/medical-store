@@ -35,6 +35,34 @@ export interface Product {
   barcodeEnabled: boolean; // Whether barcode scanning is enabled for this product
 }
 
+/**
+ * One delivery of a product: who it came from, what it cost and how much of it is left. Stock is
+ * sold batch by batch, so profit is known per supplier.
+ */
+export interface StockBatch {
+  id: string;
+  productId: string;
+  /** Missing for stock with no supplier (opening stock, stock counts). */
+  supplierId?: string;
+  /** The supplier ledger entry of the delivery. */
+  purchaseId?: string;
+  invoiceNumber?: string;
+  unitCost: number;
+  quantityReceived: number;
+  quantityRemaining: number;
+  expiryDate?: string; // ISO date string (YYYY-MM-DD)
+  receivedAt: string;
+  note?: string;
+}
+
+/** Units of a bill line taken from one batch. Negative on goods brought back. */
+export interface BatchAllocation {
+  batchId: string;
+  supplierId?: string;
+  quantity: number;
+  unitCost: number;
+}
+
 // Customer / Digi Khata
 export interface Customer {
   id: string;
@@ -156,6 +184,8 @@ export interface OrderItem {
   unitPriceAtSale: number;
   /** Product cost price when the sale was made. Missing on sales recorded before this was tracked. */
   unitCostAtSale?: number;
+  /** Which batches the units came from. Missing on sales recorded before batches were tracked. */
+  batchAllocations?: BatchAllocation[];
   discountAmount: number;
 }
 

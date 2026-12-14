@@ -5,6 +5,7 @@ import type {
   Order,
   OrderItem,
   Product,
+  StockBatch,
   Supplier,
   SupplierPurchase,
 } from '@/types/pos';
@@ -49,6 +50,24 @@ export interface ProfitRow {
   profit: number;
   /** Profit as a percentage of sales. */
   margin: number;
+}
+
+/** Supplier key of stock and sales that no supplier delivery accounts for. */
+export const NO_SUPPLIER_KEY = 'none';
+/** Supplier key of bill lines sold before stock was tracked by supplier. */
+export const UNTRACKED_KEY = 'untracked';
+
+export function supplierLabel(key: string, suppliers: Supplier[]): string {
+  if (key === NO_SUPPLIER_KEY) return 'No supplier';
+  if (key === UNTRACKED_KEY) return 'Before supplier tracking';
+  return suppliers.find((s) => s.id === key)?.name || 'Deleted supplier';
+}
+
+export interface SupplierProfitRow extends ProfitRow {
+  productId: string;
+  supplierKey: string;
+  /** Supplier name; `label` is the product name. */
+  supplier: string;
 }
 
 export interface PaymentRow {
@@ -109,6 +128,8 @@ export interface SalesProfitReport {
   byProduct: ProfitRow[];
   byCategory: ProfitRow[];
   byCashier: ProfitRow[];
+  bySupplier: ProfitRow[];
+  byProductSupplier: SupplierProfitRow[];
 }
 
 type Acc = { label: string; orders: Set<string>; quantity: number; sales: number; cost: number };
@@ -156,8 +177,11 @@ export function buildSalesProfitReport(args: {
   products: Product[];
   categories: Category[];
   customerTransactions: CustomerTransaction[];
+  suppliers?: Supplier[];
+  stockBatches?: StockBatch[];
 }): SalesProfitReport {
-  const { range, orders, orderItems, products, categories, customerTransactions } = args;
+  const { range, orders, orderItems, products, categories, customerTransactions, suppliers = [], stockBatches = [] } = args;
+  const batchById = new Map(stockBatches.map((b) => [b.id, b]));
 
   const itemsByOrder = new Map<string, OrderItem[]>();
   for (const item of orderItems) {
@@ -172,6 +196,8 @@ export function buildSalesProfitReport(args: {
   const byProduct = new Map<string, Acc>();
   const byCategory = new Map<string, Acc>();
   const byCashier = new Map<string, Acc>();
+  const bySupplier = new Map<string, Acc>();
+  const byProductSupplier = new Map<string, Acc>();
   const byPayment = new Map<string, PaymentRow>();
 
   let count = 0;
@@ -261,6 +287,23 @@ export function buildSalesProfitReport(args: {
       addTo(byProduct, item.productId || item.productName, item.productName, billId, item.quantity, lineSales, lineCost);
       const catId = product?.categoryId || '';
       addTo(byCategory, catId || 'none', categoryName.get(catId) || 'Uncategorised', billId, item.quantity, lineSales, lineCost);
+
+      // A line's money is shared between suppliers by the units each one's batches gave.
+      const allocations = item.quantity !== 0 ? item.batchAllocations || [] : [];
+      const shares = allocations.length
+        ? allocations.map((a) => {
+            // The batch's supplier wins, so correcting it on the batch corrects past sales too.
+            const batch = batchById.get(a.batchId);
+            const supplierKey = (batch ? batch.supplierId : a.supplierId) || NO_SUPPLIER_KEY;
+            const share = a.quantity / item.quantity;
+            return { supplierKey, quantity: a.quantity, sales: lineSales * share, cost: a.quantity * a.unitCost };
+          })
+        : [{ supplierKey: UNTRACKED_KEY, quantity: item.quantity, sales: lineSales, cost: lineCost }];
+      const productKey = item.productId || item.productName;
+      for (const s of shares) {
+        addTo(bySupplier, s.supplierKey, supplierLabel(s.supplierKey, suppliers), billId, s.quantity, s.sales, s.cost);
+        addTo(byProductSupplier, `${productKey}|${s.supplierKey}`, item.productName, billId, s.quantity, s.sales, s.cost);
+      }
     });
 
     cost += orderCost;
@@ -314,6 +357,14 @@ export function buildSalesProfitReport(args: {
     byProduct: toRows(byProduct).sort(byDesc),
     byCategory: toRows(byCategory).sort(byDesc),
     byCashier: toRows(byCashier).sort(byDesc),
+    bySupplier: toRows(bySupplier).sort(byDesc),
+    byProductSupplier: toRows(byProductSupplier)
+      .map((r): SupplierProfitRow => {
+        const cut = r.key.lastIndexOf('|');
+        const supplierKey = r.key.slice(cut + 1);
+        return { ...r, productId: r.key.slice(0, cut), supplierKey, supplier: supplierLabel(supplierKey, suppliers) };
+      })
+      .sort((a, b) => a.label.localeCompare(b.label) || a.supplier.localeCompare(b.supplier)),
   };
 }
 
@@ -620,8 +671,17 @@ export interface StockRow {
   lastSoldDate: string;
 }
 
+export interface SupplierValueRow {
+  supplierKey: string;
+  supplier: string;
+  units: number;
+  costValue: number;
+}
+
 export interface StockReport {
   rows: StockRow[];
+  /** Stock on hand by the supplier it came from. */
+  bySupplier: SupplierValueRow[];
   costValue: number;
   retailValue: number;
   lowCount: number;
@@ -639,8 +699,18 @@ export function buildStockReport(args: {
   slowDays: number;
   expiryDays: number;
   today?: string;
+  suppliers?: Supplier[];
+  stockBatches?: StockBatch[];
 }): StockReport {
-  const { products, categories, orders, orderItems, slowDays, expiryDays } = args;
+  const { products, categories, orders, orderItems, slowDays, expiryDays, suppliers = [], stockBatches = [] } = args;
+  const batchesByProduct = new Map<string, StockBatch[]>();
+  for (const b of stockBatches) {
+    if (b.quantityRemaining <= 0) continue;
+    const list = batchesByProduct.get(b.productId);
+    if (list) list.push(b);
+    else batchesByProduct.set(b.productId, [b]);
+  }
+  const supplierValue = new Map<string, { units: number; costValue: number }>();
   const today = args.today || todayLocal();
   const categoryName = new Map(categories.map((c) => [c.id, c.name]));
   const orderDay = new Map<string, string>();
@@ -674,7 +744,25 @@ export function buildStockReport(args: {
     // A return of something sold before the window can leave the net below zero: that is still "not sold".
     const soldRecently = Math.max(round2(recent.get(p.id) || 0), 0);
 
-    costValue += units * p.costPrice;
+    // Value each batch at what was paid for it; stock no batch accounts for is at the latest cost.
+    let left = units;
+    let value = 0;
+    const addValue = (supplierKey: string, quantity: number, unitCost: number) => {
+      const acc = supplierValue.get(supplierKey) || { units: 0, costValue: 0 };
+      acc.units += quantity;
+      acc.costValue += quantity * unitCost;
+      supplierValue.set(supplierKey, acc);
+      value += quantity * unitCost;
+    };
+    for (const b of batchesByProduct.get(p.id) || []) {
+      const quantity = Math.min(left, b.quantityRemaining);
+      if (quantity <= 0) continue;
+      addValue(b.supplierId || NO_SUPPLIER_KEY, quantity, b.unitCost);
+      left -= quantity;
+    }
+    if (left > 0) addValue(NO_SUPPLIER_KEY, left, p.costPrice);
+
+    costValue += value;
     retailValue += units * p.sellingPrice;
     if (status === 'out') outCount += 1;
     if (status === 'low') lowCount += 1;
@@ -690,7 +778,7 @@ export function buildStockReport(args: {
       stock: p.stockQuantity,
       costPrice: p.costPrice,
       sellingPrice: p.sellingPrice,
-      costValue: round2(units * p.costPrice),
+      costValue: round2(value),
       retailValue: round2(units * p.sellingPrice),
       status,
       expiryDate: p.expiryDate ? dayOf(p.expiryDate) : '',
@@ -703,6 +791,14 @@ export function buildStockReport(args: {
 
   return {
     rows: rows.sort((a, b) => a.name.localeCompare(b.name)),
+    bySupplier: [...supplierValue]
+      .map(([supplierKey, v]) => ({
+        supplierKey,
+        supplier: supplierLabel(supplierKey, suppliers),
+        units: round2(v.units),
+        costValue: round2(v.costValue),
+      }))
+      .sort((a, b) => b.costValue - a.costValue),
     costValue: round2(costValue),
     retailValue: round2(retailValue),
     lowCount,
