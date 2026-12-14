@@ -471,7 +471,7 @@ export default function POSTerminal() {
       } else if (e.key === '+' || e.key === 'Add' || e.key === '-' || e.key === 'Subtract') {
         if (anyDialogOpen || isStartShiftOpen || showReceipt || isTypingElsewhere || cart.length === 0) return;
         if (target?.closest('[role="dialog"], [role="alertdialog"]')) return;
-        // In the search box these keys only work while it is empty (SKUs like GROC-001 contain "-").
+        // In the search box these keys only work while it is empty (SKUs like MED-001 contain "-").
         if (isSearchBox && (target as HTMLInputElement).value !== '') return;
 
         e.preventDefault();

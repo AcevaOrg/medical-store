@@ -25,7 +25,8 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useTheme } from '@/contexts/ThemeContext';
-import appIcon from '@/assets/supermart-icon.svg';
+import appIcon from '@/assets/app-icon.svg';
+import { APP_NAME } from '@/lib/brand';
 import { formatDistanceToNow } from 'date-fns';
 
 const adminNavItems = [
@@ -84,10 +85,10 @@ export function Sidebar() {
               />
             </div>
           ) : (
-            <img src={appIcon} alt="Super Mart POS" className="w-8 h-8 rounded-lg" />
+            <img src={appIcon} alt={APP_NAME} className="w-8 h-8 rounded-lg" />
           )}
           <h1 className="font-bold text-base text-white truncate">
-            {settings.storeName || 'Point of Sale'}
+            {settings.storeName || APP_NAME}
           </h1>
         </div>
         <Button
@@ -130,11 +131,11 @@ export function Sidebar() {
               />
             </div>
           ) : (
-            <img src={appIcon} alt="Super Mart POS" className="w-10 h-10 rounded-xl" />
+            <img src={appIcon} alt={APP_NAME} className="w-10 h-10 rounded-xl" />
           )}
           <div className="flex-1 min-w-0">
             <h1 className="font-bold text-lg tracking-tight text-sidebar-foreground truncate">
-              {settings.storeName || 'Point of Sale'}
+              {settings.storeName || APP_NAME}
             </h1>
             <div className="flex items-center gap-1.5">
               <div className="w-1.5 h-1.5 rounded-full bg-success animate-pulse" />

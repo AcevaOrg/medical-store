@@ -1,101 +1,72 @@
-# Modern POS System
+# Medical Store POS
 
-A futuristic, high-tech Point of Sale (POS) system built with React, Vite, Tailwind CSS, and Supabase.
+Point of sale for medical stores: billing with barcode scanning, stock and expiry tracking,
+customer and supplier ledgers, cashier shifts and reports. A Windows desktop app (Electron) built
+with React and TypeScript, using Supabase for the database. It keeps working without internet and
+uploads when the connection returns.
 
-## Features
+By Aceva Technology (PVT) LTD, +92 305 5552230.
 
-- 🚀 **Modern UI/UX**: Glassmorphism design, neon accents, and smooth animations.
-- 🛒 **POS Terminal**: Fast product search, barcode scanning support, and cart management.
-- 📦 **Inventory Management**: Track stock levels, low stock alerts, and product categories.
-- 📊 **Analytics**: Sales reporting and insights.
-- ☁️ **Cloud Database**: Real-time data persistence using Supabase.
-- 📱 **Responsive**: Works on desktop and tablet devices.
+## Setting up a new store
 
-## Tech Stack
+You need Node.js 20 or newer and a [Supabase](https://supabase.com) account.
 
-- **Frontend**: React, TypeScript, Vite
-- **Styling**: Tailwind CSS, shadcn/ui
-- **Database**: Supabase (PostgreSQL)
-- **Icons**: Lucide React
+### 1. Create the database
 
-## Prerequisites
+1. Create a new project in the Supabase dashboard.
+2. Open **SQL Editor**, paste the whole of `SUPABASE_SETUP.sql` and click **Run**.
+3. In a new query, run `MULTI_PC_SETUP.sql` the same way. It is safe to run again.
 
-- Node.js (v16 or higher)
-- npm or yarn
-- A Supabase account (free tier is sufficient)
+### 2. Deploy the staff accounts function
 
-## Setup Instructions
+**Edge Functions > Deploy a new function**, name it `manage-users`, paste
+`supabase/functions/manage-users/index.ts` and deploy. It lets an admin add staff from Settings.
 
-### 1. Clone the Repository
+### 3. Create the first admin
 
-```bash
-git clone <repository-url>
-cd POS_System
+1. **Authentication > Users > Add user**: enter the email and password and confirm the user.
+2. Run this in the SQL Editor, with that email and the person's name:
+
+```sql
+insert into public.user_roles (user_id, email, role, full_name)
+select id, email, 'admin', 'Store Owner' from auth.users where email = 'owner@example.com';
 ```
 
-### 2. Install Dependencies
+Also turn on **Leaked password protection** under Authentication.
+
+### 4. Build the installer
 
 ```bash
 npm install
+cp .env.example .env   # then fill in the Project URL and anon key (Project Settings > API)
+npm run dist
 ```
 
-### 3. Database Setup (Supabase)
+The installer and a portable version are written to `release/`:
+`Medical Store POS-Setup-<version>.exe` and `Medical Store POS-Portable-<version>.exe`.
 
-1.  **Create a Project**: Go to [supabase.com](https://supabase.com), sign up/login, and create a new project.
-2.  **Run SQL Script**:
-    *   In your Supabase project dashboard, go to the **SQL Editor** (icon on the left sidebar).
-    *   Click **New Query**.
-    *   Open the file `SUPABASE_SETUP.sql` located in the root of this project.
-    *   Copy the entire content of `SUPABASE_SETUP.sql` and paste it into the Supabase SQL Editor.
-    *   Click **Run** to create the necessary tables and security policies.
-3.  **Run the multi-PC / feature update**: in a new query, run `MULTI_PC_SETUP.sql` the same way
-    (stock movements, ledger-based balances, live updates between PCs, returns/exchanges and bill
-    history). It is safe to run again.
-4.  **After updating the app**: if the sidebar says the database needs an update, run
-    `MULTI_PC_SETUP.sql` again. Until then, sales and other changes are kept on the PC and upload
-    once it has been run.
+The build stops if `.env` is not filled in, because an app built without it runs in demo mode with
+well-known logins.
 
-### 4. Environment Configuration
+### 5. On the store's PC
 
-1.  Create a `.env` file in the root directory (you can copy `.env.example`).
-    ```bash
-    cp .env.example .env
-    ```
-2.  Get your Supabase credentials:
-    *   In your Supabase project dashboard, go to **Project Settings** (gear icon) -> **API**.
-    *   Copy the **Project URL**.
-    *   Copy the **anon** / **public** key.
-3.  Update your `.env` file:
-    ```env
-    VITE_SUPABASE_URL=your_project_url_here
-    VITE_SUPABASE_ANON_KEY=your_anon_key_here
-    ```
+Install, sign in as the admin, and open **Settings** to enter the store name, address, phone, logo,
+tax rate and receipt printer. These print on every receipt.
 
-## Running the Application
+## Updating
 
-Start the development server:
+Build and install the new version on every PC. If the sidebar says the database needs an update,
+run `MULTI_PC_SETUP.sql` again. Until then, changes are kept on the PC and upload afterwards.
+
+## Development
 
 ```bash
-npm run dev
+npm run dev            # web app at http://localhost:8080
+npm run electron:dev   # desktop window on top of the dev server
+npm run lint
 ```
 
-Open your browser and navigate to `http://localhost:8080` (or the port shown in your terminal).
+Without `.env` the app runs in demo mode with data kept on this PC only
+(`admin@pos.com` / `password`). Never hand a build like that to a customer.
 
-## Building for Production
-
-To create a production build:
-
-```bash
-npm run build
-```
-
-The built files will be in the `dist` directory.
-
-## Default Login
-
-Since this is a demo/template, the authentication is currently mocked or simplified.
-- **Admin Mode**: Access full features (Inventory, Settings).
-- **Cashier Mode**: Restricted to POS Terminal and My Sales.
-
-*(Note: If you implement full Supabase Auth, you will need to update the AuthContext to use Supabase's auth methods.)*
-# super-mart-system
+`npm run icons` regenerates `build/icon.png` and `build/icon.ico` from `build/icon.svg`.

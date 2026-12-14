@@ -1,3 +1,4 @@
+import { VENDOR_CREDIT } from '@/lib/brand';
 import { format } from 'date-fns';
 import type { Order, OrderItem } from '@/types/pos';
 import { getExchangeBreakdown, getOrderBreakdown } from '@/lib/orderMath';
@@ -202,7 +203,7 @@ export function buildReceiptBytes(
   if (settings.receiptFooterMessage) b.bold(true).wrapped(settings.receiptFooterMessage).bold(false);
   b.line(`Generated: ${format(new Date(), 'dd MMM yyyy hh:mm a')}`);
   b.rule('-');
-  b.bold(true).line('Team Axioms').bold(false).line('Contact: 03367544180');
+  b.bold(true).wrapped(VENDOR_CREDIT.name).bold(false).line(`Contact: ${VENDOR_CREDIT.phone}`);
 
   b.align('left').feed(3).cut();
   return b.build();

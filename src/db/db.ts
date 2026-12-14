@@ -46,7 +46,7 @@ export class POSDatabase extends Dexie {
   }, string>;
 
   constructor() {
-    super('SuperMartPOS');
+    super('MedicalStorePOS');
 
     this.version(2).stores({
       products: 'id, sku, categoryId, unitId',

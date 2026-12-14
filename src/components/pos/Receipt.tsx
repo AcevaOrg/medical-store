@@ -1,3 +1,4 @@
+import { VENDOR_CREDIT, VENDOR_CREDIT_TEXT } from '@/lib/brand';
 import { useStore } from '@/contexts/useStore';
 import { Order, OrderItem as OrderItemType } from '@/types/pos';
 import { format } from 'date-fns';
@@ -447,8 +448,8 @@ function printHtmlReceipt(order: Order, items: OrderItemType[], settings: Receip
           <div class="footer-generated">Generated: ${new Date().toLocaleString()}</div>
         </div>
         <div class="footer-credit">
-          <div class="team">Team Axioms</div>
-          <div>Contact: 03367544180</div>
+          <div class="team">${esc(VENDOR_CREDIT.name)}</div>
+          <div>Contact: ${esc(VENDOR_CREDIT.phone)}</div>
         </div>
       </body>
     </html>
@@ -603,7 +604,7 @@ export function Receipt({ order, showActions = false }: ReceiptProps) {
         text += `\nChange: ${formatPKR(order.changeGiven || 0)}`;
       }
       text += `\n\n${settings.receiptFooterMessage}`;
-      text += `\n\nTeam Axioms\nContact: 03367544180`;
+      text += `\n\n${VENDOR_CREDIT_TEXT}`;
       return text;
     }
     text += `Invoice: #${order.id.slice(-8).toUpperCase()}\n`;
@@ -643,7 +644,7 @@ export function Receipt({ order, showActions = false }: ReceiptProps) {
       text += `\n⚠️ *CREDIT SALE*`;
     }
     text += `\n\n${settings.receiptFooterMessage}`;
-    text += `\n\nTeam Axioms\nContact: 03367544180`;
+    text += `\n\n${VENDOR_CREDIT_TEXT}`;
     return text;
   };
 
