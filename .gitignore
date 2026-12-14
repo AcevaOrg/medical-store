@@ -54,5 +54,3 @@ ehthumbs.db
 *.sln
 *.sw?
 
-# Local credential notes
-mysupabase pass

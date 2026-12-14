@@ -1,3 +1,4 @@
+import { APP_NAME } from '@/lib/brand';
 import { todayLocal, nextDueDate, isValidLocalDate, toLocalISODate } from '@/lib/dates';
 import React, { useState, useEffect, useRef, useCallback, ReactNode, type Dispatch, type SetStateAction } from 'react';
 import {
@@ -375,12 +376,12 @@ interface SyncResult {
 }
 
 const DEFAULT_SETTINGS: StoreSettings = {
-  storeName: 'My Store',
-  address: '123 Main Street, City',
-  phone: '(555) 123-4567',
-  taxRate: 10,
+  storeName: 'Medical Store',
+  address: '',
+  phone: '',
+  taxRate: 0,
   cardFeePercent: 2,
-  receiptFooterMessage: 'Thank you for your purchase!',
+  receiptFooterMessage: 'Thank you for your visit. Get well soon!',
   allowNegativeStock: false,
 };
 
@@ -406,37 +407,32 @@ function calculateNextScheduleDate(currentDate: string, frequency: ScheduleFrequ
   return nextDueDate(currentDate, frequency);
 }
 
+// Starting units and categories when there is no database (development only).
 const SAMPLE_UNITS: Unit[] = [
   { id: 'unit-pcs', name: 'Pieces', description: 'Individual pieces' },
-  { id: 'unit-pkt', name: 'Packets', description: 'Packets/Packs' },
-  { id: 'unit-kg', name: 'Kilograms', description: 'Weight in kilograms' },
-  { id: 'unit-ltr', name: 'Liters', description: 'Volume in liters' },
-  { id: 'unit-box', name: 'Boxes', description: 'Box/carton' },
-  { id: 'unit-dozen', name: 'Dozens', description: 'Set of 12 items' },
-  { id: 'unit-gram', name: 'Grams', description: 'Weight in grams' },
+  { id: 'unit-tablet', name: 'Tablets', description: 'Single tablets' },
+  { id: 'unit-capsule', name: 'Capsules', description: 'Single capsules' },
+  { id: 'unit-strip', name: 'Strips', description: 'Strips of tablets or capsules' },
+  { id: 'unit-bottle', name: 'Bottles', description: 'Syrups, suspensions, drops' },
+  { id: 'unit-box', name: 'Boxes', description: 'Box or pack' },
+  { id: 'unit-tube', name: 'Tubes', description: 'Creams and ointments' },
+  { id: 'unit-vial', name: 'Vials/Ampoules', description: 'Injections' },
+  { id: 'unit-sachet', name: 'Sachets', description: 'Single sachets' },
   { id: 'unit-ml', name: 'Milliliters', description: 'Volume in milliliters' },
 ];
 
 const SAMPLE_CATEGORIES: Category[] = [
-  { id: 'cat-grocery', name: 'Grocery', description: 'Fresh and packaged grocery items' },
-  { id: 'cat-toys-sports', name: 'Toys/Sports', description: 'Toys and sports equipment' },
-  { id: 'cat-cleaning', name: 'Cleaning', description: 'Cleaning supplies and products' },
-  { id: 'cat-fragrances', name: 'Fragrances', description: 'Perfumes and fragrances' },
-  { id: 'cat-cosmetics', name: 'Cosmetics', description: 'Beauty and cosmetic products' },
-  { id: 'cat-food', name: 'Food', description: 'Ready-to-eat food and snacks' },
-  { id: 'cat-detergents', name: 'Detergents', description: 'Laundry and cleaning detergents' },
-  { id: 'cat-frozen', name: 'Frozen Items', description: 'Frozen foods and ice cream' },
+  { id: 'cat-tablets', name: 'Tablets', description: 'Tablet medicines' },
+  { id: 'cat-capsules', name: 'Capsules', description: 'Capsule medicines' },
+  { id: 'cat-syrups', name: 'Syrups & Suspensions', description: 'Liquid oral medicines' },
+  { id: 'cat-injections', name: 'Injections', description: 'Injectable medicines' },
+  { id: 'cat-drops', name: 'Drops', description: 'Eye, ear, nose and oral drops' },
+  { id: 'cat-creams', name: 'Creams & Ointments', description: 'Applied to the skin' },
+  { id: 'cat-surgical', name: 'Surgical', description: 'Dressings and surgical supplies' },
+  { id: 'cat-baby', name: 'Baby Care', description: 'Baby food and care' },
+  { id: 'cat-personal', name: 'Personal Care', description: 'Hygiene and personal care' },
+  { id: 'cat-general', name: 'OTC / General', description: 'Over the counter and other items' },
 ];
-
-const SAMPLE_PRODUCTS: Product[] = [
-  { id: 'prod-1', sku: 'GROC-001', name: 'Organic Coffee', description: '500g ground coffee', categoryId: 'cat-grocery', unitId: 'unit-pkt', costPrice: 1200, sellingPrice: 2200, stockQuantity: 65, lowStockThreshold: 15, expiryDate: '2026-09-15', barcode: '9780201379624', barcodeEnabled: true },
-  { id: 'prod-2', sku: 'GROC-002', name: 'Green Tea Pack', description: '50 tea bags', categoryId: 'cat-grocery', unitId: 'unit-box', costPrice: 600, sellingPrice: 1100, stockQuantity: 3, lowStockThreshold: 10, expiryDate: '2026-12-31', barcode: '9780067234005', barcodeEnabled: true },
-  { id: 'prod-3', sku: 'FOOD-001', name: 'Milk 1L', description: 'Fresh milk', categoryId: 'cat-food', unitId: 'unit-ltr', costPrice: 80, sellingPrice: 150, stockQuantity: 25, lowStockThreshold: 5, expiryDate: '2026-04-02', barcode: '5000157101066', barcodeEnabled: true },
-  { id: 'prod-4', sku: 'FOOD-002', name: 'Bread', description: 'Whole wheat bread', categoryId: 'cat-food', unitId: 'unit-pcs', costPrice: 60, sellingPrice: 120, stockQuantity: 8, lowStockThreshold: 10, expiryDate: '2026-03-28', barcode: '5000275041222', barcodeEnabled: true },
-  { id: 'prod-5', sku: 'FROZEN-001', name: 'Ice Cream', description: 'Vanilla ice cream', categoryId: 'cat-frozen', unitId: 'unit-box', costPrice: 150, sellingPrice: 300, stockQuantity: 12, lowStockThreshold: 5, expiryDate: '2027-01-31', barcode: '0020000028420', barcodeEnabled: true },
-  { id: 'prod-6', sku: 'CLEAN-001', name: 'Dish Soap', description: '500ml dish cleaning liquid', categoryId: 'cat-cleaning', unitId: 'unit-ltr', costPrice: 120, sellingPrice: 200, stockQuantity: 35, lowStockThreshold: 8, barcode: '5901362011915', barcodeEnabled: true },
-];
-
 
 // Sales save the product's cost so profit stays correct later. Until the `unit_cost_at_sale`
 // column is added in Supabase (see SUPABASE_SETUP.sql), saving without it keeps sales working.
@@ -1664,7 +1660,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // reference rows that don't exist there and break every sale that includes them.
     const loadFromDexie = async (allowSamples: boolean) => {
       const dbProducts = await loadArrayFromDexie('products');
-      setProducts(dbProducts.length || !allowSamples ? dbProducts : SAMPLE_PRODUCTS);
+      setProducts(dbProducts);
 
       const dbUnits = await loadArrayFromDexie('units');
       setUnits(dbUnits.length || !allowSamples ? dbUnits : SAMPLE_UNITS);
@@ -1876,7 +1872,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [cashMovements, isHydrated]);
 
   useEffect(() => {
-    document.title = settings.storeName?.trim() || 'Point of Sale';
+    document.title = settings.storeName?.trim() || APP_NAME;
   }, [settings.storeName]);
 
   // Sales history, bill-edit history and settings are also kept locally so the app can start offline.

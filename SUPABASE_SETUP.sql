@@ -217,32 +217,36 @@ alter table public.store_settings add column if not exists card_fee_percent nume
 
 -- Insert default settings
 insert into public.store_settings (id, store_name, address, phone, tax_rate, card_fee_percent, receipt_footer_message, allow_negative_stock)
-values (1, 'My Store', '123 Main Street', '(555) 123-4567', 10, 2, 'Thank you for your purchase!', false)
+values (1, 'Medical Store', '', '', 0, 2, 'Thank you for your visit. Get well soon!', false)
 on conflict (id) do nothing;
 
 update public.store_settings set card_fee_percent = 2 where id = 1;
 
 -- Insert default categories
 insert into public.categories (id, name, description) values
-  ('cat_electronics', 'Electronics', 'Electronic devices and accessories'),
-  ('cat_groceries', 'Groceries', 'Food and grocery items'),
-  ('cat_clothing', 'Clothing', 'Apparel and fashion items'),
-  ('cat_beverages', 'Beverages', 'Drinks and beverages'),
-  ('cat_personal_care', 'Personal Care', 'Health and beauty products'),
-  ('cat_home_living', 'Home & Living', 'Home decor and furniture'),
-  ('cat_sports', 'Sports', 'Sports equipment and accessories'),
-  ('cat_books', 'Books & Stationery', 'Books, office and school supplies')
+  ('cat-tablets', 'Tablets', 'Tablet medicines'),
+  ('cat-capsules', 'Capsules', 'Capsule medicines'),
+  ('cat-syrups', 'Syrups & Suspensions', 'Liquid oral medicines'),
+  ('cat-injections', 'Injections', 'Injectable medicines'),
+  ('cat-drops', 'Drops', 'Eye, ear, nose and oral drops'),
+  ('cat-creams', 'Creams & Ointments', 'Applied to the skin'),
+  ('cat-surgical', 'Surgical', 'Dressings and surgical supplies'),
+  ('cat-baby', 'Baby Care', 'Baby food and care'),
+  ('cat-personal', 'Personal Care', 'Hygiene and personal care'),
+  ('cat-general', 'OTC / General', 'Over the counter and other items')
 on conflict (id) do nothing;
 
 -- Insert default units
 insert into public.units (id, name, description) values
   ('unit-pcs', 'Pieces', 'Individual pieces'),
-  ('unit-pkt', 'Packets', 'Packets/Packs'),
-  ('unit-kg', 'Kilograms', 'Weight in kilograms'),
-  ('unit-ltr', 'Liters', 'Volume in liters'),
-  ('unit-box', 'Boxes', 'Box/carton'),
-  ('unit-dozen', 'Dozens', 'Set of 12 items'),
-  ('unit-gram', 'Grams', 'Weight in grams'),
+  ('unit-tablet', 'Tablets', 'Single tablets'),
+  ('unit-capsule', 'Capsules', 'Single capsules'),
+  ('unit-strip', 'Strips', 'Strips of tablets or capsules'),
+  ('unit-bottle', 'Bottles', 'Syrups, suspensions, drops'),
+  ('unit-box', 'Boxes', 'Box or pack'),
+  ('unit-tube', 'Tubes', 'Creams and ointments'),
+  ('unit-vial', 'Vials/Ampoules', 'Injections'),
+  ('unit-sachet', 'Sachets', 'Single sachets'),
   ('unit-ml', 'Milliliters', 'Volume in milliliters')
 on conflict (id) do nothing;
 

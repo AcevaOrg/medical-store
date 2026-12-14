@@ -5,7 +5,8 @@ import { useStore } from '@/contexts/useStore';
 import { useTheme } from '@/contexts/ThemeContext';
 import { AlertCircle, Eye, EyeOff, ArrowLeft, Mail, Lock, Loader2, ShieldCheck, Zap, BarChart3, Sun, Moon } from 'lucide-react';
 import { toast } from 'sonner';
-import appIcon from '@/assets/supermart-icon.svg';
+import appIcon from '@/assets/app-icon.svg';
+import { APP_NAME } from '@/lib/brand';
 
 /* ──────────────────────────────────────────────────────────────
    Particles — tiny floating dots for the left hero panel
@@ -179,7 +180,7 @@ function ParticleCanvas({ isDark }: { isDark: boolean }) {
 export default function Login() {
   const { settings } = useStore();
   // Name/logo come from the store settings saved on this PC; the last word gets the accent colour.
-  const storeName = settings.storeName?.trim() || 'Point of Sale';
+  const storeName = settings.storeName?.trim() || APP_NAME;
   const nameWords = storeName.split(/\s+/);
   const nameAccent = nameWords.pop() as string;
   const nameLead = nameWords.join(' ');
@@ -198,10 +199,10 @@ export default function Login() {
   const clock = useClock();
   const typedText = useTypewriter([
     'Fast Billing',
-    'Smart Inventory',
-    'Real-time Analytics',
+    'Batch & Expiry Tracking',
+    'Supplier-wise Profit',
     'Customer Ledger',
-    'Supplier Management',
+    'Low Stock Alerts',
   ], 90, 50, 1800);
 
   useEffect(() => {
@@ -298,7 +299,7 @@ export default function Login() {
               {settings.logo ? (
                 <img src={settings.logo} alt={storeName} className="w-full h-full object-contain p-2" />
               ) : (
-                <img src={appIcon} alt="Super Mart POS" className="w-full h-full object-contain p-1" />
+                <img src={appIcon} alt={APP_NAME} className="w-full h-full object-contain p-1" />
               )}
             </div>
             <div className="lg-hero-logo-pulse" />
@@ -322,11 +323,11 @@ export default function Login() {
           <div className="lg-hero-features">
             <div className="lg-feature-pill lg-feature-pill--1">
               <Zap className="lg-feature-icon" />
-              <span>Lightning Fast</span>
+              <span>Barcode Billing</span>
             </div>
             <div className="lg-feature-pill lg-feature-pill--2">
               <ShieldCheck className="lg-feature-icon" />
-              <span>Bank-Grade Security</span>
+              <span>Expiry Alerts</span>
             </div>
             <div className="lg-feature-pill lg-feature-pill--3">
               <BarChart3 className="lg-feature-icon" />
@@ -356,7 +357,7 @@ export default function Login() {
               {settings.logo ? (
                 <img src={settings.logo} alt={storeName} className="w-full h-full object-contain" />
               ) : (
-                <img src={appIcon} alt="Super Mart POS" className="w-full h-full object-contain" />
+                <img src={appIcon} alt={APP_NAME} className="w-full h-full object-contain" />
               )}
             </div>
             <span className="lg-mobile-brand-text">{storeName}</span>

@@ -962,7 +962,7 @@ export default function Suppliers() {
                 <Input
                   value={purchaseForm.description}
                   onChange={(e) => setPurchaseForm({ ...purchaseForm, description: e.target.value })}
-                  placeholder={purchaseForm.entryType === 'payment' ? 'e.g., Cash paid to salesman' : 'e.g., Weekly grocery stock'}
+                  placeholder={purchaseForm.entryType === 'payment' ? 'e.g., Cash paid to salesman' : 'e.g., Monthly medicine order'}
                 />
               </div>
               <div className="space-y-2">
