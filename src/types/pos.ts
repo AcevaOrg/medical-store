@@ -189,8 +189,78 @@ export interface HeldCart {
   items: CartItem[];
   globalDiscount: number;
   globalDiscountType: 'fixed' | 'percentage';
+  /** Tax % typed for this bill at the till. Missing when it uses the store's tax rate. */
+  taxRate?: number;
   heldAt: string;
   note?: string;
+}
+
+/**
+ * Cash figures of a shift. Worked out from the shift's bills and cash entries while it is open,
+ * and saved with the shift when it closes so later bill edits don't change a closed shift.
+ */
+export interface ShiftSummary {
+  /** Sales bills in the shift (exchanges not counted). */
+  billCount: number;
+  exchangeCount: number;
+  /** Cash taken on bills and on exchanges where the customer paid extra. */
+  cashSales: number;
+  /** Cash handed back on exchanges/returns (positive). */
+  cashRefunds: number;
+  cardSales: number;
+  transferSales: number;
+  /** Sold on credit (udhaar): no cash came in. */
+  creditSales: number;
+  /** Udhaar paid back in cash during the shift. */
+  customerPayments: number;
+  /** Cash put into / taken out of the drawer by hand (change added, tea, bills, owner took). */
+  cashIn: number;
+  cashOut: number;
+  /** Cash in or out because an older bill (from an earlier shift) was cancelled or edited. */
+  earlierBillsCash: number;
+  /** Opening cash + everything above that moves cash: what the drawer should hold. */
+  expectedCash: number;
+}
+
+/** One person's turn at the till, from check-in to check-out. */
+export interface CashShift {
+  id: string;
+  userId: string;
+  userName: string;
+  openedAt: string;
+  /** Cash in the drawer at check-in. */
+  openingCash: number;
+  openingNote?: string;
+  /** Set at check-out; missing while the shift is open. */
+  closedAt?: string;
+  /** Who did the check-out (the cashier, or an admin closing a forgotten shift). */
+  closedBy?: string;
+  countedCash?: number;
+  expectedCash?: number;
+  /** countedCash - expectedCash: negative = cash short, positive = cash over. */
+  difference?: number;
+  summary?: ShiftSummary;
+  /** Notes counted at check-out, e.g. { "5000": 2, "1000": 3, coins: 45 }. */
+  denominations?: Record<string, number>;
+  closingNote?: string;
+}
+
+/**
+ * Cash going into or out of a shift's drawer other than a sale: by hand (manual), udhaar paid back
+ * in cash (customer_payment), or an older bill cancelled/edited (bill_adjustment).
+ */
+export interface CashMovement {
+  id: string;
+  shiftId: string;
+  type: 'in' | 'out';
+  kind: 'manual' | 'customer_payment' | 'bill_adjustment';
+  amount: number;
+  reason: string;
+  orderId?: string;
+  /** For customer_payment: the ledger entry, so an edited or deleted payment counts as it is now. */
+  customerTransactionId?: string;
+  createdBy: string;
+  createdAt: string;
 }
 
 export interface OrderEditLog {

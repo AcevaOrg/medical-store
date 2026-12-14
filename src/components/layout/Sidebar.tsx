@@ -251,6 +251,11 @@ function SyncStatusButton({
     icon = <CloudUpload className="w-4 h-4 text-warning" />;
     title = `${n(status.pending)} waiting to upload`;
     detail = 'Retrying automatically';
+  } else if (status.shiftsNeedDbUpdate) {
+    // Everything else is synced; only check-in/check-out stays on this PC until the update.
+    icon = <Cloud className="w-4 h-4 text-warning" />;
+    title = 'Synced (shifts on this PC only)';
+    detail = 'Run MULTI_PC_SETUP.sql to share shifts';
   }
 
   return (

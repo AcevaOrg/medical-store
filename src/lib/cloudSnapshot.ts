@@ -1,6 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- rows come back untyped from Supabase */
 import { supabase } from '@/lib/supabase';
 import type {
+  CashMovement,
+  CashShift,
   Category,
   Customer,
   CustomerReminder,
@@ -37,6 +39,9 @@ export interface CloudSnapshot {
   suppliers: Supplier[] | null;
   supplierPurchases: SupplierPurchase[] | null;
   supplierPaymentSchedules: SupplierPaymentSchedule[] | null;
+  /** null when the table is missing (database not updated yet): keep the local shifts. */
+  cashShifts: CashShift[] | null;
+  cashMovements: CashMovement[] | null;
 }
 
 const PAGE_SIZE = 1000;
@@ -224,6 +229,38 @@ export const mapSupplierPaymentSchedule = (s: any): SupplierPaymentSchedule => (
   lastPaidAt: s.last_paid_at,
 });
 
+const num = (v: any): number | undefined => (v === null || v === undefined ? undefined : Number(v));
+
+export const mapCashShift = (s: any): CashShift => ({
+  id: s.id,
+  userId: s.user_id,
+  userName: s.user_name ?? '',
+  openedAt: s.opened_at,
+  openingCash: Number(s.opening_cash ?? 0),
+  openingNote: s.opening_note ?? undefined,
+  closedAt: s.closed_at ?? undefined,
+  closedBy: s.closed_by ?? undefined,
+  countedCash: num(s.counted_cash),
+  expectedCash: num(s.expected_cash),
+  difference: num(s.difference),
+  summary: s.summary ?? undefined,
+  denominations: s.denominations ?? undefined,
+  closingNote: s.closing_note ?? undefined,
+});
+
+export const mapCashMovement = (m: any): CashMovement => ({
+  id: m.id,
+  shiftId: m.shift_id,
+  type: m.type,
+  kind: m.kind ?? 'manual',
+  amount: Number(m.amount ?? 0),
+  reason: m.reason ?? '',
+  orderId: m.order_id ?? undefined,
+  customerTransactionId: m.customer_transaction_id ?? undefined,
+  createdBy: m.created_by ?? '',
+  createdAt: m.created_at,
+});
+
 export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
   const [
     categoriesData,
@@ -239,6 +276,8 @@ export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
     suppliersData,
     purchasesData,
     schedulesData,
+    shiftsData,
+    movementsData,
   ] = await Promise.all([
     fetchAllRows('categories', false),
     fetchOptional('units', false),
@@ -253,6 +292,8 @@ export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
     fetchOptional('suppliers', true),
     fetchOptional('supplier_purchases', true),
     fetchOptional('supplier_payment_schedules', true),
+    fetchOptional('cash_shifts', true),
+    fetchOptional('cash_movements', true),
   ]);
 
   return {
@@ -269,5 +310,7 @@ export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
     suppliers: suppliersData?.map(mapSupplier) ?? null,
     supplierPurchases: purchasesData?.map(mapSupplierPurchase) ?? null,
     supplierPaymentSchedules: schedulesData?.map(mapSupplierPaymentSchedule) ?? null,
+    cashShifts: shiftsData?.map(mapCashShift) ?? null,
+    cashMovements: movementsData?.map(mapCashMovement) ?? null,
   };
 }

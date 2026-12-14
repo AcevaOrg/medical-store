@@ -58,6 +58,7 @@ import { ReceiveSupplierStockModal } from '@/components/inventory/ReceiveSupplie
 import { UnitsModal } from '@/components/inventory/UnitsModal';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
+import { parseLocalDate } from '@/lib/dates';
 import { formatPKR } from '@/pages/Analytics';
 
 export default function Inventory() {
@@ -96,7 +97,8 @@ export default function Inventory() {
 
   const getExpiryStatus = (expiryDate?: string) => {
     if (!expiryDate) return null;
-    const expiry = new Date(expiryDate);
+    // A YYYY-MM-DD date is a local calendar day (new Date() would read it as UTC midnight).
+    const expiry = parseLocalDate(expiryDate);
     const now = new Date();
     const daysUntilExpiry = (expiry.getTime() - now.getTime()) / (1000 * 60 * 60 * 24);
     
@@ -161,14 +163,18 @@ export default function Inventory() {
         accessorKey: 'categoryId',
         header: 'Category',
         cell: ({ row }) => (
-          <Badge variant="secondary">{getCategoryName(row.getValue('categoryId'))}</Badge>
+          <Badge variant="secondary" className="whitespace-nowrap">
+            {getCategoryName(row.getValue('categoryId'))}
+          </Badge>
         ),
       },
       {
         accessorKey: 'unitId',
         header: 'Unit',
         cell: ({ row }) => (
-          <Badge variant="outline">{getUnitName(row.getValue('unitId'))}</Badge>
+          <Badge variant="outline" className="whitespace-nowrap">
+            {getUnitName(row.getValue('unitId'))}
+          </Badge>
         ),
       },
       {
@@ -201,41 +207,53 @@ export default function Inventory() {
         },
       },
       {
+        // Amounts without "PKR" (the header says Rs) so they stay on one line in a narrow table.
         accessorKey: 'costPrice',
-        header: 'Cost',
-        cell: ({ row }) => formatPKR(row.getValue('costPrice') as number),
+        header: 'Cost (Rs)',
+        cell: ({ row }) => (
+          <span className="whitespace-nowrap">{(row.getValue('costPrice') as number).toLocaleString('en-PK')}</span>
+        ),
       },
       {
         accessorKey: 'sellingPrice',
-        header: 'Price',
-        cell: ({ row }) => formatPKR(row.getValue('sellingPrice') as number),
+        header: 'Price (Rs)',
+        cell: ({ row }) => (
+          <span className="whitespace-nowrap font-medium">
+            {(row.getValue('sellingPrice') as number).toLocaleString('en-PK')}
+          </span>
+        ),
       },
       {
         accessorKey: 'expiryDate',
-        header: 'Expiry Date',
+        header: 'Expiry',
         cell: ({ row }) => {
           const expiryDate = row.getValue('expiryDate') as string | undefined;
-          if (!expiryDate) return <span className="text-muted-foreground italic">No expiry</span>;
+          if (!expiryDate) return <span className="text-muted-foreground italic whitespace-nowrap">No expiry</span>;
           const status = getExpiryStatus(expiryDate);
-          const displayDate = new Date(expiryDate).toLocaleDateString('en-US', {
-            month: 'short',
+          const displayDate = parseLocalDate(expiryDate).toLocaleDateString('en-GB', {
             day: 'numeric',
-            year: '2-digit',
+            month: 'short',
+            year: 'numeric',
           });
           return (
-            <Badge
-              variant={
-                status === 'expired'
-                  ? 'destructive'
-                  : status === 'critical'
+            <div className="flex flex-col items-start gap-0.5">
+              <Badge
+                variant={
+                  status === 'expired' || status === 'critical'
                     ? 'destructive'
                     : status === 'warning'
                       ? 'secondary'
                       : 'outline'
-              }
-            >
-              {displayDate}
-            </Badge>
+                }
+                className="whitespace-nowrap"
+              >
+                {displayDate}
+              </Badge>
+              {status === 'expired' && <span className="text-[11px] font-medium text-destructive">Expired</span>}
+              {(status === 'critical' || status === 'warning') && (
+                <span className="text-[11px] font-medium text-warning whitespace-nowrap">Expiring soon</span>
+              )}
+            </div>
           );
         },
       },
@@ -246,9 +264,12 @@ export default function Inventory() {
           const product = row.original;
           if (!product.barcode) return <span className="text-muted-foreground">-</span>;
           return (
-            <div className="flex items-center gap-2">
-              <code className="text-xs bg-muted px-2 py-1 rounded">{product.barcode}</code>
-              {product.barcodeEnabled && <Badge variant="outline">✓ Active</Badge>}
+            <div className="flex flex-col items-start gap-0.5">
+              <code className="text-xs bg-muted px-2 py-1 rounded whitespace-nowrap">{product.barcode}</code>
+              {/* Scanning is on for most products, so only the exception is shown. */}
+              {!product.barcodeEnabled && (
+                <span className="text-[11px] text-muted-foreground whitespace-nowrap">Scan off</span>
+              )}
             </div>
           );
         },
@@ -384,14 +405,14 @@ export default function Inventory() {
 
   return (
     <div className="p-6">
-      <div className="flex items-center justify-between mb-6">
+      <div className="flex flex-wrap items-start justify-between gap-4 mb-6">
         <div>
           <h1 className="text-2xl font-semibold text-foreground">Inventory</h1>
           <p className="text-sm text-muted-foreground">
             Manage your product catalog and stock levels
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap justify-end gap-2">
           <Button variant="outline" onClick={() => setIsCategoryDialogOpen(true)}>
             <FolderOpen className="w-4 h-4 mr-2" />
             Categories
@@ -459,7 +480,7 @@ export default function Inventory() {
       </div>
 
       <div className="border rounded-lg bg-card">
-        <Table className="data-table">
+        <Table className="data-table [&_th]:px-3 [&_th]:whitespace-nowrap [&_td]:px-3">
           <TableHeader>
             {table.getHeaderGroups().map((headerGroup) => (
               <TableRow key={headerGroup.id}>

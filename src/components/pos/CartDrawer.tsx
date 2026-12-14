@@ -9,6 +9,7 @@ import {
 } from '@/components/ui/sheet';
 import { CartItemRow } from '@/components/pos/CartItemRow';
 import { GlobalDiscountInput } from '@/components/pos/GlobalDiscountInput';
+import { TaxRateInput } from '@/components/pos/TaxRateInput';
 import { formatPKR } from '@/pages/Analytics';
 import { ShoppingCart, Pause, Trash2, CreditCard } from 'lucide-react';
 import { toast } from 'sonner';
@@ -24,12 +25,17 @@ export function CartDrawer({ open, onOpenChange, onCheckout }: CartDrawerProps) 
     cart,
     clearCart,
     holdCart,
-    settings,
     calculateSubtotal,
-    calculateTax,
     calculateTotal,
     calculateGlobalDiscountAmount,
+    globalDiscount,
+    globalDiscountType,
   } = useStore();
+
+  // Price before any discount, so the item and bill discounts show as their own lines.
+  const grossSubtotal = cart.reduce((sum, item) => sum + item.product.sellingPrice * item.quantity, 0);
+  const itemDiscounts = grossSubtotal - calculateSubtotal();
+  const billDiscountAmount = calculateGlobalDiscountAmount();
 
   const handleHoldCart = () => {
     if (cart.length === 0) {
@@ -76,18 +82,23 @@ export function CartDrawer({ open, onOpenChange, onCheckout }: CartDrawerProps) 
             <div className="space-y-2 text-sm">
               <div className="flex justify-between">
                 <span className="text-muted-foreground">Subtotal</span>
-                <span>{formatPKR(calculateSubtotal())}</span>
+                <span>{formatPKR(grossSubtotal)}</span>
               </div>
-              {calculateGlobalDiscountAmount() > 0 && (
+              {itemDiscounts > 0.005 && (
                 <div className="flex justify-between text-success">
-                  <span>Discount</span>
-                  <span>-{formatPKR(calculateGlobalDiscountAmount())}</span>
+                  <span>Item discounts</span>
+                  <span>-{formatPKR(itemDiscounts)}</span>
                 </div>
               )}
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">Tax ({settings.taxRate}%)</span>
-                <span>{formatPKR(calculateTax())}</span>
-              </div>
+              {billDiscountAmount > 0 && (
+                <div className="flex justify-between text-success">
+                  <span>
+                    Bill discount{globalDiscountType === 'percentage' ? ` (${Math.min(globalDiscount, 100)}%)` : ''}
+                  </span>
+                  <span>-{formatPKR(billDiscountAmount)}</span>
+                </div>
+              )}
+              <TaxRateInput />
               <Separator />
               <div className="flex justify-between text-xl font-bold">
                 <span>Total</span>
