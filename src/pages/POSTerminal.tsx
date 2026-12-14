@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { Label } from '@/components/ui/label';
-import { CartDrawer } from '@/components/pos/CartDrawer';
+import { CartDrawer, CartPanel } from '@/components/pos/CartDrawer';
 import { CheckoutModal } from '@/components/pos/CheckoutModal';
 import { HeldCartsPanel } from '@/components/pos/HeldCartsPanel';
 import { printOrderReceipt } from '@/components/pos/Receipt';
@@ -35,7 +35,6 @@ import {
   Receipt as ReceiptIcon,
   XCircle,
   Pencil,
-  Calculator,
   Trash2,
   Plus,
   Minus,
@@ -47,7 +46,6 @@ import {
 import { toast } from 'sonner';
 import { Order, PaymentMethod } from '@/types/pos';
 import { format } from 'date-fns';
-import { POSNumpad } from '@/components/pos/POSNumpad';
 import { computeEditedOrderTotals, exchangeShareLines } from '@/lib/orderMath';
 import {
   billNumber,
@@ -117,7 +115,6 @@ export default function POSTerminal() {
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [editClientName, setEditClientName] = useState('');
   const [editClientPhone, setEditClientPhone] = useState('');
-  const [isNumpadVisible, setIsNumpadVisible] = useState(true);
   const [showEditHistory, setShowEditHistory] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -449,6 +446,11 @@ export default function POSTerminal() {
           !isCheckoutOpen && !isCartOpen && !showReceipt && !!target?.closest('[role="dialog"], [role="alertdialog"]');
         if (isStartShiftOpen || inOtherDialog) return;
         e.preventDefault();
+        // Esc in a cart field (quantity, discount, tax) only leaves the field; the sale stays.
+        if (!isCheckoutOpen && !isCartOpen && !showReceipt && isTypingElsewhere) {
+          target.blur();
+          return;
+        }
         if (isCheckoutOpen) {
           setIsCheckoutOpen(false);
         } else if (isCartOpen) {
@@ -549,19 +551,7 @@ export default function POSTerminal() {
         </div>
 
         {/* Bill Management */}
-        <div className="flex justify-between items-center mt-4 px-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            className={cn(
-              "text-xs gap-2",
-              isNumpadVisible ? "text-primary bg-primary/10" : "text-muted-foreground"
-            )}
-            onClick={() => setIsNumpadVisible(!isNumpadVisible)}
-          >
-            <Calculator className="w-4 h-4" />
-            {isNumpadVisible ? "Hide Numpad" : "Show Numpad"}
-          </Button>
+        <div className="flex justify-end items-center mt-4 px-2">
           <Button 
             variant="outline" 
             size="sm" 
@@ -587,7 +577,7 @@ export default function POSTerminal() {
 
       {/* Product Grid */}
       <div className="flex-1 overflow-auto p-6">
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(10rem,1fr))] gap-4">
           {filteredProducts.map((product) => {
             const isLowStock =
               product.stockQuantity > 0 &&
@@ -619,21 +609,19 @@ export default function POSTerminal() {
                   )}
                 </div>
                 
-                <div className="relative z-10 mb-1 flex items-center justify-between">
-                  <p className="font-medium text-sm line-clamp-1 flex-1 text-foreground/90 group-hover:text-primary transition-colors">
-                    {product.name}
-                  </p>
-                  <span className={cn(
-                    "text-[10px] font-bold px-1.5 py-0.5 rounded-md",
-                    isOutOfStock ? "bg-destructive/20 text-destructive border border-destructive/30" :
-                    isLowStock ? "bg-amber-500/20 text-amber-500 border border-amber-500/30" :
-                    "bg-success/20 text-success border border-success/30"
-                  )}>
-                    Qty: {product.stockQuantity}
-                  </span>
-                </div>
+                <p className="relative z-10 font-medium text-sm break-words text-foreground/90 group-hover:text-primary transition-colors">
+                  {product.name}
+                </p>
+                <span className={cn(
+                  "relative z-10 self-start mt-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded-md",
+                  isOutOfStock ? "bg-destructive/20 text-destructive border border-destructive/30" :
+                  isLowStock ? "bg-amber-500/20 text-amber-500 border border-amber-500/30" :
+                  "bg-success/20 text-success border border-success/30"
+                )}>
+                  Qty: {product.stockQuantity}
+                </span>
                 
-                <div className="relative z-10 mt-3 flex items-end justify-between">
+                <div className="relative z-10 mt-auto pt-3 flex items-end justify-between">
                   <p className="text-lg font-bold text-foreground tracking-tight">
                     {formatPKR(product.sellingPrice)}
                   </p>
@@ -656,7 +644,7 @@ export default function POSTerminal() {
       </div>
 
       {/* Bottom Cart Button */}
-      <div className="p-6 border-t border-border/50 bg-background/60 backdrop-blur-md">
+      <div className="lg:hidden p-6 border-t border-border/50 bg-background/60 backdrop-blur-md">
         {/* The count badge sits outside the button: the button clips its shimmer (overflow-hidden),
             which also cut off a badge placed inside it. */}
         <div className="relative">
@@ -685,12 +673,15 @@ export default function POSTerminal() {
       </div>
       </div>
 
-      {/* Right Sidebar Numpad */}
-      {isNumpadVisible && (
-        <div className="hidden lg:block">
-          <POSNumpad />
-        </div>
-      )}
+      {/* Cart, always in view beside the products */}
+      <aside className="hidden lg:flex flex-col shrink-0 w-80 xl:w-96 h-full border-l border-border/50 bg-card/50 backdrop-blur-md">
+        <h2 className="flex items-center gap-2 p-4 border-b text-lg font-semibold">
+          <ShoppingCart className="w-5 h-5" />
+          Cart ({cartItemsCount} items)
+        </h2>
+        <CartPanel onCheckout={openCheckout} />
+      </aside>
+
       {/* Cart Drawer */}
       <CartDrawer
         open={isCartOpen}
