@@ -70,7 +70,8 @@ import {
   isCreditReversal,
   isValidAmount,
 } from '@/lib/ledger';
-import { db, saveArrayToDexie, loadArrayFromDexie, saveSettingsToDexie, loadSettingsFromDexie } from '@/db/db';
+import { db, loadArrayFromDexie, saveSettingsToDexie, loadSettingsFromDexie } from '@/db/db';
+import { createTableWriter, dexieRowStore, type TableWriter } from '@/lib/localPersist';
 import { billDiscount, computeEditedOrderTotals, lineDiscount } from '@/lib/orderMath';
 import {
   billNumber,
@@ -684,6 +685,36 @@ function isTransientSyncError(message: string): boolean {
 const MAX_DATABASE_ERROR_RETRIES = 5;
 // How often the background check runs. With live updates working, a full reload from the cloud
 // only happens every FULL_REFRESH_WHEN_LIVE_MS as a safety net.
+// Each local table is saved by its own writer, which writes only the rows that changed since the
+// last save (see lib/localPersist). Saving used to rewrite whole tables after every sale.
+const writers = {
+  products: createTableWriter(dexieRowStore(db.products), 'products'),
+  units: createTableWriter(dexieRowStore(db.units), 'units'),
+  categories: createTableWriter(dexieRowStore(db.categories), 'categories'),
+  customers: createTableWriter(dexieRowStore(db.customers), 'customers'),
+  customerTransactions: createTableWriter(dexieRowStore(db.customerTransactions), 'customer transactions'),
+  customerReminders: createTableWriter(dexieRowStore(db.customerReminders), 'customer reminders'),
+  suppliers: createTableWriter(dexieRowStore(db.suppliers), 'suppliers'),
+  supplierPurchases: createTableWriter(dexieRowStore(db.supplierPurchases), 'supplier purchases'),
+  supplierPaymentSchedules: createTableWriter(dexieRowStore(db.supplierPaymentSchedules), 'supplier payment schedules'),
+  cashShifts: createTableWriter(dexieRowStore(db.cashShifts), 'shifts'),
+  cashMovements: createTableWriter(dexieRowStore(db.cashMovements), 'cash movements'),
+  stockBatches: createTableWriter(dexieRowStore(db.stockBatches), 'stock batches'),
+  orders: createTableWriter(dexieRowStore(db.orders), 'orders'),
+  orderItems: createTableWriter(dexieRowStore(db.orderItems), 'order items'),
+  orderEditLogs: createTableWriter(dexieRowStore(db.orderEditLogs), 'bill history'),
+  heldCarts: createTableWriter(dexieRowStore(db.heldCarts), 'held carts'),
+};
+
+type WriterRows<K extends keyof typeof writers> = (typeof writers)[K] extends TableWriter<infer Row> ? Row[] : never;
+
+/** Reads a table from this device and tells its writer the table holds exactly that. */
+async function loadTable<K extends keyof typeof writers>(name: K): Promise<WriterRows<K>> {
+  const rows = (await loadArrayFromDexie(name)) as WriterRows<K>;
+  (writers[name] as { prime(rows: readonly unknown[]): void }).prime(rows);
+  return rows;
+}
+
 const BACKGROUND_REFRESH_MS = 60000;
 const FULL_REFRESH_WHEN_LIVE_MS = 10 * 60000;
 // The database version this app needs (see MULTI_PC_SETUP.sql); uploads wait until it is there.
@@ -1624,7 +1655,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const loadUnitsFallback = async (): Promise<Unit[]> => {
       // Units are seeded in the database; sample data is only for local (no Supabase) mode.
-      return await loadArrayFromDexie('units');
+      return await loadTable('units');
     };
 
     // A session that is valid right now (not just stored). Without one the database would
@@ -1700,7 +1731,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
         // Held carts are not stored in Supabase, so they always come from the local database.
         // (Bill history was loaded from it above and merged with the cloud copy.)
-        setHeldCarts(await loadArrayFromDexie('heldCarts'));
+        setHeldCarts(await loadTable('heldCarts'));
         setIsHydrated(true);
       } catch (error) {
         const rawMessage =
@@ -1726,36 +1757,36 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // Sample products/units/categories are for the no-Supabase demo only. With a database they would
     // reference rows that don't exist there and break every sale that includes them.
     const loadFromDexie = async (allowSamples: boolean) => {
-      const dbProducts = await loadArrayFromDexie('products');
+      const dbProducts = await loadTable('products');
       setProducts(dbProducts);
 
-      const dbUnits = await loadArrayFromDexie('units');
+      const dbUnits = await loadTable('units');
       setUnits(dbUnits.length || !allowSamples ? dbUnits : SAMPLE_UNITS);
 
-      const dbCategories = await loadArrayFromDexie('categories');
+      const dbCategories = await loadTable('categories');
       setCategories(dbCategories.length || !allowSamples ? dbCategories : SAMPLE_CATEGORIES);
       
-      const dbOrders: Order[] = await loadArrayFromDexie('orders');
+      const dbOrders: Order[] = await loadTable('orders');
       setOrders(dbOrders.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
-      setOrderItems(await loadArrayFromDexie('orderItems'));
+      setOrderItems(await loadTable('orderItems'));
       
       const dbSettings = await loadSettingsFromDexie();
       setSettings(dbSettings ? { ...DEFAULT_SETTINGS, ...dbSettings } : DEFAULT_SETTINGS);
       
-      setHeldCarts(await loadArrayFromDexie('heldCarts'));
-      setCustomers(await loadArrayFromDexie('customers'));
-      setCustomerTransactions(await loadArrayFromDexie('customerTransactions'));
-      setCustomerReminders(await loadArrayFromDexie('customerReminders'));
-      setSuppliers(await loadArrayFromDexie('suppliers'));
-      setSupplierPurchases(await loadArrayFromDexie('supplierPurchases'));
-      setSupplierPaymentSchedules(await loadArrayFromDexie('supplierPaymentSchedules'));
-      setOrderEditLogs(await loadArrayFromDexie('orderEditLogs'));
-      setStockBatches(await loadArrayFromDexie('stockBatches'));
+      setHeldCarts(await loadTable('heldCarts'));
+      setCustomers(await loadTable('customers'));
+      setCustomerTransactions(await loadTable('customerTransactions'));
+      setCustomerReminders(await loadTable('customerReminders'));
+      setSuppliers(await loadTable('suppliers'));
+      setSupplierPurchases(await loadTable('supplierPurchases'));
+      setSupplierPaymentSchedules(await loadTable('supplierPaymentSchedules'));
+      setOrderEditLogs(await loadTable('orderEditLogs'));
+      setStockBatches(await loadTable('stockBatches'));
       // Merged, not replaced: this also runs again right after sign-in, and a check-in made while it
       // was still reading must not be wiped by the older saved copy.
-      const storedShifts: CashShift[] = await loadArrayFromDexie('cashShifts');
+      const storedShifts: CashShift[] = await loadTable('cashShifts');
       setCashShifts((prev) => mergeById(storedShifts, prev));
-      const storedMovements: CashMovement[] = await loadArrayFromDexie('cashMovements');
+      const storedMovements: CashMovement[] = await loadTable('cashMovements');
       setCashMovements((prev) => mergeById(storedMovements, prev));
       setIsHydrated(true);
     };
@@ -1872,76 +1903,76 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Save held carts to localStorage (keep local)
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('heldCarts', heldCarts);
+    writers.heldCarts.save(heldCarts);
   }, [heldCarts, isHydrated]);
 
   // Persist reference/inventory data locally as a durability fallback even when Supabase is configured.
   // This prevents data loss on refresh if a Supabase table is missing/misconfigured.
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('products', products);
+    writers.products.save(products);
   }, [products, isHydrated]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('units', units);
+    writers.units.save(units);
   }, [units, isHydrated]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('categories', categories);
+    writers.categories.save(categories);
   }, [categories, isHydrated]);
 
   // Save customers to localStorage
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('customers', customers);
+    writers.customers.save(customers);
   }, [customers, isHydrated]);
 
   // Save customer transactions to localStorage
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('customerTransactions', customerTransactions);
+    writers.customerTransactions.save(customerTransactions);
   }, [customerTransactions, isHydrated]);
 
   // Save customer reminders to localStorage
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('customerReminders', customerReminders);
+    writers.customerReminders.save(customerReminders);
   }, [customerReminders, isHydrated]);
 
   // Save suppliers to localStorage
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('suppliers', suppliers);
+    writers.suppliers.save(suppliers);
   }, [suppliers, isHydrated]);
 
   // Save supplier purchases to localStorage
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('supplierPurchases', supplierPurchases);
+    writers.supplierPurchases.save(supplierPurchases);
   }, [supplierPurchases, isHydrated]);
 
   // Save supplier payment schedules to localStorage
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('supplierPaymentSchedules', supplierPaymentSchedules);
+    writers.supplierPaymentSchedules.save(supplierPaymentSchedules);
   }, [supplierPaymentSchedules, isHydrated]);
 
   // Shifts and their cash entries are kept on this PC too, so check-in works offline.
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('cashShifts', cashShifts);
+    writers.cashShifts.save(cashShifts);
   }, [cashShifts, isHydrated]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('cashMovements', cashMovements);
+    writers.cashMovements.save(cashMovements);
   }, [cashMovements, isHydrated]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('stockBatches', stockBatches);
+    writers.stockBatches.save(stockBatches);
   }, [stockBatches, isHydrated]);
 
   useEffect(() => {
@@ -1951,17 +1982,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Sales history, bill-edit history and settings are also kept locally so the app can start offline.
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('orders', orders);
+    writers.orders.save(orders);
   }, [orders, isHydrated]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('orderItems', orderItems);
+    writers.orderItems.save(orderItems);
   }, [orderItems, isHydrated]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('orderEditLogs', orderEditLogs);
+    writers.orderEditLogs.save(orderEditLogs);
   }, [orderEditLogs, isHydrated]);
 
   useEffect(() => {
@@ -2120,8 +2151,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     if (import.meta.env.VITE_SUPABASE_URL) {
       enqueuePendingSync('product_add', { newProduct, omitStock: true });
-    } else {
-      void saveArrayToDexie('products', productsRef.current);
     }
     if (product.stockQuantity > 0) addStockAsBatch(newProduct, product.stockQuantity, 'Opening stock', supplierId);
     else if (product.stockQuantity < 0) void adjustProductStock(newProduct.id, product.stockQuantity, 'Opening stock');
@@ -2180,8 +2209,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (Object.keys(dbUpdates).length > 0) {
         enqueuePendingSync('product_update', { id, dbUpdates });
       }
-    } else {
-      void saveArrayToDexie('products', productsRef.current);
     }
     if (stockDelta !== 0) void adjustProductStock(id, stockDelta);
     return true;
@@ -2213,8 +2240,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (import.meta.env.VITE_SUPABASE_URL) {
       enqueuePendingSync('product_delete', { ids });
       enqueuePendingSync('db_writes', { writes: [{ table: 'stock_batches', kind: 'delete', in: ['product_id', ids] }] });
-    } else {
-      void saveArrayToDexie('products', productsRef.current);
     }
   };
 
@@ -2243,8 +2268,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     if (import.meta.env.VITE_SUPABASE_URL) {
       enqueuePendingSync('db_writes', { writes: [{ table: 'units', kind: 'upsert', rows: newUnit }] });
-    } else {
-      void saveArrayToDexie('units', unitsRef.current);
     }
     return true;
   };
@@ -2273,8 +2296,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       enqueuePendingSync('db_writes', {
         writes: [{ table: 'units', kind: 'update', values: { name: next.name, description: next.description ?? null }, eq: ['id', id] }],
       });
-    } else {
-      void saveArrayToDexie('units', unitsRef.current);
     }
     return true;
   };
@@ -2306,9 +2327,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (target) writes.push({ table: 'products', kind: 'update', values: { unit_id: target }, eq: ['unit_id', id] });
       writes.push({ table: 'units', kind: 'delete', eq: ['id', id] });
       enqueuePendingSync('db_writes', { writes });
-    } else {
-      void saveArrayToDexie('units', unitsRef.current);
-      void saveArrayToDexie('products', productsRef.current);
     }
     return true;
   };
@@ -2334,8 +2352,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     if (import.meta.env.VITE_SUPABASE_URL) {
       enqueuePendingSync('db_writes', { writes: [{ table: 'categories', kind: 'upsert', rows: newCategory }] });
-    } else {
-      void saveArrayToDexie('categories', categoriesRef.current);
     }
     return true;
   };
@@ -2364,8 +2380,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       enqueuePendingSync('db_writes', {
         writes: [{ table: 'categories', kind: 'update', values: { name: next.name, description: next.description }, eq: ['id', id] }],
       });
-    } else {
-      void saveArrayToDexie('categories', categoriesRef.current);
     }
     return true;
   };
@@ -2395,9 +2409,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (target) writes.push({ table: 'products', kind: 'update', values: { category_id: target }, eq: ['category_id', id] });
       writes.push({ table: 'categories', kind: 'delete', eq: ['id', id] });
       enqueuePendingSync('db_writes', { writes });
-    } else {
-      void saveArrayToDexie('categories', categoriesRef.current);
-      void saveArrayToDexie('products', productsRef.current);
     }
     return true;
   };
@@ -2782,9 +2793,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (import.meta.env.VITE_SUPABASE_URL) {
       // Uploaded in the background: checkout never waits for the internet.
       enqueuePendingSync('order_with_items', { order, orderItems: newOrderItems });
-    } else {
-      void saveArrayToDexie('orders', [order, ...orders]);
-      void saveArrayToDexie('orderItems', [...orderItems, ...newOrderItems]);
     }
 
     return order;
@@ -2814,9 +2822,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (updates.customerId !== undefined) dbUpdates.customer_id = updates.customerId;
 
       enqueuePendingSync('db_writes', { writes: [{ table: 'orders', kind: 'update', values: dbUpdates, eq: ['id', id] }] });
-    } else {
-      const updatedOrders = orders.map((o) => (o.id === id ? { ...o, ...updates } : o));
-      void saveArrayToDexie('orders', updatedOrders);
     }
   };
 
