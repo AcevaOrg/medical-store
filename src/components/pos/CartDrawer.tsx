@@ -12,7 +12,8 @@ import {
 import { CartItemRow } from '@/components/pos/CartItemRow';
 import { GlobalDiscountInput } from '@/components/pos/GlobalDiscountInput';
 import { TaxRateInput } from '@/components/pos/TaxRateInput';
-import { formatPKR } from '@/lib/format';
+import { formatPKR, formatPKRExact } from '@/lib/format';
+import { cartItemCount } from '@/lib/quantity';
 import { formatRounding } from '@/lib/orderMath';
 import { ShoppingCart, Pause, Trash2, CreditCard } from 'lucide-react';
 import { toast } from 'sonner';
@@ -87,12 +88,12 @@ export function CartPanel({ onCheckout, onHold }: CartPanelProps) {
           <div className="space-y-2 text-sm">
             <div className="flex justify-between">
               <span className="text-muted-foreground">Subtotal</span>
-              <span>{formatPKR(grossSubtotal)}</span>
+              <span>{formatPKRExact(grossSubtotal)}</span>
             </div>
             {itemDiscounts > 0.005 && (
               <div className="flex justify-between text-success">
                 <span>Item discounts</span>
-                <span>-{formatPKR(itemDiscounts)}</span>
+                <span>-{formatPKRExact(itemDiscounts)}</span>
               </div>
             )}
             {billDiscountAmount > 0 && (
@@ -100,7 +101,7 @@ export function CartPanel({ onCheckout, onHold }: CartPanelProps) {
                 <span>
                   Bill discount{globalDiscountType === 'percentage' ? ` (${Math.min(globalDiscount, 100)}%)` : ''}
                 </span>
-                <span>-{formatPKR(billDiscountAmount)}</span>
+                <span>-{formatPKRExact(billDiscountAmount)}</span>
               </div>
             )}
             <TaxRateInput />
@@ -171,7 +172,7 @@ export function CartDrawer({ open, onOpenChange, onCheckout }: CartDrawerProps) 
         <SheetHeader className="p-4 border-b">
           <SheetTitle className="flex items-center gap-2">
             <ShoppingCart className="w-5 h-5" />
-            Cart ({cart.reduce((sum, item) => sum + item.quantity, 0)} items)
+            Cart ({cartItemCount(cart)} items)
           </SheetTitle>
         </SheetHeader>
 

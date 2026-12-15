@@ -16,6 +16,7 @@ import { getOrderBreakdown } from '@/lib/orderMath';
 import { parseLocalDate, toLocalISODate, todayLocal } from '@/lib/dates';
 import { isExchangeOrder } from '@/lib/exchange';
 import { roundQty } from '@/lib/quantity';
+import { stockLevel } from '@/lib/stockStatus';
 import { isCreditReversal } from '@/lib/ledger';
 
 export { isCreditReversal };
@@ -731,6 +732,8 @@ export interface StockRow {
   name: string;
   category: string;
   stock: number;
+  /** The product's "Low stock alert" level: at or under it (and above 0) is low. */
+  lowStockThreshold: number;
   costPrice: number;
   sellingPrice: number;
   costValue: number;
@@ -810,7 +813,7 @@ export function buildStockReport(args: {
 
   const rows = products.map((p): StockRow => {
     const units = Math.max(p.stockQuantity, 0);
-    const status: StockStatus = p.stockQuantity <= 0 ? 'out' : p.stockQuantity <= p.lowStockThreshold ? 'low' : 'ok';
+    const status: StockStatus = stockLevel(p.stockQuantity, p.lowStockThreshold);
     const daysToExpiry = p.expiryDate ? daysBetween(today, dayOf(p.expiryDate)) : null;
     const expiry: ExpiryStatus =
       daysToExpiry === null || units === 0 ? null : daysToExpiry < 0 ? 'expired' : daysToExpiry <= expiryDays ? 'expiring' : null;
@@ -849,6 +852,7 @@ export function buildStockReport(args: {
       name: p.name,
       category: categoryName.get(p.categoryId) || 'Uncategorised',
       stock: p.stockQuantity,
+      lowStockThreshold: p.lowStockThreshold,
       costPrice: p.costPrice,
       sellingPrice: p.sellingPrice,
       costValue: round2(value),

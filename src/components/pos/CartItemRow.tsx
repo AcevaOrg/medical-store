@@ -15,7 +15,7 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import { Label } from '@/components/ui/label';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
-import { formatPKR } from '@/lib/format';
+import { formatPKRExact } from '@/lib/format';
 import { lineDiscount, type DiscountType } from '@/lib/orderMath';
 import { useScanGuard } from '@/lib/scanGuard';
 import { parseQuantity, roundQty, stepWithinStock } from '@/lib/quantity';
@@ -188,11 +188,11 @@ export function CartItemRow({ item }: CartItemRowProps) {
 
         <div className="text-right">
           <p className="font-medium">
-            {formatPKR(finalTotal)}
+            {formatPKRExact(finalTotal)}
           </p>
           {discount > 0 && (
             <p className="text-xs text-muted-foreground line-through">
-              {formatPKR(itemTotal)}
+              {formatPKRExact(itemTotal)}
             </p>
           )}
         </div>
@@ -200,7 +200,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
 
       <div className="flex items-center gap-2 mt-2">
         <span className="text-xs text-muted-foreground">
-          @ {formatPKR(unitPrice)} {item.pack ? 'per pack' : 'each'}
+          @ {formatPKRExact(unitPrice)} {item.pack ? 'per pack' : 'each'}
         </span>
 
         <Popover open={discountOpen} onOpenChange={handleOpenChange}>
@@ -215,7 +215,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
             >
               <Tag className="w-3 h-3" />
               {discount > 0
-                ? `-${formatPKR(discount)} (${discountLabel(item.discountAmount, item.discountType)})`
+                ? `-${formatPKRExact(discount)} (${discountLabel(item.discountAmount, item.discountType)})`
                 : 'Discount'}
             </Button>
           </PopoverTrigger>
@@ -268,18 +268,18 @@ export function CartItemRow({ item }: CartItemRowProps) {
                   <p className="text-xs text-warning mt-1">
                     {tempType === 'percentage'
                       ? 'Max is 100%. 100% will be applied.'
-                      : `Max is the price, ${formatPKR(unitPrice)}. That will be applied.`}
+                      : `Max is the price, ${formatPKRExact(unitPrice)}. That will be applied.`}
                   </p>
                 )}
               </div>
               <div className="rounded-md bg-muted/50 p-2 text-xs space-y-1">
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">Discount</span>
-                  <span className="text-success font-medium">-{formatPKR(previewDiscount)}</span>
+                  <span className="text-success font-medium">-{formatPKRExact(previewDiscount)}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">Item total</span>
-                  <span className="font-medium">{formatPKR(itemTotal - previewDiscount)}</span>
+                  <span className="font-medium">{formatPKRExact(itemTotal - previewDiscount)}</span>
                 </div>
               </div>
               <div className="flex gap-2">

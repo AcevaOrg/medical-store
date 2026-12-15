@@ -2,7 +2,8 @@ import { memo } from 'react';
 import { ShoppingCart } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
-import { formatPKR } from '@/lib/format';
+import { formatPKRExact } from '@/lib/format';
+import { stockLevel } from '@/lib/stockStatus';
 import type { Product, ProductPack } from '@/types/pos';
 
 interface ProductCardProps {
@@ -22,8 +23,9 @@ interface ProductCardProps {
  * is drawn again.
  */
 export const ProductCard = memo(function ProductCard({ product, allowNegativeStock, expiredUnits = 0, onPick, onPickPack }: ProductCardProps) {
-  const isLowStock = product.stockQuantity > 0 && product.stockQuantity < product.lowStockThreshold;
-  const isOutOfStock = product.stockQuantity <= 0;
+  const level = stockLevel(product.stockQuantity, product.lowStockThreshold);
+  const isLowStock = level === 'low';
+  const isOutOfStock = level === 'out';
 
   const packs = product.packs ?? [];
 
@@ -74,7 +76,7 @@ export const ProductCard = memo(function ProductCard({ product, allowNegativeSto
       </span>
 
       <div className="relative z-10 mt-auto pt-3 flex items-end justify-between">
-        <p className="text-lg font-bold text-foreground tracking-tight">{formatPKR(product.sellingPrice)}</p>
+        <p className="text-lg font-bold text-foreground tracking-tight">{formatPKRExact(product.sellingPrice)}</p>
         <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center text-primary opacity-0 group-hover:opacity-100 transform translate-y-2 group-hover:translate-y-0 transition-all duration-300">
           <ShoppingCart className="w-4 h-4" />
         </div>
@@ -91,7 +93,7 @@ export const ProductCard = memo(function ProductCard({ product, allowNegativeSto
             className="rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-[11px] font-medium text-primary hover:bg-primary/20 disabled:opacity-40 disabled:cursor-not-allowed"
             title={`${pack.unitsPerPack} units`}
           >
-            {pack.name} · {formatPKR(pack.price)}
+            {pack.name} · {formatPKRExact(pack.price)}
           </button>
         ))}
       </div>

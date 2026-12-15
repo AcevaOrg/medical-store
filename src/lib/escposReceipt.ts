@@ -60,7 +60,8 @@ export function toPrinterAscii(value: string): string {
 }
 
 export function formatMoney(amount: number): string {
-  return `PKR ${amount.toLocaleString('en-PK', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
+  // Paisa are shown where there are any (33.33 is not 33); the total is a whole rupee anyway.
+  return `PKR ${amount.toLocaleString('en-PK', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
 }
 
 /** Word-wraps to `width`, splitting words that are longer than a whole line. */

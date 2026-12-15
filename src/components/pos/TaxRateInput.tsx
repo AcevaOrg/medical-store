@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useCart, useSettings, useStoreActions } from '@/contexts/storeSlices';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { formatPKR } from '@/lib/format';
+import { formatPKRExact } from '@/lib/format';
 import { useScanGuard } from '@/lib/scanGuard';
 
 /**
@@ -67,7 +67,7 @@ export function TaxRateInput() {
             </button>
           )}
         </div>
-        <span>{formatPKR(calculateTax())}</span>
+        <span>{formatPKRExact(calculateTax())}</span>
       </div>
       {overLimit && <p className="text-xs text-warning">Max is 100%. 100% will be applied.</p>}
     </div>
