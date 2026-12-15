@@ -1,3 +1,4 @@
+import { amountPaidBy, paymentParts, paymentSummary } from '@/lib/payments';
 import { formatPKR } from '@/lib/format';
 import { creditRemainingByOrder } from '@/lib/reports';
 import { csvSafeText } from '@/lib/reportExport';
@@ -165,7 +166,8 @@ export default function Analytics() {
       o.originalOrderId?.toLowerCase().includes(query) ||
       o.cashierName.toLowerCase().includes(query) ||
       o.clientName?.toLowerCase().includes(query) ||
-      o.paymentMethod.toLowerCase().includes(query)
+      o.paymentMethod.toLowerCase().includes(query) ||
+      paymentParts(o).some((part) => part.method.includes(query))
     );
   }, [periodOrders, searchQuery]);
 
@@ -202,10 +204,11 @@ export default function Analytics() {
     const avgBasket = saleOrders.length > 0 ? saleRevenue / saleOrders.length : 0;
     
     // Payment method breakdown
-    const cashSales = filteredOrders.filter(o => o.paymentMethod === 'cash').reduce((s, o) => s + o.totalAmount, 0);
-    const cardSales = filteredOrders.filter(o => o.paymentMethod === 'card').reduce((s, o) => s + o.totalAmount, 0);
-    const transferSales = filteredOrders.filter(o => o.paymentMethod === 'transfer').reduce((s, o) => s + o.totalAmount, 0);
-    const creditSales = filteredOrders.filter(o => o.paymentMethod === 'credit').reduce((s, o) => s + o.totalAmount, 0);
+    // A split bill counts once in each way it was paid.
+    const cashSales = filteredOrders.reduce((s, o) => s + amountPaidBy(o, 'cash'), 0);
+    const cardSales = filteredOrders.reduce((s, o) => s + amountPaidBy(o, 'card'), 0);
+    const transferSales = filteredOrders.reduce((s, o) => s + amountPaidBy(o, 'transfer'), 0);
+    const creditSales = filteredOrders.reduce((s, o) => s + amountPaidBy(o, 'credit'), 0);
     
     // Credit still unpaid, bill by bill (payments pay the oldest credit first), not the customer's
     // whole balance: a customer who owes on an old bill has not "not paid" every bill they ever took.
@@ -213,10 +216,11 @@ export default function Analytics() {
     let creditDue = 0;
     let creditPaid = 0;
     for (const order of filteredOrders) {
-      if (order.paymentMethod !== 'credit') continue;
-      const due = Math.min(order.totalAmount, stillOwed.get(order.id) ?? (order.customerId ? 0 : order.totalAmount));
+      const onCredit = amountPaidBy(order, 'credit');
+      if (onCredit === 0) continue;
+      const due = Math.min(onCredit, stillOwed.get(order.id) ?? (order.customerId ? 0 : onCredit));
       creditDue += due;
-      creditPaid += order.totalAmount - due;
+      creditPaid += onCredit - due;
     }
 
     return {
@@ -362,7 +366,7 @@ text += `\n*Items:*\n`;
     if (order.taxAmount > 0) text += `Tax (${breakdown.taxRate}%): ${formatPKR(order.taxAmount)}\n`;
     if (breakdown.cardFee > 0) text += `Card Fee: ${formatPKR(breakdown.cardFee)}\n`;
     text += `*Total: ${formatPKR(order.totalAmount)}*\n`;
-    text += `Payment: ${order.paymentMethod.toUpperCase()}\n`;
+    text += `Payment: ${order.paymentMethod === 'split' ? paymentSummary(order, formatPKR) : order.paymentMethod.toUpperCase()}\n`;
     text += `\n${settings.receiptFooterMessage}`;
     
     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
@@ -391,7 +395,7 @@ text += `\n*Items:*\n`;
         date: format(parseISO(o.createdAt), 'dd/MM/yyyy HH:mm'),
         cashier: o.cashierName,
         customer: o.clientName || '-',
-        payment: o.paymentMethod,
+        payment: o.paymentMethod === 'split' ? paymentSummary(o, (n) => String(n)) : o.paymentMethod,
         status: o.status,
         total: formatPKR(o.totalAmount),
         type: isExchangeOrder(o) ? 'exchange' : 'sale',
@@ -422,7 +426,7 @@ text += `\n*Items:*\n`;
         format(parseISO(o.createdAt), 'HH:mm'),
         o.cashierName,
         o.clientName || '-',
-        o.paymentMethod,
+        o.paymentMethod === 'split' ? paymentSummary(o, (n) => String(n)) : o.paymentMethod,
         o.status,
         o.taxAmount,
         discount,
@@ -455,8 +459,9 @@ text += `\n*Items:*\n`;
   // Whether a bill paid on account is still unpaid, worked out bill by bill (see creditRemainingByOrder).
   const creditOwed = useMemo(() => creditRemainingByOrder(customerTransactions), [customerTransactions]);
   const getCreditStatus = (order: Order) => {
-    if (order.paymentMethod !== 'credit' || order.status === 'refunded' || order.totalAmount <= 0) return null;
-    const owed = creditOwed.get(order.id) ?? (order.customerId ? 0 : order.totalAmount);
+    const onCredit = amountPaidBy(order, 'credit');
+    if (onCredit <= 0 || order.status === 'refunded') return null;
+    const owed = creditOwed.get(order.id) ?? (order.customerId ? 0 : onCredit);
     return owed > 0.005 ? 'due' : 'paid';
   };
 
@@ -744,7 +749,7 @@ text += `\n*Items:*\n`;
                             <Badge variant="secondary" className="capitalize gap-1">
                               {getPaymentIcon(order.paymentMethod)}
                               {order.paymentMethod}
-                              {order.transferType && <span className="text-[10px]">({order.transferType})</span>}
+                              {order.paymentMethod !== 'split' && order.transferType && <span className="text-[10px]">({order.transferType})</span>}
                             </Badge>
                             {getCreditStatus(order) && (
                               getCreditStatus(order) === 'paid' ? (
@@ -976,8 +981,10 @@ text += `\n*Items:*\n`;
                 <div>
                   <p className="text-muted-foreground">Payment Method</p>
                   <p className="font-medium capitalize">
-                    {selectedOrder.paymentMethod}
-                    {selectedOrder.transferType && ` (${selectedOrder.transferType})`}
+                    {selectedOrder.paymentMethod === 'split'
+                      ? paymentSummary(selectedOrder, formatPKR)
+                      : selectedOrder.paymentMethod}
+                    {selectedOrder.paymentMethod !== 'split' && selectedOrder.transferType && ` (${selectedOrder.transferType})`}
                   </p>
                   {selectedOrder.transactionId && (
                     <p className="text-xs text-muted-foreground">TID: {selectedOrder.transactionId}</p>
@@ -1059,7 +1066,7 @@ text += `\n*Items:*\n`;
                       <span>Total</span>
                       <span>{formatPKR(selectedOrder.totalAmount)}</span>
                     </div>
-                    {selectedOrder.paymentMethod === 'cash' && !!selectedOrder.amountTendered && (
+                    {amountPaidBy(selectedOrder, 'cash') > 0 && !!selectedOrder.amountTendered && (
                       <>
                         <div className="flex justify-between text-sm">
                           <span className="text-muted-foreground">Cash Tendered</span>
@@ -1207,7 +1214,7 @@ function ExchangeBillDetails({ order, items }: { order: Order; items: OrderItem[
             <span>{ex.settledVia.method}</span>
           </div>
         )}
-        {order.paymentMethod === 'cash' && !!order.amountTendered && (
+        {amountPaidBy(order, 'cash') > 0 && !!order.amountTendered && (
           <>
             <div className="flex justify-between text-sm">
               <span className="text-muted-foreground">Cash Tendered</span>

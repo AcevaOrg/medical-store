@@ -20,7 +20,8 @@ import {
   type ExchangeNewItem,
   type ExchangeReturn,
 } from '@/lib/exchange';
-import type { Order, PaymentMethod, Product, TransferType } from '@/types/pos';
+import type { Order, PayMethod, Product, TransferType } from '@/types/pos';
+import { paymentSummary } from '@/lib/payments';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -68,8 +69,9 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
   const [returnQty, setReturnQty] = useState<Record<string, number>>({});
   const [newLines, setNewLines] = useState<NewLine[]>([]);
   const [search, setSearch] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(
-    order.paymentMethod === 'credit' && !originalCustomer ? 'cash' : order.paymentMethod
+  // The difference on a split bill is settled one way; cash unless the bill was a single other way.
+  const [paymentMethod, setPaymentMethod] = useState<PayMethod>(
+    order.paymentMethod === 'split' || (order.paymentMethod === 'credit' && !originalCustomer) ? 'cash' : order.paymentMethod
   );
   const [customerId, setCustomerId] = useState(originalCustomer?.id || '');
   const [amountTendered, setAmountTendered] = useState('');
@@ -227,7 +229,7 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
           Return / Exchange - Bill #{billNumber(order.id)}
         </DialogTitle>
         <DialogDescription>
-          Sold {format(new Date(order.createdAt), 'MMM dd, yyyy HH:mm')} - {money(order.totalAmount)} ({order.paymentMethod})
+          Sold {format(new Date(order.createdAt), 'MMM dd, yyyy HH:mm')} - {money(order.totalAmount)} ({paymentSummary(order, money)})
           {order.clientName ? ` - ${order.clientName}` : ''}
         </DialogDescription>
       </DialogHeader>
@@ -442,7 +444,7 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
               <ToggleGroup
                 type="single"
                 value={paymentMethod}
-                onValueChange={(v) => v && setPaymentMethod(v as PaymentMethod)}
+                onValueChange={(v) => v && setPaymentMethod(v as PayMethod)}
                 className="mt-2 grid grid-cols-4 gap-2"
               >
                 <ToggleGroupItem value="cash" className="flex-col h-auto py-2">

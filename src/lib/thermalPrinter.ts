@@ -1,3 +1,4 @@
+import { amountPaidBy } from '@/lib/payments';
 import type { Order, OrderItem } from '@/types/pos';
 import { logoToRaster } from '@/lib/escposLogo';
 import {
@@ -81,7 +82,7 @@ export async function printReceiptDirect(
   }
   // Only for a bill just made: printing an old bill again must not pop the drawer open.
   const justMade = Date.now() - Date.parse(order.createdAt) < 10 * 60 * 1000;
-  if (config.openDrawer && order.paymentMethod === 'cash' && order.status !== 'refunded' && order.totalAmount > 0 && justMade) {
+  if (config.openDrawer && amountPaidBy(order, 'cash') > 0 && order.status !== 'refunded' && justMade) {
     extras.openDrawer = true;
   }
   await window.posPrinter.print(config.printerName, buildReceiptBytes(order, items, settings, config.columns, extras));

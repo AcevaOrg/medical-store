@@ -85,6 +85,11 @@ export function computeSaleTotals(args: {
   taxRate: number;
   /** Percent; 0 unless the sale is paid by card. */
   cardFeeRate?: number;
+  /**
+   * A split bill: the fee is worked out on the card part alone (see cardFeeInside), so it is given
+   * here instead of being a percentage of the whole bill.
+   */
+  cardFeeAmount?: number;
 }): SaleTotals {
   const { lines, globalDiscount: globalDiscountValue, globalDiscountType, taxRate } = args;
   const itemDiscounts = lines.map((l) => lineDiscount(l.unitPrice, l.quantity, l.discountAmount, l.discountType));
@@ -96,7 +101,8 @@ export function computeSaleTotals(args: {
   const taxAmount = round2((taxable * taxRate) / 100);
   const base = round2(taxable + taxAmount);
   const cardFeeRate = args.cardFeeRate && args.cardFeeRate > 0 ? args.cardFeeRate : 0;
-  const cardFeeAmount = cardFeeRate > 0 ? round2((base * cardFeeRate) / 100) : 0;
+  const cardFeeAmount =
+    args.cardFeeAmount !== undefined ? round2(Math.max(0, args.cardFeeAmount)) : cardFeeRate > 0 ? round2((base * cardFeeRate) / 100) : 0;
   const exact = round2(base + cardFeeAmount);
   const totalAmount = roundToRupee(exact);
   return {

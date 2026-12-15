@@ -1,3 +1,4 @@
+import { amountPaidBy, paymentParts, paymentSummary } from '@/lib/payments';
 import type {
   Category,
   Customer,
@@ -166,7 +167,8 @@ function toRows(map: Map<string, Acc>): ProfitRow[] {
   });
 }
 
-export function paymentLabel(order: Pick<Order, 'paymentMethod' | 'transferType'>): string {
+export function paymentLabel(order: Pick<Order, 'paymentMethod' | 'transferType'> & Partial<Pick<Order, 'payments' | 'totalAmount'>>): string {
+  if (order.paymentMethod === 'split' && order.payments) return paymentSummary({ ...order, totalAmount: order.totalAmount ?? 0 });
   const method = order.paymentMethod.charAt(0).toUpperCase() + order.paymentMethod.slice(1);
   return order.transferType ? `${method} (${order.transferType})` : method;
 }
@@ -263,13 +265,16 @@ export function buildSalesProfitReport(args: {
     tax += order.taxAmount;
     cardFees += breakdown.cardFee;
     billed += order.totalAmount;
-    if (order.paymentMethod === 'credit') creditSales += order.totalAmount;
+    creditSales += amountPaidBy(order, 'credit');
 
-    const payKey = paymentLabel(order);
-    const pay = byPayment.get(payKey) || { method: payKey, orders: 0, amount: 0 };
-    if (!exchange) pay.orders += 1;
-    pay.amount += order.totalAmount;
-    byPayment.set(payKey, pay);
+    // A split bill counts once in each way it was paid.
+    for (const part of paymentParts(order)) {
+      const payKey = paymentLabel({ paymentMethod: part.method, transferType: part.transferType });
+      const pay = byPayment.get(payKey) || { method: payKey, orders: 0, amount: 0 };
+      if (!exchange) pay.orders += 1;
+      pay.amount += part.amount;
+      byPayment.set(payKey, pay);
+    }
 
     // Spread the cart-wide discount over the lines, so per-product sales add up to net sales.
     // An exchange has no cart-wide discount (every line already carries its full discount) and its

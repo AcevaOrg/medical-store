@@ -1,3 +1,4 @@
+import { paymentSummary } from '@/lib/payments';
 import { useEffect, useRef, useState, useCallback, useMemo, useDeferredValue } from 'react';
 import { CustomerPicker } from '@/components/pos/CustomerPicker';
 import { useCart, useCatalog, useLedgers, useSales, useSettings, useShift, useStoreActions } from '@/contexts/storeSlices';
@@ -843,7 +844,7 @@ export default function POSTerminal() {
                         <span>Date: {format(new Date(order.createdAt), 'MMM dd, yyyy HH:mm')}</span>
                         <span>
                           {billAmountLabel(order)}
-                          <span className="capitalize"> ({order.paymentMethod === 'credit' ? 'account' : order.paymentMethod})</span>
+                          <span className="capitalize"> ({order.paymentMethod === 'credit' ? 'account' : order.paymentMethod === 'split' ? 'split' : order.paymentMethod})</span>
                         </span>
                       </div>
                     </div>
@@ -1324,8 +1325,10 @@ export default function POSTerminal() {
                 <div>
                   <p className="text-muted-foreground/70">Payment</p>
                   <p className="text-foreground font-medium capitalize">
-                    {lastOrder.paymentMethod}
-                    {lastOrder.transferType && ` (${lastOrder.transferType})`}
+                    {lastOrder.paymentMethod === 'split'
+                      ? paymentSummary(lastOrder, formatPKR)
+                      : lastOrder.paymentMethod}
+                    {lastOrder.paymentMethod !== 'split' && lastOrder.transferType && ` (${lastOrder.transferType})`}
                   </p>
                 </div>
                 {lastOrder.transactionId && (
@@ -1389,7 +1392,7 @@ export default function POSTerminal() {
                     : [
                         `*${billNumber(lastOrder.id)}*`,
                         `Total: ${formatPKR(lastOrder.totalAmount)}`,
-                        `Payment: ${lastOrder.paymentMethod.toUpperCase()}`,
+                        `Payment: ${paymentSummary(lastOrder, formatPKR)}`,
                       ];
                   if (lastOrder.clientName) body.push(`Customer: ${lastOrder.clientName}`);
                   body.push('Thank you for your purchase!');

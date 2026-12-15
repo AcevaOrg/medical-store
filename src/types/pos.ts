@@ -172,8 +172,20 @@ export interface SupplierPaymentSchedule {
   lastPaidAt?: string;
 }
 
-export type PaymentMethod = 'cash' | 'card' | 'transfer' | 'credit';
+/** One way of paying. */
+export type PayMethod = 'cash' | 'card' | 'transfer' | 'credit';
+/** What a bill records: one way of paying, or 'split' (several, listed in Order.payments). */
+export type PaymentMethod = PayMethod | 'split';
 export type TransferType = 'bank' | 'jazzcash' | 'easypaisa';
+
+/** One part of a bill paid in several ways. The parts add up to the bill's total. */
+export interface PaymentPart {
+  method: PayMethod;
+  /** What this part pays, in rupees. A card part includes its card fee. */
+  amount: number;
+  transferType?: TransferType;
+  transactionId?: string;
+}
 export type OrderStatus = 'completed' | 'refunded' | 'credit';
 
 export interface Order {
@@ -186,6 +198,8 @@ export interface Order {
   discountAmount: number;
   totalAmount: number;
   paymentMethod: PaymentMethod;
+  /** Only when paymentMethod is 'split': the parts (2 or more, each a different way of paying). */
+  payments?: PaymentPart[];
   status: OrderStatus;
   amountTendered?: number;
   changeGiven?: number;

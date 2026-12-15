@@ -102,6 +102,11 @@ Version 9 adds tills and credit limits (run the SQL after every PC has the new a
   collects its own till's bills. Bills get running numbers per till (`T1-000123`).
 - **Credit limit** per customer (`customers.credit_limit`), checked when a bill is put on credit.
 
+Version 10 adds **split payment** (`orders.payments`): one bill paid partly by cash, card, transfer
+and/or on credit. Only the cash part goes in the drawer, the credit part goes on the customer's
+account, and each part shows in the shift summary and reports. A split bill cannot be edited (cancel
+and re-enter it); cancelling it gives back the paid parts and takes the credit part off the account.
+
 Each PC keeps the last 90 days of bills in memory and the rest in its local database (reports,
 Manage Bills search and per-product screens read older bills from there). Nothing is dropped from the
 local database when bills leave memory.

@@ -43,6 +43,8 @@ import {
   CartItem,
   HeldCart,
   PaymentMethod,
+  PaymentPart,
+  PayMethod,
   TransferType,
   Customer,
   CustomerTransaction,
@@ -147,6 +149,7 @@ import type { ImportCustomerRow, ImportProductRow } from '@/lib/csvImport';
 import { activityRow, rs } from '@/lib/activityLog';
 import { describeRefusal, findSuspiciousTables, GUARDED_TABLES, type GuardedTable } from '@/lib/snapshotGuard';
 import { billDiscount, computeEditedOrderTotals, computeSaleTotals, lineDiscount, type SaleTotals } from '@/lib/orderMath';
+import { amountPaidBy, cardFeeInside, splitProblem } from '@/lib/payments';
 import {
   billNumber,
   cancelBlockReason,
@@ -180,7 +183,10 @@ interface CreateOrderOptions {
   globalDiscountType: 'fixed' | 'percentage';
   /** Tax % for this sale (the cart's cartTaxRate). Defaults to the store's tax rate. */
   taxRate?: number;
+  /** Cash handed over (for a split bill: for its cash part). */
   amountTendered?: number;
+  /** Two or more parts: the bill is saved as a split bill and paymentMethod is ignored. */
+  payments?: PaymentPart[];
   clientName?: string;
   clientPhone?: string;
   transferType?: TransferType;
@@ -196,7 +202,7 @@ interface CreateOrderOptions {
 /** How the difference on an exchange is settled. */
 export interface ExchangeSettlement {
   /** credit = the customer's account (Digi Khata). */
-  paymentMethod: PaymentMethod;
+  paymentMethod: PayMethod;
   /** Cash handed over when the customer pays the difference. */
   amountTendered?: number;
   customerId?: string;
@@ -406,7 +412,7 @@ export interface StoreContextType {
    * Every figure of the open cart, as the saved bill will have them. `cardFeeRate` is the percent
    * charged when paying by card (0 otherwise); the total is a whole rupee.
    */
-  getCartTotals: (cardFeeRate?: number) => SaleTotals;
+  getCartTotals: (cardFeeRate?: number, cardFeeAmount?: number) => SaleTotals;
   calculateItemDiscount: (item: CartItem) => number;
   calculateGlobalDiscountAmount: () => number;
 
@@ -763,6 +769,7 @@ const orderUploadRow = (order: Order) => ({
   original_order_id: order.originalOrderId ?? null,
   till_id: order.tillId ?? null,
   bill_no: order.billNo ?? null,
+  payments: order.payments ?? null,
 });
 
 const customerTransactionRow = (t: CustomerTransaction) => ({
@@ -1023,7 +1030,7 @@ const DELTA_RETRY_MS = 60 * 60000;
 const IDLE_BEFORE_REFRESH_MS = 30000;
 const REFRESH_OVERDUE_FACTOR = 3;
 // The database version this app needs (see MULTI_PC_SETUP.sql); uploads wait until it is there.
-const REQUIRED_SCHEMA_VERSION = 9;
+const REQUIRED_SCHEMA_VERSION = 10;
 // Check-in/check-out shifts need version 4, but it is optional: until the database has it, shifts
 // stay on this PC (and upload once it is there) while everything else uploads as usual.
 const SHIFTS_SCHEMA_VERSION = 4;
@@ -3218,7 +3225,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   // One worked-out set of figures for the cart, so every number on screen (and on the saved bill)
   // comes from the same place (see lib/orderMath computeSaleTotals).
-  const getCartTotals = (cardFeeRate = 0): SaleTotals =>
+  const getCartTotals = (cardFeeRate = 0, cardFeeAmount?: number): SaleTotals =>
     computeSaleTotals({
       lines: cart.map((item) => ({
         unitPrice: item.product.sellingPrice,
@@ -3230,6 +3237,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       globalDiscountType,
       taxRate: cartTaxRate,
       cardFeeRate,
+      cardFeeAmount,
     });
 
   const calculateSubtotal = (): number => getCartTotals().subtotal;
@@ -3641,7 +3649,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     const {
       items: cartItems,
-      paymentMethod,
+      paymentMethod: requestedMethod,
       globalDiscount: orderGlobalDiscount,
       globalDiscountType: orderGlobalDiscountType,
       taxRate: orderTaxRate,
@@ -3670,8 +3678,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         );
       }
     }
+    const splitParts = options.payments && options.payments.length > 1 ? options.payments : undefined;
+    const paymentMethod: PaymentMethod = splitParts ? 'split' : requestedMethod;
+    const cardPart = splitParts?.find((p) => p.method === 'card');
+    const creditPart = splitParts?.find((p) => p.method === 'credit');
     // Without a customer a credit sale would never reach anyone's account.
-    if (paymentMethod === 'credit' && !(customerId && customers.some((c) => c.id === customerId))) {
+    if ((paymentMethod === 'credit' || creditPart) && !(customerId && customers.some((c) => c.id === customerId))) {
       throw new Error('A credit sale needs a customer.');
     }
 
@@ -3686,16 +3698,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       globalDiscount: orderGlobalDiscount,
       globalDiscountType: orderGlobalDiscountType,
       taxRate: clampTaxRate(orderTaxRate ?? settings.taxRate),
-      cardFeeRate: paymentMethod === 'card' ? settings.cardFeePercent : 0,
+      cardFeeRate: paymentMethod === 'card' || cardPart ? settings.cardFeePercent : 0,
+      // A split bill pays the fee on its card part only.
+      cardFeeAmount: splitParts ? cardFeeInside(cardPart?.amount ?? 0, settings.cardFeePercent ?? 0) : undefined,
     });
     const { itemDiscounts, subtotal, taxAmount, cardFeeAmount, cardFeeRate, totalAmount } = sale;
+    if (splitParts) {
+      const problem = splitProblem(splitParts, totalAmount, !!customerId);
+      if (problem) throw new Error(problem);
+    }
+    const cashPart = splitParts ? amountPaidBy({ paymentMethod, payments: splitParts, totalAmount }, 'cash') : 0;
     const globalDiscountAmt = sale.globalDiscount;
     const itemDiscountTotal = sale.itemDiscountTotal;
-    const changeGiven = amountTendered ? amountTendered - totalAmount : undefined;
+    const dueOnAccount = splitParts ? creditPart?.amount ?? 0 : paymentMethod === 'credit' ? totalAmount : 0;
+    if (splitParts && cashPart > 0 && amountTendered && amountTendered < cashPart) {
+      throw new Error('The cash handed over is less than the cash part.');
+    }
+    const changeGiven = amountTendered ? amountTendered - (splitParts ? cashPart : totalAmount) : undefined;
 
-    if (paymentMethod === 'credit' && customerId) {
+    if (dueOnAccount > 0 && customerId) {
       const owing = customersRef.current.find((c) => c.id === customerId);
-      const problem = owing ? creditLimitProblem(owing, totalAmount) : null;
+      const problem = owing ? creditLimitProblem(owing, dueOnAccount) : null;
       if (problem) throw new Error(problem);
     }
 
@@ -3716,9 +3739,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       cardFeeAmount: cardFeeAmount || undefined,
       cardFeeRate: cardFeeRate || undefined,
       paymentMethod,
-      status: paymentMethod === 'credit' ? 'credit' : 'completed',
-      amountTendered,
-      changeGiven,
+      payments: splitParts?.map((p) => ({ ...p })),
+      status: dueOnAccount > 0 ? 'credit' : 'completed',
+      amountTendered: splitParts && cashPart === 0 ? undefined : amountTendered,
+      changeGiven: splitParts && cashPart === 0 ? undefined : changeGiven,
       clientName,
       clientPhone,
       transferType,
@@ -3770,8 +3794,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
 
     // If credit sale with customer, add credit transaction (Digi Khata)
-    if (paymentMethod === 'credit' && customerId) {
-      await addCreditTransaction(customerId, order.id, totalAmount, upload?.ledger);
+    if (dueOnAccount > 0 && customerId) {
+      await addCreditTransaction(customerId, order.id, dueOnAccount, upload?.ledger);
     }
 
     if (upload) {

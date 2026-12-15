@@ -1,3 +1,4 @@
+import { splitReceiptRows } from '@/lib/payments';
 import { VENDOR_CREDIT, VENDOR_CREDIT_TEXT } from '@/lib/brand';
 import { useSales, useSettings, useStoreActions } from '@/contexts/storeSlices';
 import { Order, OrderItem as OrderItemType } from '@/types/pos';
@@ -425,6 +426,11 @@ function printHtmlReceipt(order: Order, items: OrderItemType[], settings: Receip
             <span class="label">Payment:</span>
             <span class="value">${order.paymentMethod.toUpperCase()}${order.transferType ? ` (${order.transferType.toUpperCase()})` : ''}</span>
           </div>
+          ${splitReceiptRows(order, formatPKR).map(([label, value]) => `
+          <div class="info-row">
+            <span class="label">${esc(label)}:</span>
+            <span class="value">${esc(value)}</span>
+          </div>`).join('')}
           ${order.transactionId ? `
           <div class="info-row">
             <span class="label">TID:</span>
@@ -647,6 +653,7 @@ export function Receipt({ order, showActions = false }: ReceiptProps) {
     }
     text += `*TOTAL: ${formatPKR(order.totalAmount)}*\n\n`;
     text += `Payment: ${order.paymentMethod.toUpperCase()}`;
+    for (const [label, value] of splitReceiptRows(order, formatPKR)) text += `\n  ${label}: ${value}`;
     if (order.transferType) {
       text += ` (${order.transferType.toUpperCase()})`;
     }

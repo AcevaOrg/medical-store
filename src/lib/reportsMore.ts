@@ -1,3 +1,4 @@
+import { paymentParts } from '@/lib/payments';
 import type { CashMovement, CashShift, Order, Product, StockBatch, Supplier } from '@/types/pos';
 import { dayOf, daysBetween, inRange, NO_SUPPLIER_KEY, supplierLabel, type DateRange } from '@/lib/reports';
 import { isExchangeOrder } from '@/lib/exchange';
@@ -199,7 +200,7 @@ export function buildDaySummary(args: { orders: Order[]; range: DateRange }): { 
     }
     if (!isExchangeOrder(o)) row.bills += 1;
     // Exchanges count as the money that changed hands (negative when money went back).
-    row[o.paymentMethod] += o.totalAmount;
+    for (const part of paymentParts(o)) row[part.method] += part.amount;
     row.total += o.totalAmount;
   }
   const rows = [...map.values()].map((r) => ({

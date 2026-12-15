@@ -1,3 +1,4 @@
+import { amountPaidBy, paymentParts } from '@/lib/payments';
 import type { CashMovement, CashShift, CustomerTransaction, Order, ShiftSummary } from '@/types/pos';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -17,8 +18,8 @@ export function denominationTotal(counts: Record<string, number>): number {
 }
 
 /** The cash a bill put in the drawer as it stands now (negative = handed back). 0 for cancelled bills. */
-export function cashOfOrder(order: Pick<Order, 'paymentMethod' | 'status' | 'totalAmount'>): number {
-  return order.paymentMethod === 'cash' && order.status !== 'refunded' ? order.totalAmount : 0;
+export function cashOfOrder(order: Pick<Order, 'paymentMethod' | 'status' | 'totalAmount' | 'payments'>): number {
+  return order.status !== 'refunded' ? amountPaidBy(order, 'cash') : 0;
 }
 
 /** Timestamps from the database and from this PC are written differently, so compare them as times. */
@@ -92,21 +93,24 @@ export function summarizeShift(
     }
     if (order.originalOrderId) s.exchangeCount += 1;
     else s.billCount += 1;
-    const total = order.totalAmount;
-    switch (order.paymentMethod) {
-      case 'cash':
-        if (total >= 0) s.cashSales += total;
-        else s.cashRefunds += -total;
-        break;
-      case 'card':
-        s.cardSales += total;
-        break;
-      case 'transfer':
-        s.transferSales += total;
-        break;
-      case 'credit':
-        s.creditSales += total;
-        break;
+    // A split bill counts once in each way it was paid.
+    for (const part of paymentParts(order)) {
+      const total = part.amount;
+      switch (part.method) {
+        case 'cash':
+          if (total >= 0) s.cashSales += total;
+          else s.cashRefunds += -total;
+          break;
+        case 'card':
+          s.cardSales += total;
+          break;
+        case 'transfer':
+          s.transferSales += total;
+          break;
+        case 'credit':
+          s.creditSales += total;
+          break;
+      }
     }
   }
 

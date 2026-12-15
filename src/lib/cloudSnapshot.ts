@@ -146,6 +146,7 @@ export const mapOrder = (o: any): Order => ({
   originalOrderId: o.original_order_id ?? undefined,
   tillId: o.till_id ?? undefined,
   billNo: o.bill_no ?? undefined,
+  payments: o.payments ?? undefined,
 });
 
 export const mapOrderItem = (i: any): OrderItem => ({

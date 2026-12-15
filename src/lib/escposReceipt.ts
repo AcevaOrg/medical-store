@@ -1,3 +1,4 @@
+import { splitReceiptRows } from '@/lib/payments';
 import { VENDOR_CREDIT } from '@/lib/brand';
 import { format } from 'date-fns';
 import type { Order, OrderItem } from '@/types/pos';
@@ -262,6 +263,7 @@ function printSaleBody(b: EscPosBuilder, order: Order, items: OrderItem[], break
 
   // Payment
   b.row('Payment:', `${order.paymentMethod.toUpperCase()}${order.transferType ? ` (${order.transferType.toUpperCase()})` : ''}`);
+  for (const [label, value] of splitReceiptRows(order, formatMoney)) b.row(`${label}:`, value);
   if (order.transactionId) b.row('TID:', order.transactionId);
   if (order.paymentMethod === 'cash' && order.amountTendered) {
     b.row('Cash:', formatMoney(order.amountTendered));

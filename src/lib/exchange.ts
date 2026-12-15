@@ -49,6 +49,7 @@ export function exchangeBlockReason(order: Order): string | null {
 export function editBlockReason(order: Order, orders: Order[]): string | null {
   if (order.status === 'refunded') return 'This bill was cancelled.';
   if (order.originalOrderId) return 'An exchange cannot be edited. Cancel it and make a new exchange instead.';
+  if (order.paymentMethod === 'split') return 'A bill paid in several ways cannot be edited. Cancel it and make a new bill instead.';
   if (getActiveExchanges(order.id, orders).length > 0) {
     return 'Items on this bill were returned or exchanged. Cancel the exchange first.';
   }

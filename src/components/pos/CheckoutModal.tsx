@@ -12,7 +12,9 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { PaymentMethod, TransferType, Order } from '@/types/pos';
+import { PaymentMethod, PayMethod, PaymentPart, TransferType, Order } from '@/types/pos';
+import { SplitPaymentFields } from '@/components/pos/SplitPaymentFields';
+import { SPLIT_ORDER, balanceFor, cardFeeInside, splitProblem } from '@/lib/payments';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -30,7 +32,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
-import { Banknote, CreditCard, ArrowLeftRight, UserCheck, Building2, Smartphone, User } from 'lucide-react';
+import { Banknote, CreditCard, ArrowLeftRight, UserCheck, Building2, Smartphone, User, Layers } from 'lucide-react';
 import { toast } from 'sonner';
 import { useScanGuard } from '@/lib/scanGuard';
 import { formatPKR } from '@/lib/format';
@@ -63,8 +65,38 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  // Split payment: an amount per way of paying.
+  const emptySplit: Record<PayMethod, string> = { cash: '', card: '', transfer: '', credit: '' };
+  const [splitAmounts, setSplitAmounts] = useState<Record<PayMethod, string>>(emptySplit);
+  const isSplitMode = paymentMethod === 'split';
+  const feeRate = settings.cardFeePercent ?? 0;
+  const splitNumber = (m: PayMethod) => {
+    const n = Number(splitAmounts[m]);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  // The card fee is charged on the card part only.
+  const splitFee = isSplitMode ? cardFeeInside(splitNumber('card'), feeRate) : 0;
+
   // Worked out by the same function createOrder uses, so the amount shown is the amount saved.
-  const sale = getCartTotals(paymentMethod === 'card' ? settings.cardFeePercent : 0);
+  const sale = isSplitMode
+    ? getCartTotals(feeRate, splitFee)
+    : getCartTotals(paymentMethod === 'card' ? settings.cardFeePercent : 0);
+  const splitParts: PaymentPart[] = isSplitMode
+    ? SPLIT_ORDER.filter((m) => splitNumber(m) > 0).map((m) => ({
+        method: m,
+        amount: splitNumber(m),
+        ...(m === 'transfer' ? { transferType, transactionId: transactionId.trim() } : {}),
+      }))
+    : [];
+  const splitRemaining = isSplitMode ? sale.totalAmount - splitParts.reduce((s, p) => s + p.amount, 0) : 0;
+  const splitCash = splitNumber('cash');
+  const splitCredit = splitNumber('credit');
+  const fillSplit = (method: PayMethod) => {
+    const typed: Partial<Record<PayMethod, number>> = {};
+    for (const m of SPLIT_ORDER) typed[m] = splitNumber(m);
+    const value = balanceFor(method, typed, (card) => getCartTotals(feeRate, cardFeeInside(card, feeRate)).totalAmount);
+    setSplitAmounts((prev) => ({ ...prev, [method]: value > 0 ? String(value) : '' }));
+  };
   const total = sale.totalAmount;
   const tendered = parseFloat(amountTendered) || 0;
   const cardFeeRate = sale.cardFeeRate;
@@ -86,13 +118,14 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
       setTransferType('bank');
       setTransactionId('');
       setSelectedCustomerId('');
+      setSplitAmounts({ cash: '', card: '', transfer: '', credit: '' });
     }
   }, [open]);
 
   // F1-F4 pick the payment method without the mouse: cash, card, transfer, credit.
   useEffect(() => {
     if (!open) return;
-    const methods: Record<string, PaymentMethod> = { F1: 'cash', F2: 'card', F3: 'transfer', F4: 'credit' };
+    const methods: Record<string, PaymentMethod> = { F1: 'cash', F2: 'card', F3: 'transfer', F4: 'credit', F5: 'split' };
     const onKey = (e: KeyboardEvent) => {
       const method = methods[e.key];
       if (!method || e.ctrlKey || e.altKey || e.metaKey) return;
@@ -107,6 +140,10 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
 
   const canProceed = () => {
     if (cart.length === 0) return false;
+    if (paymentMethod === 'split') {
+      if (splitProblem(splitParts, finalTotal, selectedCustomerId !== '') !== null) return false;
+      return !(splitCash > 0 && tendered > 0 && tendered < splitCash);
+    }
     if (paymentMethod === 'cash') {
       return tendered >= finalTotal;
     }
@@ -156,7 +193,30 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
     let finalClientPhone = clientPhone;
     let customerId = selectedCustomerId || undefined;
 
-    if (paymentMethod === 'credit') {
+    if (paymentMethod === 'split') {
+      const problem = splitProblem(splitParts, total, selectedCustomerId !== '');
+      if (problem) {
+        toast.error(problem);
+        return;
+      }
+      if (splitCredit > 0) {
+        const customer = getCustomerById(selectedCustomerId);
+        if (!customer) {
+          toast.error('Selected customer not found');
+          return;
+        }
+        const limitProblem = creditLimitProblem(customer, splitCredit);
+        if (limitProblem) {
+          toast.error(limitProblem);
+          return;
+        }
+        finalClientName = customer.name;
+        finalClientPhone = customer.phone;
+        customerId = customer.id;
+      } else {
+        customerId = undefined;
+      }
+    } else if (paymentMethod === 'credit') {
       if (!selectedCustomerId) {
         toast.error('Please select a customer for credit sale');
         return;
@@ -185,12 +245,13 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
         globalDiscount,
         globalDiscountType,
         taxRate: cartTaxRate,
-        amountTendered: paymentMethod === 'cash' ? tendered : undefined,
+        payments: paymentMethod === 'split' ? splitParts : undefined,
+        amountTendered: paymentMethod === 'cash' || (paymentMethod === 'split' && splitCash > 0 && tendered > 0) ? tendered : undefined,
         clientName: finalClientName || undefined,
         clientPhone: finalClientPhone || undefined,
         transferType: paymentMethod === 'transfer' ? transferType : undefined,
         transactionId: paymentMethod === 'transfer' ? transactionId : undefined,
-        customerId: paymentMethod === 'credit' ? customerId : undefined,
+        customerId: paymentMethod === 'credit' || (paymentMethod === 'split' && splitCredit > 0) ? customerId : undefined,
         allowExpired: allowExpired && expiredLines.length > 0,
       });
 
@@ -214,6 +275,7 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
     setTransferType('bank');
     setTransactionId('');
     setSelectedCustomerId('');
+    setSplitAmounts({ cash: '', card: '', transfer: '', credit: '' });
   };
 
   const quickAmounts = [
@@ -234,7 +296,7 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
                 <div className="text-center p-4 bg-muted rounded-lg">
                   <p className="text-sm text-muted-foreground">Total Amount</p>
                   <p className="text-3xl font-bold">{formatPKR(finalTotal)}</p>
-                  {paymentMethod === 'card' && cardFee > 0 && (
+                  {(paymentMethod === 'card' || isSplitMode) && cardFee > 0 && (
                     <p className="text-xs text-muted-foreground mt-1">Includes card fee {cardFeeRate}% ({formatPKR(cardFee)})</p>
                   )}
                 </div>
@@ -266,7 +328,7 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
               type="single"
               value={paymentMethod}
               onValueChange={(v) => v && setPaymentMethod(v as PaymentMethod)}
-              className="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2"
+              className="mt-2 grid grid-cols-3 sm:grid-cols-5 gap-2"
             >
               <ToggleGroupItem value="cash" className="flex-col h-auto py-3">
                 <Banknote className="w-5 h-5 mb-1" />
@@ -284,8 +346,33 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
                 <UserCheck className="w-5 h-5 mb-1" />
                 <span className="text-xs">Credit <kbd className="text-[10px] opacity-60">F4</kbd></span>
               </ToggleGroupItem>
+              <ToggleGroupItem value="split" className="flex-col h-auto py-3">
+                <Layers className="w-5 h-5 mb-1" />
+                <span className="text-xs">Split <kbd className="text-[10px] opacity-60">F5</kbd></span>
+              </ToggleGroupItem>
             </ToggleGroup>
           </div>
+
+          {/* Split payment: several ways of paying one bill */}
+          {paymentMethod === 'split' && (
+            <SplitPaymentFields
+              amounts={splitAmounts}
+              onAmount={(m, v) => setSplitAmounts((prev) => ({ ...prev, [m]: v }))}
+              onFill={fillSplit}
+              remaining={splitRemaining}
+              cardFee={cardFee}
+              transferType={transferType}
+              onTransferType={setTransferType}
+              transactionId={transactionId}
+              onTransactionId={setTransactionId}
+              tendered={amountTendered}
+              onTendered={setAmountTendered}
+              cashPart={splitCash}
+              customers={customers}
+              customerId={selectedCustomerId}
+              onCustomer={setSelectedCustomerId}
+            />
+          )}
 
           {/* Cash Payment Options */}
           {paymentMethod === 'cash' && (
