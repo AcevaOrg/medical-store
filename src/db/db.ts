@@ -45,6 +45,8 @@ export class POSDatabase extends Dexie {
     createdAt: string;
     retryCount: number;
     lastError?: string;
+    parked?: boolean;
+    seq?: number;
   }, string>;
 
   constructor() {

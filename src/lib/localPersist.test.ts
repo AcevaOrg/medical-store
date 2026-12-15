@@ -187,4 +187,50 @@ describe('createTableWriter', () => {
     expect([...table.keys()].sort()).toEqual(['a', 'b', 'c']);
     spy.mockRestore();
   });
+
+  it('says whether everything handed in has been written', async () => {
+    const { store, state } = fakeStore();
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const writer = createTableWriter(store);
+    expect(writer.isSynced()).toBe(false); // never written or primed
+    const a = [row('a')];
+    writer.prime(a);
+    expect(writer.isSynced()).toBe(true);
+
+    const b = [row('a'), row('b')];
+    writer.save(b);
+    expect(writer.isSynced()).toBe(false); // still writing
+    await writer.idle();
+    expect(writer.isSynced()).toBe(true);
+
+    state.fail = true;
+    writer.save([row('a'), row('b'), row('c')]);
+    await writer.idle();
+    expect(writer.isSynced()).toBe(false); // the write failed
+    spy.mockRestore();
+  });
+
+  it('tells the caller when a write fails, and survives the caller failing too', async () => {
+    const { store, state } = fakeStore();
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const seen: unknown[] = [];
+    const writer = createTableWriter(store, 'queue', {
+      onError: (e) => {
+        seen.push(e);
+        throw new Error('the callback failed too');
+      },
+    });
+    writer.prime([]);
+    state.fail = true;
+    writer.save([row('a')]);
+    await writer.idle();
+    expect(seen).toHaveLength(1);
+
+    // Still usable afterwards.
+    state.fail = false;
+    writer.save([row('a')]);
+    await writer.idle();
+    expect(writer.isSynced()).toBe(true);
+    spy.mockRestore();
+  });
 });

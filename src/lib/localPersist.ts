@@ -80,6 +80,13 @@ export interface TableWriter<T> {
   prime(rows: readonly T[]): void;
   /** Resolves when everything handed to `save` so far has been written (or has failed). */
   idle(): Promise<void>;
+  /** Whether the table now holds exactly the latest list handed to `save` or `prime`. */
+  isSynced(): boolean;
+}
+
+export interface TableWriterOptions {
+  /** Called after a write fails (it is also logged), e.g. to keep a copy somewhere else. */
+  onError?: (error: unknown) => void;
 }
 
 /**
@@ -90,8 +97,14 @@ export interface TableWriter<T> {
  * A failed write is logged and not forgotten: the next save sends everything that changed since
  * the last write that worked.
  */
-export function createTableWriter<T extends { id: string }>(store: RowStore<T>, label = 'table'): TableWriter<T> {
+export function createTableWriter<T extends { id: string }>(
+  store: RowStore<T>,
+  label = 'table',
+  options: TableWriterOptions = {}
+): TableWriter<T> {
   let saved: readonly T[] | null = null;
+  /** The latest list handed in, whether or not it has been written yet. */
+  let latest: readonly T[] | null = null;
   let pending: readonly T[] | null = null;
   let running = false;
   let current: Promise<void> = Promise.resolve();
@@ -113,6 +126,11 @@ export function createTableWriter<T extends { id: string }>(store: RowStore<T>, 
         } catch (error) {
           console.error(`Failed to save ${label} to the local database:`, error);
           // `saved` is left as it was, so the next save retries these rows.
+          try {
+            options.onError?.(error);
+          } catch (callbackError) {
+            console.error(`Handling the ${label} save failure also failed:`, callbackError);
+          }
         }
       }
     } finally {
@@ -123,12 +141,15 @@ export function createTableWriter<T extends { id: string }>(store: RowStore<T>, 
 
   return {
     save(rows) {
+      latest = rows;
       pending = rows;
       if (!running) current = drain();
     },
     prime(rows) {
       saved = rows;
+      latest = rows;
     },
     idle: () => current,
+    isSynced: () => !running && pending === null && saved !== null && saved === latest,
   };
 }

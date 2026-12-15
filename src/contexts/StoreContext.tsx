@@ -72,6 +72,7 @@ import {
 } from '@/lib/ledger';
 import { db, loadArrayFromDexie, saveSettingsToDexie, loadSettingsFromDexie } from '@/db/db';
 import { createTableWriter, dexieRowStore, type TableWriter } from '@/lib/localPersist';
+import { nextSeq, restoreQueue } from '@/lib/syncQueue';
 import { billDiscount, computeEditedOrderTotals, lineDiscount } from '@/lib/orderMath';
 import {
   billNumber,
@@ -382,6 +383,8 @@ interface PendingSyncOperation {
   lastError?: string;
   /** Set aside after repeated database (not connection) errors so it can't block the queue. */
   parked?: boolean;
+  /** Keeps changes made in the same millisecond in order when the queue is read back (see syncQueue.ts). */
+  seq?: number;
 }
 
 /** An upload of check-in/check-out data, which needs the shift tables (database version 4). */
@@ -408,9 +411,12 @@ const DEFAULT_SETTINGS: StoreSettings = {
   allowNegativeStock: false,
 };
 
+// The upload queue lives in the local database (one row per change). localStorage only holds an
+// emergency copy: written when the local database refuses the queue, and read at start-up in case
+// an older version (which kept the whole queue there) or such a failure left changes in it.
 const PENDING_SYNC_STORAGE_KEY = 'pos_pending_sync_ops_v1';
 
-function loadPendingSyncQueue(): PendingSyncOperation[] {
+function readQueueEmergencyCopy(): PendingSyncOperation[] {
   if (typeof window === 'undefined') return [];
   try {
     const raw = localStorage.getItem(PENDING_SYNC_STORAGE_KEY);
@@ -421,6 +427,35 @@ function loadPendingSyncQueue(): PendingSyncOperation[] {
     return [];
   }
 }
+
+function clearQueueEmergencyCopy() {
+  try {
+    localStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
+  } catch {
+    // Nothing to do: the next start reads it again and merges it harmlessly.
+  }
+}
+
+let queueCopyWarned = false;
+/** Keeps the whole queue in localStorage, the way older versions did. */
+function writeQueueEmergencyCopy(ops: readonly PendingSyncOperation[]) {
+  try {
+    localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(ops));
+    queueCopyWarned = false;
+  } catch {
+    // Storage full (only after a very long time offline): keep working, but say so once.
+    if (!queueCopyWarned) {
+      queueCopyWarned = true;
+      toast.error('Too many changes waiting to upload. Connect to the internet soon so nothing is lost if the app is closed.');
+    }
+  }
+}
+
+let latestQueue: readonly PendingSyncOperation[] = [];
+const queueWriter = createTableWriter(dexieRowStore(db.syncQueue), 'upload queue', {
+  // The local database refused a write: keep a copy where the next start will find it.
+  onError: () => writeQueueEmergencyCopy(latestQueue),
+});
 
 function calculateNextReminderDate(currentDate: string, frequency: ReminderFrequency): string {
   return nextDueDate(currentDate, frequency);
@@ -780,7 +815,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [cashShifts, setCashShifts] = useState<CashShift[]>([]);
   const [cashMovements, setCashMovements] = useState<CashMovement[]>([]);
   const [stockBatches, setStockBatches] = useState<StockBatch[]>([]);
-  const [pendingSyncOps, setPendingSyncOps] = useState<PendingSyncOperation[]>(() => loadPendingSyncQueue());
+  // Starts empty and is filled by loadSavedQueue (below) as soon as the local database has been read.
+  const [pendingSyncOps, setPendingSyncOps] = useState<PendingSyncOperation[]>([]);
   const [loading, setLoading] = useState(true);
   // Local (IndexedDB) copies are only written once the initial load has finished,
   // otherwise the empty startup state would wipe them before they are read.
@@ -795,11 +831,51 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // The ref is the source of truth for the queue (state mirrors it for rendering and saving), so
   // timers and in-flight runs never act on a stale copy.
   const pendingSyncOpsRef = useRef<PendingSyncOperation[]>(pendingSyncOps);
+  // Until the saved queue has been read and merged in, nothing may be saved over it (an empty or
+  // short list would delete changes from the last session), uploaded, or compared with the cloud.
+  const queueReadyRef = useRef(false);
+  const queueDbOkRef = useRef(true);
+  const queueLoadRef = useRef<Promise<void> | null>(null);
+  const persistQueue = useCallback((ops: PendingSyncOperation[]) => {
+    latestQueue = ops;
+    if (!queueReadyRef.current) return;
+    if (queueDbOkRef.current) queueWriter.save(ops);
+    else writeQueueEmergencyCopy(ops);
+  }, []);
   const updateQueue = useCallback((fn: (ops: PendingSyncOperation[]) => PendingSyncOperation[]) => {
     const next = fn(pendingSyncOpsRef.current);
     pendingSyncOpsRef.current = next;
     setPendingSyncOps(next);
-  }, []);
+    persistQueue(next);
+  }, [persistQueue]);
+
+  /** Reads the queue saved on this device and merges it with anything queued meanwhile. Runs once. */
+  const loadSavedQueue = useCallback((): Promise<void> => {
+    if (!queueLoadRef.current) {
+      queueLoadRef.current = restoreQueue<PendingSyncOperation>({
+        readStored: () => db.syncQueue.toArray() as Promise<PendingSyncOperation[]>,
+        readEmergencyCopy: readQueueEmergencyCopy,
+        queuedSoFar: () => pendingSyncOpsRef.current,
+        publish: (merged, stored) => {
+          queueDbOkRef.current = stored !== null;
+          if (stored !== null) queueWriter.prime(stored);
+          queueReadyRef.current = true;
+          pendingSyncOpsRef.current = merged;
+          setPendingSyncOps(merged);
+          persistQueue(merged);
+        },
+        savedToDatabase: async () => {
+          await queueWriter.idle();
+          return queueWriter.isSynced();
+        },
+        clearEmergencyCopy: clearQueueEmergencyCopy,
+      }).then((merged) => {
+        // Changes left from the last session upload now, without waiting for the next timer.
+        if (merged.length > 0) void processQueueRef.current();
+      });
+    }
+    return queueLoadRef.current;
+  }, [persistQueue]);
   const processingRef = useRef<Promise<SyncResult> | null>(null);
   const processQueueRef = useRef<() => Promise<SyncResult>>(async () => ({ synced: 0, failed: 0 }));
   const [isSyncing, setIsSyncing] = useState(false);
@@ -845,7 +921,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     (type: PendingSyncOperationType, payload: any) => {
       updateQueue((ops) => [
         ...ops,
-        { id: generateId(), type, payload, createdAt: new Date().toISOString(), retryCount: 0 },
+        { id: generateId(), type, payload, createdAt: new Date().toISOString(), retryCount: 0, seq: nextSeq() },
       ]);
       scheduleSync(0);
     },
@@ -1374,6 +1450,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (processingRef.current) return processingRef.current;
 
     const run = async (): Promise<SyncResult> => {
+      await loadSavedQueue();
       if (pendingSyncOpsRef.current.every((op) => isOnHold(op))) return { synced: 0, failed: 0 };
       setIsSyncing(true);
 
@@ -1450,7 +1527,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     });
     processingRef.current = promise;
     return promise;
-  }, [executePendingSyncOperation, user, updateQueue, scheduleSync, checkServerReady, checkShiftsReady, isOnHold]);
+  }, [executePendingSyncOperation, user, updateQueue, scheduleSync, checkServerReady, checkShiftsReady, isOnHold, loadSavedQueue]);
   processQueueRef.current = processPendingSyncQueue;
 
   // Latest data, so the background refresh can tell whether anything changed on this device meanwhile.
@@ -1531,6 +1608,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const { writesInFlight, lastWriteStartedAt } = getCloudWriteActivity();
     const now = dataRef.current;
     return (
+      queueReadyRef.current &&
       // Shifts held for the database update don't count: the cloud copy is merged with them.
       pendingSyncOpsRef.current.every((op) => isOnHold(op)) &&
       !processingRef.current &&
@@ -1695,6 +1773,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
         // Show the saved local copy straight away so the app opens instantly and works offline.
         if (!isHydrated) await loadFromDexie(false);
+        // Know what is still waiting to upload before comparing with the cloud.
+        await loadSavedQueue();
 
         // Only talk to the server with a live session; otherwise keep working from the local copy.
         const liveSession = await getLiveSession();
@@ -1794,19 +1874,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     fetchData();
   }, [user?.id, refreshKey]);
 
-  const queueSaveFailedRef = useRef(false);
+  // Read the saved queue as soon as the app opens, so changes left from the last session upload.
   useEffect(() => {
-    try {
-      localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(pendingSyncOps));
-      queueSaveFailedRef.current = false;
-    } catch {
-      // Storage full (only after a very long time offline): keep working, but say so once.
-      if (!queueSaveFailedRef.current) {
-        queueSaveFailedRef.current = true;
-        toast.error('Too many changes waiting to upload. Connect to the internet soon so nothing is lost if the app is closed.');
-      }
-    }
-  }, [pendingSyncOps]);
+    void loadSavedQueue();
+  }, [loadSavedQueue]);
 
   useEffect(() => {
     const handleOnline = () => {
@@ -1863,7 +1934,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           row: (payload.new || {}) as Record<string, unknown>,
           oldRow: (payload.old || {}) as Record<string, unknown>,
         };
-        const busy = processingRef.current !== null || pendingSyncOpsRef.current.some((op) => !isOnHold(op));
+        const busy =
+          !queueReadyRef.current || processingRef.current !== null || pendingSyncOpsRef.current.some((op) => !isOnHold(op));
         if (!busy) {
           applyLiveChange(change);
         } else if (liveBufferRef.current.length < 5000) {
