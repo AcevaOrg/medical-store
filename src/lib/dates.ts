@@ -37,6 +37,17 @@ export function addPeriod(value: string, frequency: Frequency): string {
   return toLocalISODate(date);
 }
 
+/** `value` plus whole months, clamped to the end of a shorter month (Aug 31 + 6 -> Feb 28). */
+export function addMonths(value: string, months: number): string {
+  const date = parseLocalDate(value);
+  const day = date.getDate();
+  date.setDate(1);
+  date.setMonth(date.getMonth() + months);
+  const lastDay = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+  date.setDate(Math.min(day, lastDay));
+  return toLocalISODate(date);
+}
+
 /** True for a real calendar day written as YYYY-MM-DD (rejects '', '2026-02-31', ...). */
 export function isValidLocalDate(value: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) && toLocalISODate(parseLocalDate(value)) === value;

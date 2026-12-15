@@ -14,6 +14,7 @@ import type {
   StockBatch,
   StoreSettings,
   Supplier,
+  SupplierExchange,
   SupplierPaymentSchedule,
   SupplierPurchase,
   Unit,
@@ -45,6 +46,8 @@ export interface CloudSnapshot {
   cashMovements: CashMovement[] | null;
   /** null when the table is missing (database not updated yet): keep the local batches. */
   stockBatches: StockBatch[] | null;
+  /** null when the table is missing (database not updated yet). */
+  supplierExchanges: SupplierExchange[] | null;
 }
 
 const PAGE_SIZE = 1000;
@@ -152,6 +155,19 @@ export const mapStockBatch = (b: any): StockBatch => ({
   expiryDate: b.expiry_date ?? undefined,
   receivedAt: b.received_at,
   note: b.note ?? undefined,
+  exchangeId: b.exchange_id ?? undefined,
+  replacesBatchId: b.replaces_batch_id ?? undefined,
+});
+
+export const mapSupplierExchange = (e: any): SupplierExchange => ({
+  id: e.id,
+  supplierId: e.supplier_id,
+  invoiceNumber: e.invoice_number,
+  exchangeDate: e.exchange_date,
+  note: e.note ?? undefined,
+  items: Array.isArray(e.items) ? e.items : [],
+  createdBy: e.created_by ?? undefined,
+  createdAt: e.created_at,
 });
 
 export const mapOrderEditLog = (l: any): OrderEditLog => ({
@@ -297,6 +313,7 @@ export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
     shiftsData,
     movementsData,
     batchesData,
+    exchangesData,
   ] = await Promise.all([
     fetchAllRows('categories', false),
     fetchOptional('units', false),
@@ -314,6 +331,7 @@ export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
     fetchOptional('cash_shifts', true),
     fetchOptional('cash_movements', true),
     fetchOptional('stock_batches', true),
+    fetchOptional('supplier_exchanges', true),
   ]);
 
   return {
@@ -333,5 +351,6 @@ export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
     cashShifts: shiftsData?.map(mapCashShift) ?? null,
     cashMovements: movementsData?.map(mapCashMovement) ?? null,
     stockBatches: batchesData?.map(mapStockBatch) ?? null,
+    supplierExchanges: exchangesData?.map(mapSupplierExchange) ?? null,
   };
 }

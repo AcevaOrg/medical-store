@@ -51,9 +51,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Plus, Trash2, Search, ArrowUpDown, Package, FolderOpen, Edit, X } from 'lucide-react';
+import { Plus, Trash2, Search, ArrowUpDown, Package, FolderOpen, Edit, X, RefreshCw } from 'lucide-react';
 import { ProductForm } from '@/components/inventory/ProductForm';
 import { QuickAddModal } from '@/components/inventory/QuickAddModal';
+import { ExpiryExchangeModal } from '@/components/inventory/ExpiryExchangeModal';
+import { countNearExpiry, NEAR_EXPIRY_MONTHS } from '@/lib/expiryExchange';
 import { ReceiveSupplierStockModal } from '@/components/inventory/ReceiveSupplierStockModal';
 import { UnitsModal } from '@/components/inventory/UnitsModal';
 import { ProductBatchesDialog } from '@/components/inventory/ProductBatchesDialog';
@@ -61,7 +63,7 @@ import { stockBySupplier } from '@/lib/batches';
 import { NO_SUPPLIER_KEY, supplierLabel } from '@/lib/reports';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
-import { parseLocalDate } from '@/lib/dates';
+import { parseLocalDate, todayLocal } from '@/lib/dates';
 import { formatPKR } from '@/pages/Analytics';
 
 export default function Inventory() {
@@ -73,6 +75,8 @@ export default function Inventory() {
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
   const [isReceiveSupplierStockOpen, setIsReceiveSupplierStockOpen] = useState(false);
+  const [isExpiryExchangeOpen, setIsExpiryExchangeOpen] = useState(false);
+  const nearExpiryCount = useMemo(() => countNearExpiry(stockBatches, NEAR_EXPIRY_MONTHS, todayLocal()), [stockBatches]);
   const [isUnitsModalOpen, setIsUnitsModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   
@@ -484,6 +488,22 @@ export default function Inventory() {
             <Package className="w-4 h-4 mr-2" />
             Receive Supplier Stock
           </Button>
+          <Button
+            variant="outline"
+            onClick={() => {
+              if (suppliers.length === 0) {
+                toast.error('Please add at least one supplier first');
+                return;
+              }
+              setIsExpiryExchangeOpen(true);
+            }}
+          >
+            <RefreshCw className="w-4 h-4 mr-2" />
+            Expiry Exchange
+            {nearExpiryCount > 0 && (
+              <span className="ml-2 rounded-full bg-amber-500 px-1.5 text-xs font-semibold text-white">{nearExpiryCount}</span>
+            )}
+          </Button>
            <Button
              variant="outline"
              onClick={() => setIsUnitsModalOpen(true)}
@@ -630,6 +650,7 @@ export default function Inventory() {
       <QuickAddModal open={isQuickAddOpen} onOpenChange={setIsQuickAddOpen} />
 
       {/* Receive Stock from Supplier Modal */}
+      <ExpiryExchangeModal open={isExpiryExchangeOpen} onOpenChange={setIsExpiryExchangeOpen} />
       <ReceiveSupplierStockModal
         open={isReceiveSupplierStockOpen}
         onOpenChange={setIsReceiveSupplierStockOpen}

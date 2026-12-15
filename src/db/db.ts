@@ -11,6 +11,7 @@ import {
   CustomerTransaction,
   CustomerReminder,
   Supplier,
+  SupplierExchange,
   SupplierPurchase,
   SupplierPaymentSchedule,
   HeldCart,
@@ -37,6 +38,7 @@ export class POSDatabase extends Dexie {
   cashShifts!: Table<CashShift, string>;
   cashMovements!: Table<CashMovement, string>;
   stockBatches!: Table<StockBatch, string>;
+  supplierExchanges!: Table<SupplierExchange, string>;
 
   syncQueue!: Table<{
     id: string;
@@ -79,6 +81,11 @@ export class POSDatabase extends Dexie {
     // Supplier batches.
     this.version(4).stores({
       stockBatches: 'id, productId, supplierId',
+    });
+
+    // Expiry exchanges with suppliers.
+    this.version(5).stores({
+      supplierExchanges: 'id, supplierId',
     });
   }
 }

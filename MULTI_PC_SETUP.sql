@@ -11,8 +11,8 @@
 -- version 4 adds check-in/check-out shifts, section 6. PCs still on an older app version keep
 -- working with it.)
 --
--- Version 5 adds supplier batches (section 7). This app needs it: until this file has been run,
--- changes are kept on the PC and upload afterwards.
+-- Version 5 adds supplier batches (section 7) and version 6 expiry exchanges (section 8). This app
+-- needs version 6: until this file has been run, changes are kept on the PC and upload afterwards.
 
 -- ---------------------------------------------------------------------------
 -- 1. Stock movements
@@ -385,14 +385,54 @@ end;
 $$;
 
 -- ---------------------------------------------------------------------------
--- 8. Tells the app which features this database is ready for
+-- 8. Expiry exchanges (database version 6)
+-- ---------------------------------------------------------------------------
+-- Near-expiry stock sent back to a supplier for fresh stock. One row per exchange, its lines kept
+-- in `items`. There is deliberately no trigger: an exchange never changes a supplier or customer
+-- balance. The stock itself moves through stock_movements like any other change.
+alter table public.stock_batches add column if not exists exchange_id text;
+alter table public.stock_batches add column if not exists replaces_batch_id text;
+
+create table if not exists public.supplier_exchanges (
+  id text primary key,
+  supplier_id text not null,
+  invoice_number text not null,
+  exchange_date date not null,
+  note text,
+  items jsonb not null default '[]'::jsonb,
+  created_by text,
+  created_at timestamp with time zone not null default now()
+);
+create index if not exists idx_supplier_exchanges_supplier_id on public.supplier_exchanges(supplier_id);
+
+alter table public.supplier_exchanges enable row level security;
+drop policy if exists "Authenticated access to supplier_exchanges" on public.supplier_exchanges;
+create policy "Authenticated access to supplier_exchanges" on public.supplier_exchanges
+  for all to authenticated
+  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (
+       select 1 from pg_publication_tables
+       where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'supplier_exchanges'
+     ) then
+    alter publication supabase_realtime add table public.supplier_exchanges;
+  end if;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- 9. Tells the app which features this database is ready for
 -- ---------------------------------------------------------------------------
 -- 2 = several PCs (sections 1-4), 3 = returns/exchanges and bill history (section 5),
--- 4 = check-in/check-out shifts (section 6), 5 = supplier batches (section 7).
+-- 4 = check-in/check-out shifts (section 6), 5 = supplier batches (section 7),
+-- 6 = expiry exchanges (section 8).
 create or replace function public.pos_schema_version()
 returns integer
 language sql
 stable
-as $$ select 5 $$;
+as $$ select 6 $$;
 
 notify pgrst, 'reload schema';

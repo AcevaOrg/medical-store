@@ -58,6 +58,7 @@ export function buildSupplierProductStats(args: {
     return stat;
   };
 
+  const batchById = new Map(stockBatches.map((b) => [b.id, b]));
   const batchesByProduct = new Map<string, StockBatch[]>();
   for (const batch of stockBatches) {
     const product = productById.get(batch.productId);
@@ -68,6 +69,14 @@ export function buildSupplierProductStats(args: {
     const stat = statFor(product.id, product.name, batch.supplierId || NO_SUPPLIER_KEY);
     stat.received += batch.quantityReceived;
     stat.paid += batch.quantityReceived * batch.unitCost;
+    // Stock that came back in an expiry exchange is not a new delivery: its units move from the
+    // supplier of the batch it replaced to the supplier it came back from.
+    const replaced = batch.replacesBatchId ? batchById.get(batch.replacesBatchId) : undefined;
+    if (replaced && replaced.productId === batch.productId) {
+      const from = statFor(product.id, product.name, replaced.supplierId || NO_SUPPLIER_KEY);
+      from.received -= batch.quantityReceived;
+      from.paid -= batch.quantityReceived * replaced.unitCost;
+    }
   }
 
   for (const product of products) {

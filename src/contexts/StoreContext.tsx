@@ -10,11 +10,20 @@ import {
   remainingAllocations,
   type StockMove,
 } from '@/lib/batches';
+import {
+  buildExchange,
+  exchangeInvoiceNumber,
+  undoBlockReason,
+  validateExchangeLines,
+  type ExchangeLine,
+} from '@/lib/expiryExchange';
 import { todayLocal, nextDueDate, isValidLocalDate, toLocalISODate } from '@/lib/dates';
 import React, { useState, useEffect, useRef, useCallback, ReactNode, type Dispatch, type SetStateAction } from 'react';
 import {
   Product,
   StockBatch,
+  SupplierExchange,
+  ExpiryExchangeItem,
   BatchAllocation,
   Category,
   Unit,
@@ -53,6 +62,7 @@ import {
   mapOrderItem,
   mapProduct,
   mapStockBatch,
+  mapSupplierExchange,
   mapSettings,
   mapSupplier,
   mapSupplierPaymentSchedule,
@@ -227,6 +237,18 @@ export interface StoreContextType {
   stockBatches: StockBatch[];
   /** Corrects a batch's cost, expiry or supplier. Quantities only change through stock changes. */
   updateStockBatch: (id: string, updates: StockBatchUpdates) => boolean;
+  /** Near-expiry stock sent back to suppliers and exchanged for fresh stock (never in a ledger). */
+  supplierExchanges: SupplierExchange[];
+  /** Records an exchange: each line's units move from the old batch to a new one with the new expiry. */
+  exchangeExpiringStock: (input: {
+    supplierId: string;
+    lines: ExchangeLine[];
+    invoiceNumber?: string;
+    exchangeDate?: string;
+    note?: string;
+  }) => boolean;
+  /** Admin only, and only while none of the fresh stock has been sold. */
+  undoExpiryExchange: (id: string) => boolean;
   /** `amount` is signed (negative = payment); `purchaseDate` is YYYY-MM-DD; an empty invoice number clears it. */
   updateSupplierPurchase: (
     id: string,
@@ -655,6 +677,19 @@ const stockBatchRow = (b: StockBatch) => ({
   expiry_date: b.expiryDate || null,
   received_at: b.receivedAt,
   note: b.note ?? null,
+  exchange_id: b.exchangeId ?? null,
+  replaces_batch_id: b.replacesBatchId ?? null,
+});
+
+const supplierExchangeRow = (e: SupplierExchange) => ({
+  id: e.id,
+  supplier_id: e.supplierId,
+  invoice_number: e.invoiceNumber,
+  exchange_date: e.exchangeDate,
+  note: e.note ?? null,
+  items: e.items,
+  created_by: e.createdBy ?? null,
+  created_at: e.createdAt,
 });
 
 /** A stock change, applied by the database exactly once (see apply_stock_movement). */
@@ -736,6 +771,7 @@ const writers = {
   cashShifts: createTableWriter(dexieRowStore(db.cashShifts), 'shifts'),
   cashMovements: createTableWriter(dexieRowStore(db.cashMovements), 'cash movements'),
   stockBatches: createTableWriter(dexieRowStore(db.stockBatches), 'stock batches'),
+  supplierExchanges: createTableWriter(dexieRowStore(db.supplierExchanges), 'supplier exchanges'),
   orders: createTableWriter(dexieRowStore(db.orders), 'orders'),
   orderItems: createTableWriter(dexieRowStore(db.orderItems), 'order items'),
   orderEditLogs: createTableWriter(dexieRowStore(db.orderEditLogs), 'bill history'),
@@ -762,7 +798,7 @@ const FULL_REFRESH_WHEN_NOT_LIVE_MS = 3 * 60000;
 const IDLE_BEFORE_REFRESH_MS = 30000;
 const REFRESH_OVERDUE_FACTOR = 3;
 // The database version this app needs (see MULTI_PC_SETUP.sql); uploads wait until it is there.
-const REQUIRED_SCHEMA_VERSION = 5;
+const REQUIRED_SCHEMA_VERSION = 6;
 // Check-in/check-out shifts need version 4, but it is optional: until the database has it, shifts
 // stay on this PC (and upload once it is there) while everything else uploads as usual.
 const SHIFTS_SCHEMA_VERSION = 4;
@@ -774,7 +810,7 @@ const SHIFTS_RECHECK_MS = 2 * 60000;
 const LIVE_TABLES = [
   'products', 'orders', 'order_items', 'customers', 'customer_transactions', 'customer_reminders',
   'suppliers', 'supplier_purchases', 'supplier_payment_schedules', 'categories', 'units', 'store_settings',
-  'order_edit_logs', 'stock_batches',
+  'order_edit_logs', 'stock_batches', 'supplier_exchanges',
 ];
 
 interface LiveChange {
@@ -826,6 +862,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [cashShifts, setCashShifts] = useState<CashShift[]>([]);
   const [cashMovements, setCashMovements] = useState<CashMovement[]>([]);
   const [stockBatches, setStockBatches] = useState<StockBatch[]>([]);
+  const [supplierExchanges, setSupplierExchanges] = useState<SupplierExchange[]>([]);
   // Starts empty and is filled by loadSavedQueue (below) as soon as the local database has been read.
   const [pendingSyncOps, setPendingSyncOps] = useState<PendingSyncOperation[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1548,12 +1585,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const dataRef = useRef({
     products, units, categories, orders, orderItems, settings, customers, customerTransactions,
     customerReminders, suppliers, supplierPurchases, supplierPaymentSchedules, orderEditLogs,
-    cashShifts, cashMovements, stockBatches,
+    cashShifts, cashMovements, stockBatches, supplierExchanges,
   });
   dataRef.current = {
     products, units, categories, orders, orderItems, settings, customers, customerTransactions,
     customerReminders, suppliers, supplierPurchases, supplierPaymentSchedules, orderEditLogs,
-    cashShifts, cashMovements, stockBatches,
+    cashShifts, cashMovements, stockBatches, supplierExchanges,
   };
   const cloudLoadInProgressRef = useRef(false);
   // Bill history entries found only on this PC that were queued for upload this session.
@@ -1588,6 +1625,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // Merged: shifts not uploaded yet (e.g. held until the database has the shift tables) stay.
     if (snap.cashShifts) setCashShifts((prev) => mergeRows(prev, mergeCloudShifts(snap.cashShifts!, prev)));
     if (snap.stockBatches) setStockBatches((prev) => mergeRows(prev, snap.stockBatches!));
+    if (snap.supplierExchanges) setSupplierExchanges((prev) => mergeRows(prev, snap.supplierExchanges!));
     if (snap.cashMovements) setCashMovements((prev) => mergeRows(prev, mergeCloudMovements(snap.cashMovements!, prev)));
     // Bill history is only ever added to, so entries kept only on this PC (saved before the cloud
     // kept them, or still waiting to upload) are merged in rather than dropped, and uploaded once.
@@ -1718,6 +1756,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       case 'stock_batches':
         upsert(setStockBatches, isDelete ? null : mapStockBatch(row));
+        break;
+      case 'supplier_exchanges':
+        upsert(setSupplierExchanges, isDelete ? null : mapSupplierExchange(row), true);
         break;
       case 'cash_movements':
         upsert(setCashMovements, isDelete ? null : mapCashMovement(row));
@@ -1876,6 +1917,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setSupplierPaymentSchedules(await loadTable('supplierPaymentSchedules'));
       setOrderEditLogs(await loadTable('orderEditLogs'));
       setStockBatches(await loadTable('stockBatches'));
+      setSupplierExchanges(await loadTable('supplierExchanges'));
       // Merged, not replaced: this also runs again right after sign-in, and a check-in made while it
       // was still reading must not be wiped by the older saved copy.
       const storedShifts: CashShift[] = await loadTable('cashShifts');
@@ -2065,6 +2107,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [stockBatches, isHydrated]);
 
   useEffect(() => {
+    if (!isHydrated) return;
+    writers.supplierExchanges.save(supplierExchanges);
+  }, [supplierExchanges, isHydrated]);
+
+  useEffect(() => {
     document.title = settings.storeName?.trim() || APP_NAME;
   }, [settings.storeName]);
 
@@ -2186,6 +2233,102 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setStockBatches((prev) => [...prev, batch]);
     saveStockBatches([batch]);
     moveStock(product.id, [{ batchId: batch.id, supplierId: batch.supplierId, unitCost: batch.unitCost, delta: quantity }], reason);
+  };
+
+  const exchangeExpiringStock: StoreContextType['exchangeExpiringStock'] = (input) => {
+    const supplier = suppliers.find((s) => s.id === input.supplierId);
+    if (!supplier) {
+      toast.error('Select a supplier');
+      return false;
+    }
+    const today = todayLocal();
+    const problem = validateExchangeLines(input.lines, stockBatchesRef.current, today);
+    if (problem) {
+      toast.error(problem);
+      return false;
+    }
+    const exchangeDate = input.exchangeDate && isValidLocalDate(input.exchangeDate) ? input.exchangeDate : today;
+    const invoiceNumber =
+      input.invoiceNumber?.trim() || exchangeInvoiceNumber(exchangeDate, Date.now() % 1000000);
+    const now = new Date().toISOString();
+    const exchangeId = generateId();
+    const { newBatches, items, moves } = buildExchange({
+      lines: input.lines,
+      batches: stockBatchesRef.current,
+      productNames: new Map(productsRef.current.map((p) => [p.id, p.name])),
+      supplierId: supplier.id,
+      exchangeId,
+      invoiceNumber,
+      now,
+      newId: generateId,
+    });
+
+    // The fresh batches exist first (empty), then the units move: stock in total stays the same.
+    stockBatchesRef.current = [...stockBatchesRef.current, ...newBatches];
+    setStockBatches((prev) => [...prev, ...newBatches]);
+    saveStockBatches(newBatches);
+    for (const [productId, productMoves] of moves) {
+      moveStock(productId, productMoves, `Expiry exchange ${invoiceNumber} (${supplier.name})`);
+    }
+
+    const exchange: SupplierExchange = {
+      id: exchangeId,
+      supplierId: supplier.id,
+      invoiceNumber,
+      exchangeDate,
+      note: input.note?.trim() || undefined,
+      items,
+      createdBy: userLabel(),
+      createdAt: now,
+    };
+    setSupplierExchanges((prev) => [exchange, ...prev]);
+    if (import.meta.env.VITE_SUPABASE_URL) {
+      enqueuePendingSync('db_writes', {
+        writes: [{ table: 'supplier_exchanges', kind: 'upsert', rows: [supplierExchangeRow(exchange)] }],
+      });
+    }
+    toast.success(`Expiry exchange saved (Invoice: ${invoiceNumber})`);
+    return true;
+  };
+
+  const undoExpiryExchange = (id: string): boolean => {
+    if (user?.role !== 'admin') {
+      toast.error('Only an admin can undo an exchange');
+      return false;
+    }
+    const exchange = dataRef.current.supplierExchanges.find((e) => e.id === id);
+    if (!exchange) return false;
+    const problem = undoBlockReason(exchange, stockBatchesRef.current, dataRef.current.orderItems);
+    if (problem) {
+      toast.error(problem);
+      return false;
+    }
+    const byProduct = new Map<string, ExpiryExchangeItem[]>();
+    for (const item of exchange.items) byProduct.set(item.productId, [...(byProduct.get(item.productId) ?? []), item]);
+    for (const [productId, items] of byProduct) {
+      const moves: StockMove[] = items.flatMap((i) => {
+        const from = stockBatchesRef.current.find((b) => b.id === i.fromBatchId);
+        return [
+          { batchId: i.toBatchId, supplierId: exchange.supplierId, unitCost: i.unitCost, delta: -i.quantity },
+          { batchId: i.fromBatchId, supplierId: from?.supplierId, unitCost: i.unitCost, delta: i.quantity },
+        ];
+      });
+      moveStock(productId, moves, `Expiry exchange ${exchange.invoiceNumber} undone`);
+    }
+    const freshIds = new Set(exchange.items.map((i) => i.toBatchId));
+    stockBatchesRef.current = stockBatchesRef.current.filter((b) => !freshIds.has(b.id));
+    setStockBatches((prev) => prev.filter((b) => !freshIds.has(b.id)));
+    setSupplierExchanges((prev) => prev.filter((e) => e.id !== id));
+    if (import.meta.env.VITE_SUPABASE_URL) {
+      enqueuePendingSync('db_writes', {
+        writes: [
+          { table: 'stock_batches', kind: 'delete', in: ['id', [...freshIds]] },
+          { table: 'supplier_exchanges', kind: 'delete', eq: ['id', id] },
+        ],
+      });
+    }
+    toast.success(`Exchange ${exchange.invoiceNumber} undone`);
+    return true;
   };
 
   const updateStockBatch = (id: string, updates: StockBatchUpdates): boolean => {
@@ -4309,6 +4452,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         markSupplierSchedulePaid,
         stockBatches,
         updateStockBatch,
+        supplierExchanges,
+        exchangeExpiringStock,
+        undoExpiryExchange,
         orders,
         orderItems,
         orderEditLogs,
