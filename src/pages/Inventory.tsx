@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useCallback } from 'react';
 import {
   useReactTable,
   getCoreRowModel,
@@ -106,13 +106,15 @@ export default function Inventory() {
     [products, stockedBatches, supplierFilter]
   );
 
-  const getCategoryName = (categoryId: string) => {
-    return categories.find((c) => c.id === categoryId)?.name || 'Unknown';
-  };
+  const getCategoryName = useCallback(
+    (categoryId: string) => categories.find((c) => c.id === categoryId)?.name || 'Unknown',
+    [categories]
+  );
 
-  const getUnitName = (unitId: string) => {
-    return units.find((u) => u.id === unitId)?.name || 'Unknown';
-  };
+  const getUnitName = useCallback(
+    (unitId: string) => units.find((u) => u.id === unitId)?.name || 'Unknown',
+    [units]
+  );
 
   const getStockStatus = (product: Product) => {
     if (product.stockQuantity <= 0) return 'critical';
@@ -335,7 +337,7 @@ export default function Inventory() {
         ),
       },
     ],
-    [categories, units, suppliers, stockedBatches]
+    [suppliers, stockedBatches, getCategoryName, getUnitName]
   );
 
   const table = useReactTable({

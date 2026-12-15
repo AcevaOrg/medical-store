@@ -378,7 +378,7 @@ type PendingSyncOperationType =
 interface PendingSyncOperation {
   id: string;
   type: PendingSyncOperationType;
-  payload: any;
+  payload: unknown;
   createdAt: string;
   retryCount: number;
   lastError?: string;
@@ -931,7 +931,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // this device; the queue uploads it in the background straight away and keeps retrying while
   // the internet is down. (Writing directly could let an older queued change land after a newer one.)
   const enqueuePendingSync = useCallback(
-    (type: PendingSyncOperationType, payload: any) => {
+    (type: PendingSyncOperationType, payload: unknown) => {
       lastLocalChangeRef.current = Date.now();
       updateQueue((ops) => [
         ...ops,
@@ -3429,7 +3429,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSettings((prev) => ({ ...prev, ...updates }));
 
     if (import.meta.env.VITE_SUPABASE_URL) {
-      const dbUpdates: any = {};
+      const dbUpdates: Record<string, unknown> = {};
       if (updates.storeName !== undefined) dbUpdates.store_name = updates.storeName;
       if (updates.address !== undefined) dbUpdates.address = updates.address;
       if (updates.phone !== undefined) dbUpdates.phone = updates.phone;
