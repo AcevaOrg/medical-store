@@ -42,6 +42,14 @@ describe('formatRounding', () => {
 });
 
 describe('computeSaleTotals', () => {
+  it('prices fractional quantities line by line, to the paisa', () => {
+    // 0.75 kg at 333.33 = 249.9975 -> 250.00 ; 1.5 kg at 10.01 = 15.015 -> 15.02
+    const t = computeSaleTotals({ lines: [line(333.33, 0.75), line(10.01, 1.5)], globalDiscount: 0, globalDiscountType: 'fixed', taxRate: 0 });
+    expect(t.subtotal).toBe(265.02);
+    expect(t.totalAmount).toBe(265);
+    expect(adds(t)).toBe(t.totalAmount);
+  });
+
   it('rounds the total to a whole rupee and keeps the difference', () => {
     const t = computeSaleTotals({ lines: [line(99.6, 1)], globalDiscount: 0, globalDiscountType: 'fixed', taxRate: 0 });
     expect(t.totalAmount).toBe(100);

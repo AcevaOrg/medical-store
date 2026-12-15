@@ -12,6 +12,7 @@ import {
 import { toast } from 'sonner';
 import { useScanGuard } from '@/lib/scanGuard';
 import { isValidLocalDate } from '@/lib/dates';
+import { quantityProblem } from '@/lib/quantity';
 
 interface QuickAddModalProps {
   open: boolean;
@@ -47,9 +48,10 @@ export function QuickAddModal({ open, onOpenChange }: QuickAddModalProps) {
     e.preventDefault();
     if (!foundProduct || !quantity) return;
 
-    const addQty = parseInt(quantity, 10);
-    if (isNaN(addQty) || addQty <= 0) {
-      toast.error('Invalid quantity');
+    const addQty = Number(quantity);
+    const qtyIssue = quantityProblem(addQty, !!foundProduct.allowDecimal);
+    if (qtyIssue) {
+      toast.error(qtyIssue);
       return;
     }
 
@@ -116,7 +118,8 @@ export function QuickAddModal({ open, onOpenChange }: QuickAddModalProps) {
               value={quantity}
               onChange={(e) => setQuantity(e.target.value)}
               onKeyDown={onScanKey}
-              min="1"
+              min="0"
+              step={foundProduct?.allowDecimal ? 'any' : '1'}
               disabled={!foundProduct}
             />
           </div>

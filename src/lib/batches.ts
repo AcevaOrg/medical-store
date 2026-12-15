@@ -1,4 +1,5 @@
 import type { BatchAllocation, Product, StockBatch } from '@/types/pos';
+import { hasValidPrecision, roundQty } from '@/lib/quantity';
 
 /*
  * Rules of batch stock. A "move" is a change to one batch: a negative delta takes units out (a
@@ -13,7 +14,6 @@ export interface StockMove {
   delta: number;
 }
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
 
 /** The batch that takes stock no delivery accounts for (stock counts, selling below zero). */
 export const openingBatchId = (productId: string) => `open-${productId}`;
@@ -60,13 +60,13 @@ export function pickBatches(
     if (left <= 0) break;
     const take = Math.min(left, batch.quantityRemaining);
     picked.push({ batchId: batch.id, supplierId: batch.supplierId, quantity: take, unitCost: batch.unitCost });
-    left -= take;
+    left = roundQty(left - take);
   }
   if (left > 0) {
     const id = openingBatchId(productId);
     const existing = picked.find((a) => a.batchId === id);
     const opening = batches.find((b) => b.id === id);
-    if (existing) existing.quantity += left;
+    if (existing) existing.quantity = roundQty(existing.quantity + left);
     else picked.push({ batchId: id, supplierId: opening?.supplierId, quantity: left, unitCost: opening?.unitCost ?? fallbackCost });
   }
   return picked;
@@ -150,8 +150,8 @@ export function releaseAllocations(allocations: BatchAllocation[], quantity: num
     const give = Math.min(left, kept[i].quantity);
     if (give <= 0) continue;
     released.push({ ...kept[i], quantity: give });
-    kept[i].quantity -= give;
-    left -= give;
+    kept[i].quantity = roundQty(kept[i].quantity - give);
+    left = roundQty(left - give);
   }
   return { released, kept: kept.filter((a) => a.quantity !== 0) };
 }
@@ -164,7 +164,7 @@ export function remainingAllocations(sold: BatchAllocation[], returned: BatchAll
     .map((a) => {
       const used = Math.min(a.quantity, Math.max(0, back.get(a.batchId) || 0));
       back.set(a.batchId, (back.get(a.batchId) || 0) - used);
-      return { ...a, quantity: a.quantity - used };
+      return { ...a, quantity: roundQty(a.quantity - used) };
     })
     .filter((a) => a.quantity > 0);
 }
@@ -204,7 +204,7 @@ export function applyMoves(batches: StockBatch[], productId: string, moves: Stoc
       created.push(batch);
       index = next.push(batch) - 1;
     }
-    next[index] = { ...next[index], quantityRemaining: round2(next[index].quantityRemaining + move.delta) };
+    next[index] = { ...next[index], quantityRemaining: roundQty(next[index].quantityRemaining + move.delta) };
   }
   return { batches: next, created };
 }
@@ -235,7 +235,7 @@ export function stockBySupplier(stockQuantity: number, batches: StockBatch[]): S
     }
   }
   const rows: SupplierStock[] = [...totals].map(([supplierId, quantity]) => ({ supplierId, quantity }));
-  const rest = round2(stockQuantity - rows.reduce((sum, r) => sum + r.quantity, 0));
+  const rest = roundQty(stockQuantity - rows.reduce((sum, r) => sum + r.quantity, 0));
   if (rest !== 0) rows.push({ quantity: rest });
   return rows;
 }
@@ -298,7 +298,7 @@ export function applyMovesMany(
       index = next.push(batch) - 1;
       at.set(move.batchId, index);
     }
-    next[index] = { ...next[index], quantityRemaining: round2(next[index].quantityRemaining + move.delta) };
+    next[index] = { ...next[index], quantityRemaining: roundQty(next[index].quantityRemaining + move.delta) };
   }
   return { batches: next, created };
 }
@@ -310,14 +310,22 @@ export type WriteOffReason = (typeof WRITE_OFF_REASONS)[number];
 
 /**
  * Takes units out of ONE batch (written off, or sent back to its supplier). Returns the stock move,
- * or the reason it can't be done. Whole units only, and never more than the batch still holds.
+ * or the reason it can't be done. Whole units only (fractions for a product sold by weight), and never more than the batch still holds.
  */
 export function planBatchRemoval(
   batch: Pick<StockBatch, 'id' | 'supplierId' | 'unitCost' | 'quantityRemaining'> | undefined,
-  quantity: number
+  quantity: number,
+  /** The product may be sold in fractions (weight/volume). */
+  allowDecimal = false
 ): { ok: boolean; error?: string; moves: StockMove[] } {
   if (!batch) return { ok: false, error: 'That batch no longer exists.', moves: [] };
-  if (!Number.isInteger(quantity) || quantity <= 0) return { ok: false, error: 'Enter a whole number of units, 1 or more.', moves: [] };
+  if (!Number.isFinite(quantity) || quantity <= 0 || (allowDecimal ? !hasValidPrecision(quantity) : !Number.isInteger(quantity))) {
+    return {
+      ok: false,
+      error: allowDecimal ? 'Enter a quantity above 0 with at most 3 decimals.' : 'Enter a whole number of units, 1 or more.',
+      moves: [],
+    };
+  }
   if (quantity > batch.quantityRemaining) {
     return { ok: false, error: `This batch has only ${batch.quantityRemaining} left.`, moves: [] };
   }

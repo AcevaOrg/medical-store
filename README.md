@@ -112,6 +112,11 @@ can also be sold by the strip or box at its own price (set under the product's *
 stays counted in single units; selling a pack takes its units off the shelf, and a pack's own barcode
 adds that pack. A bill with pack lines can be cancelled or returned (by pack), but not edited.
 
+Version 12 adds **decimal quantities** (`products.allow_decimal`; stock, low-stock and bill-line
+quantities become `numeric`): tick **Sold by weight or volume** on a product to sell, receive, write
+off and return it in fractions (up to 3 decimals, e.g. 0.75 kg). Other products stay whole-unit only.
+A product sold by weight cannot also have pack sizes, and CSV import still takes whole numbers only.
+
 Each PC keeps the last 90 days of bills in memory and the rest in its local database (reports,
 Manage Bills search and per-product screens read older bills from there). Nothing is dropped from the
 local database when bills leave memory.

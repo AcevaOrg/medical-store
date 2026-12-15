@@ -1,3 +1,4 @@
+import { roundQty } from '@/lib/quantity';
 import { amountPaidBy, paymentParts, paymentSummary } from '@/lib/payments';
 import { orderItemUnits } from '@/lib/packs';
 import { formatPKR } from '@/lib/format';
@@ -909,9 +910,9 @@ text += `\n*Items:*\n`;
                   <div className="flex justify-between">
                     <span className="text-muted-foreground">Items Sold</span>
                     <span className="font-medium">
-                      {orderItems.filter(item => 
+                      {roundQty(orderItems.filter(item => 
                         filteredOrders.some(o => o.id === item.orderId)
-                      ).reduce((sum, item) => sum + orderItemUnits(item), 0)}
+                      ).reduce((sum, item) => sum + orderItemUnits(item), 0))}
                     </span>
                   </div>
                   <div className="flex justify-between">

@@ -13,7 +13,7 @@
 --
 -- Version 5 adds supplier batches (section 7), version 6 expiry exchanges (section 8), version 7
 -- locks every table to staff (section 0), version 8 adds one-call sales (section 13) and changes-only
--- syncing (section 14), version 9 tills (section 15), version 10 split payments (section 16), version 11 pack sizes (section 17). This app needs version 11: until this file has been run,
+-- syncing (section 14), version 9 tills (section 15), version 10 split payments (section 16), version 11 pack sizes (section 17), version 12 decimal quantities (section 18). This app needs version 12: until this file has been run,
 -- changes are kept on the PC and upload afterwards. Install the new app on every PC FIRST, then run it.
 
 -- ---------------------------------------------------------------------------
@@ -724,16 +724,26 @@ alter table public.order_items add column if not exists pack_name text;
 alter table public.order_items add column if not exists units_per_pack integer;
 
 -- ---------------------------------------------------------------------------
+-- 18. Decimal quantities (version 12)
+-- ---------------------------------------------------------------------------
+-- A product marked allow_decimal is sold, received and counted in fractions (weight, volume), to
+-- 3 decimals. Stock, batch and movement quantities are already numeric; these three were whole numbers.
+alter table public.products add column if not exists allow_decimal boolean not null default false;
+alter table public.products alter column stock_quantity type numeric using stock_quantity::numeric;
+alter table public.products alter column low_stock_threshold type numeric using low_stock_threshold::numeric;
+alter table public.order_items alter column quantity type numeric using quantity::numeric;
+
+-- ---------------------------------------------------------------------------
 -- 9. Tells the app which features this database is ready for
 -- ---------------------------------------------------------------------------
 -- 2 = several PCs (sections 1-4), 3 = returns/exchanges and bill history (section 5),
 -- 4 = check-in/check-out shifts (section 6), 5 = supplier batches (section 7),
 -- 6 = expiry exchanges (section 8), 7 = staff-only access (section 0), 8 = one-call sales and
--- changes-only syncing (sections 13-14), 9 = tills (section 15), 10 = split payments (section 16), 11 = pack sizes (section 17).
+-- changes-only syncing (sections 13-14), 9 = tills (section 15), 10 = split payments (section 16), 11 = pack sizes (section 17), 12 = decimal quantities (section 18).
 create or replace function public.pos_schema_version()
 returns integer
 language sql
 stable
-as $$ select 11 $$;
+as $$ select 12 $$;
 
 notify pgrst, 'reload schema';

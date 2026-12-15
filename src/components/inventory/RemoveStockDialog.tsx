@@ -90,7 +90,7 @@ export function RemoveStockDialog({
           )}
           <div className="space-y-1">
             <Label htmlFor="remove-qty">Units</Label>
-            <Input id="remove-qty" type="number" min="1" step="1" value={quantity} onChange={(e) => setQuantity(e.target.value)} autoFocus />
+            <Input id="remove-qty" type="number" min="0" step="any" value={quantity} onChange={(e) => setQuantity(e.target.value)} autoFocus />
             {cost > 0 && <p className="text-xs text-muted-foreground">Worth {formatPKR(cost)} at cost.</p>}
           </div>
           <div className="space-y-1">

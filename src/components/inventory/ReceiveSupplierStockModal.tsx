@@ -16,6 +16,7 @@ import {
 import { toast } from 'sonner';
 import { formatPKR } from '@/lib/format';
 import { Plus, Trash2 } from 'lucide-react';
+import { quantityProblem } from '@/lib/quantity';
 
 interface ReceiveSupplierStockModalProps {
   open: boolean;
@@ -178,8 +179,9 @@ export function ReceiveSupplierStockModal({
       const unitCost =
         item.unitCost.trim() === '' ? product.costPrice : Number(item.unitCost || 0);
 
-      if (!Number.isInteger(qty) || qty <= 0) {
-        toast.error('Each row must have a whole-number quantity of at least 1');
+      const qtyIssue = quantityProblem(qty, !!product.allowDecimal);
+      if (qtyIssue) {
+        toast.error(`${product.name}: ${qtyIssue}`);
         return;
       }
 
@@ -325,7 +327,8 @@ export function ReceiveSupplierStockModal({
                       <Label className="text-xs">Qty</Label>
                       <Input
                         type="number"
-                        min="1"
+                        min="0"
+                        step="any"
                         value={item.quantity}
                         onChange={(e) => updateItem(index, 'quantity', e.target.value)}
                       />

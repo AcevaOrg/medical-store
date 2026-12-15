@@ -118,6 +118,7 @@ export const mapProduct = (p: any): Product => ({
   expiryDate: p.expiry_date,
   barcode: p.barcode,
   barcodeEnabled: p.barcode_enabled ?? false,
+  allowDecimal: p.allow_decimal ? true : undefined,
   packs: Array.isArray(p.packs) && p.packs.length > 0 ? p.packs : undefined,
 });
 

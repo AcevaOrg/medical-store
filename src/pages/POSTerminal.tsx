@@ -1,5 +1,6 @@
 import { cartKey, unitsByProduct } from '@/lib/packs';
 import { paymentSummary } from '@/lib/payments';
+import { roundQty } from '@/lib/quantity';
 import { useEffect, useRef, useState, useCallback, useMemo, useDeferredValue } from 'react';
 import { CustomerPicker } from '@/components/pos/CustomerPicker';
 import { useCart, useCatalog, useLedgers, useSales, useSettings, useShift, useStoreActions } from '@/contexts/storeSlices';
@@ -277,7 +278,7 @@ export default function POSTerminal() {
   const addCheckedToCart = (product: Product, pack?: ProductPack): boolean => {
     // Single units of the product already in the cart (as units and as packs), plus what is added now.
     const addUnits = pack?.unitsPerPack ?? 1;
-    const wanted = (unitsByProduct(cart).get(product.id) ?? 0) + addUnits;
+    const wanted = roundQty((unitsByProduct(cart).get(product.id) ?? 0) + addUnits);
     const stock = products.find((p) => p.id === product.id)?.stockQuantity ?? product.stockQuantity;
     if (wanted > stock && !settings.allowNegativeStock) {
       toast.error(pack ? `Only ${stock} units in stock, a ${pack.name} needs ${addUnits}.` : 'Out of stock');
@@ -296,7 +297,7 @@ export default function POSTerminal() {
     return true;
   };
 
-  const cartItemsCount = cart.reduce((sum, item) => sum + item.quantity, 0);
+  const cartItemsCount = roundQty(cart.reduce((sum, item) => sum + item.quantity, 0));
 
   // What Enter does in the search box, also used for a barcode scanned into some other box on the
   // till (see lib/scanGuard): a barcode or SKU adds that product; a single match adds it too.
@@ -612,11 +613,11 @@ export default function POSTerminal() {
         e.preventDefault();
         const lastItem = cart[cart.length - 1];
         if (e.key === '+' || e.key === 'Add') {
-          const newQty = lastItem.quantity + 1;
+          const newQty = roundQty(lastItem.quantity + 1);
           const liveStock =
             products.find((p) => p.id === lastItem.product.id)?.stockQuantity ?? lastItem.product.stockQuantity;
           // Single units across every cart line of the product.
-          const wantedUnits = (unitsByProduct(cart).get(lastItem.product.id) ?? 0) + (lastItem.pack?.unitsPerPack ?? 1);
+          const wantedUnits = roundQty((unitsByProduct(cart).get(lastItem.product.id) ?? 0) + (lastItem.pack?.unitsPerPack ?? 1));
           const expiredIssue = getExpiredStockIssue(lastItem.product.id, wantedUnits);
           if (liveStock < wantedUnits && !settings.allowNegativeStock) {
             toast.error('Cannot add more: Out of stock');
@@ -1038,13 +1039,16 @@ export default function POSTerminal() {
                         </button>
                         <Input
                           type="number"
-                          min={1}
+                          min={0}
+                          step="any"
                           value={item.quantity}
                           onChange={(e) => {
-                            const val = parseInt(e.target.value) || 1;
+                            // Goods sold by weight keep their decimals; a zero is caught when the bill is saved.
+                            const decimal = !!products.find((p) => p.id === item.productId)?.allowDecimal;
+                            const val = decimal ? roundQty(Math.max(0, Number(e.target.value) || 0)) : Math.max(1, parseInt(e.target.value) || 1);
                             setEditItems((prev) =>
                               prev.map((i) =>
-                                i.key === item.key ? { ...i, quantity: Math.max(1, val) } : i
+                                i.key === item.key ? { ...i, quantity: val } : i
                               )
                             );
                           }}
@@ -1056,7 +1060,7 @@ export default function POSTerminal() {
                           onClick={() =>
                             setEditItems((prev) =>
                               prev.map((i) =>
-                                i.key === item.key ? { ...i, quantity: i.quantity + 1 } : i
+                                i.key === item.key ? { ...i, quantity: roundQty(i.quantity + 1) } : i
                               )
                             )
                           }

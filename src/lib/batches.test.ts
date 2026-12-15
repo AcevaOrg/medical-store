@@ -170,3 +170,30 @@ describe('planBatchRemoval', () => {
     expect(planBatchRemoval(undefined, 1).ok).toBe(false);
   });
 });
+
+describe('decimal quantities (goods sold by weight)', () => {
+  it('sells and gives back fractions without drift', () => {
+    const rice = [batch('R', { quantityReceived: 5, quantityRemaining: 5 })];
+    // 0.1 + 0.2 must leave exactly 4.7 behind, not 4.699999999.
+    let shelf = rice;
+    for (const q of [0.1, 0.2]) {
+      const picked = pickBatches(shelf, 'p', q, 10);
+      shelf = applyMoves(shelf, 'p', allocationMoves(picked, -1), 'now').batches;
+    }
+    expect(shelf[0].quantityRemaining).toBe(4.7);
+
+    const picked = pickBatches(shelf, 'p', 0.3, 10);
+    const { released } = releaseAllocations(picked, 0.1);
+    expect(released.reduce((s, a) => s + a.quantity, 0)).toBe(0.1);
+  });
+
+  it('writes off a fraction only for a product that allows it', () => {
+    const b = { id: 'x', supplierId: 's', unitCost: 5, quantityRemaining: 2.5 };
+    expect(planBatchRemoval(b, 0.75).ok).toBe(false);
+    const plan = planBatchRemoval(b, 0.75, true);
+    expect(plan.ok).toBe(true);
+    expect(plan.moves[0].delta).toBe(-0.75);
+    expect(planBatchRemoval(b, 0.0005, true).ok).toBe(false);
+    expect(planBatchRemoval(b, 3, true).ok).toBe(false);
+  });
+});

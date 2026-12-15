@@ -220,9 +220,9 @@ export function ExpiryExchangeModal({ open, onOpenChange }: { open: boolean; onO
                                 <div key={i} className="flex items-center gap-1">
                                   <Input
                                     type="number"
-                                    min={1}
+                                    min={0}
                                     max={b.quantityRemaining}
-                                    step={1}
+                                    step="any"
                                     className="w-20"
                                     value={s.quantity}
                                     onChange={(e) => setSplit(b.id, i, { quantity: e.target.value })}

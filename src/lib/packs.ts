@@ -1,3 +1,4 @@
+import { roundQty } from '@/lib/quantity';
 import type { CartItem, OrderItem, Product, ProductPack } from '@/types/pos';
 
 /** Identifies a cart line: one product can be in the cart as single units and as each of its packs. */
@@ -10,16 +11,16 @@ export const cartUnitPrice = (item: Pick<CartItem, 'product' | 'pack'>): number 
 
 /** Single units a cart line takes from stock. */
 export const cartUnits = (item: Pick<CartItem, 'quantity' | 'pack'>): number =>
-  item.quantity * (item.pack?.unitsPerPack ?? 1);
+  roundQty(item.quantity * (item.pack?.unitsPerPack ?? 1));
 
 /** Single units a bill line took from stock (negative for returned goods). */
 export const orderItemUnits = (item: Pick<OrderItem, 'quantity' | 'unitsPerPack'>): number =>
-  item.quantity * (item.unitsPerPack ?? 1);
+  roundQty(item.quantity * (item.unitsPerPack ?? 1));
 
 /** Single units per product across the whole cart, so a product in the cart twice is checked once. */
 export function unitsByProduct(cart: Array<Pick<CartItem, 'product' | 'quantity' | 'pack'>>): Map<string, number> {
   const out = new Map<string, number>();
-  for (const item of cart) out.set(item.product.id, (out.get(item.product.id) ?? 0) + cartUnits(item));
+  for (const item of cart) out.set(item.product.id, roundQty((out.get(item.product.id) ?? 0) + cartUnits(item)));
   return out;
 }
 

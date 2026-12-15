@@ -151,6 +151,7 @@ import { activityRow, rs } from '@/lib/activityLog';
 import { describeRefusal, findSuspiciousTables, GUARDED_TABLES, type GuardedTable } from '@/lib/snapshotGuard';
 import { billDiscount, computeEditedOrderTotals, computeSaleTotals, lineDiscount, type SaleTotals } from '@/lib/orderMath';
 import { amountPaidBy, cardFeeInside, splitProblem } from '@/lib/payments';
+import { quantityProblem, roundQty } from '@/lib/quantity';
 import { cartKey, cartUnitPrice, cartUnits, orderItemUnits, packLineName, unitsByProduct } from '@/lib/packs';
 import {
   billNumber,
@@ -1036,7 +1037,7 @@ const DELTA_RETRY_MS = 60 * 60000;
 const IDLE_BEFORE_REFRESH_MS = 30000;
 const REFRESH_OVERDUE_FACTOR = 3;
 // The database version this app needs (see MULTI_PC_SETUP.sql); uploads wait until it is there.
-const REQUIRED_SCHEMA_VERSION = 11;
+const REQUIRED_SCHEMA_VERSION = 12;
 // Check-in/check-out shifts need version 4, but it is optional: until the database has it, shifts
 // stay on this PC (and upload once it is there) while everything else uploads as usual.
 const SHIFTS_SCHEMA_VERSION = 4;
@@ -1301,6 +1302,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             barcode: p.barcode || null,
             barcode_enabled: p.barcodeEnabled || false,
             packs: p.packs && p.packs.length > 0 ? p.packs : null,
+            allow_decimal: p.allowDecimal || false,
           },
           { onConflict: 'id' }
         );
@@ -2712,7 +2714,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const changes = new Map<string, { stockQuantity: number; expiryDate: string | undefined }>();
     for (const [productId, sum] of delta) {
       const current = stockOf.get(productId)!;
-      changes.set(productId, { stockQuantity: current.stockQuantity + sum, expiryDate: expiryFor(current, batches) });
+      changes.set(productId, { stockQuantity: roundQty(current.stockQuantity + sum), expiryDate: expiryFor(current, batches) });
     }
     const apply = (list: Product[]) => list.map((p) => (changes.has(p.id) ? { ...p, ...changes.get(p.id)! } : p));
     productsRef.current = apply(productsRef.current);
@@ -2768,7 +2770,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return false;
     }
     const today = todayLocal();
-    const problem = validateExchangeLines(input.lines, stockBatchesRef.current, today);
+    const problem = validateExchangeLines(input.lines, stockBatchesRef.current, today, (id) => !!productsRef.current.find((p) => p.id === id)?.allowDecimal);
     if (problem) {
       toast.error(problem);
       return false;
@@ -2938,7 +2940,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // difference, so sales made meanwhile on the other PC are not wiped out.
     const before = productsRef.current.find((p) => p.id === id);
     const stockDelta =
-      updates.stockQuantity !== undefined && before ? updates.stockQuantity - before.stockQuantity : 0;
+      updates.stockQuantity !== undefined && before ? roundQty(updates.stockQuantity - before.stockQuantity) : 0;
     const { stockQuantity: _stock, ...fields } = updates;
     if (before) {
       const priceChanged = updates.sellingPrice !== undefined && updates.sellingPrice !== before.sellingPrice;
@@ -2989,6 +2991,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (updates.expiryDate !== undefined) dbUpdates.expiry_date = updates.expiryDate || null;
       if (updates.barcode !== undefined) dbUpdates.barcode = updates.barcode || null;
       if (updates.barcodeEnabled !== undefined) dbUpdates.barcode_enabled = updates.barcodeEnabled;
+      if (updates.allowDecimal !== undefined) dbUpdates.allow_decimal = updates.allowDecimal;
       if (updates.packs !== undefined) dbUpdates.packs = updates.packs.length > 0 ? updates.packs : null;
 
       // Avoid a DB call with an empty update payload (can cause a 400 in PostgREST).
@@ -3267,7 +3270,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (existing) {
         return prev.map((item) =>
           cartKey(item) === key
-            ? { ...item, quantity: item.quantity + quantity }
+            ? { ...item, quantity: roundQty(item.quantity + quantity) }
             : item
         );
       }
@@ -3685,6 +3688,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (cartItems.length === 0) throw new Error('The cart is empty.');
     // The sale is charged at today's prices even if the cart was filled before a price change.
     const items = withLivePrices(cartItems).items;
+    // Whole units, except for products sold by weight or volume.
+    for (const item of items) {
+      const live = productById(productsRef.current, item.product.id) ?? item.product;
+      const problem = quantityProblem(item.quantity, !!live.allowDecimal && !item.pack);
+      if (problem) throw new Error(`${item.product.name}: ${problem}`);
+    }
     // Expired stock is never sold by accident. An admin can allow it for one bill.
     const expiredSold: string[] = [];
     // Per product, in single units: a product may be on the bill as units and as packs.
@@ -4022,7 +4031,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return false;
     }
     const badLine = newItems.find(
-      (i) => !Number.isInteger(i.quantity) || i.quantity < 1 || !(i.unitPrice >= 0) || !(i.discountAmount >= 0)
+      (i) =>
+        quantityProblem(i.quantity, !!productsRef.current.find((p) => p.id === i.productId)?.allowDecimal) !== null ||
+        !(i.unitPrice >= 0) ||
+        !(i.discountAmount >= 0)
     );
     if (badLine) {
       toast.error(`Check the quantity, price and discount of ${badLine.productName}`);
@@ -4082,16 +4094,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // --- Stock: apply only the difference between the old and the new quantities ---
     const stockDeltas = new Map<string, number>();
     for (const oi of oldItems) {
-      if (oi.productId) stockDeltas.set(oi.productId, (stockDeltas.get(oi.productId) || 0) + oi.quantity);
+      if (oi.productId) stockDeltas.set(oi.productId, roundQty((stockDeltas.get(oi.productId) || 0) + oi.quantity));
     }
     for (const ni of newItems) {
-      if (ni.productId) stockDeltas.set(ni.productId, (stockDeltas.get(ni.productId) || 0) - ni.quantity);
+      if (ni.productId) stockDeltas.set(ni.productId, roundQty((stockDeltas.get(ni.productId) || 0) - ni.quantity));
     }
 
     if (!settings.allowNegativeStock) {
       for (const [productId, delta] of stockDeltas) {
         const product = productsRef.current.find((p) => p.id === productId);
-        if (product && delta < 0 && product.stockQuantity + delta < 0) {
+        if (product && delta < 0 && roundQty(product.stockQuantity + delta) < 0) {
           toast.error(`Insufficient stock for ${product.name}`);
           return false;
         }
@@ -4115,7 +4127,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     for (const [index, line] of newItems.entries()) {
       const { source } = plan[index];
       if (!source) continue;
-      const fewer = source.quantity - line.quantity;
+      const fewer = roundQty(source.quantity - line.quantity);
       if (!source.batchAllocations) {
         if (fewer !== 0) await adjustProductStock(line.productId, fewer, 'Bill edited', id);
       } else if (fewer > 0) {
@@ -4126,7 +4138,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     for (const [index, line] of newItems.entries()) {
       const { source, allocations } = plan[index];
-      const more = line.quantity - (source?.quantity ?? 0);
+      const more = roundQty(line.quantity - (source?.quantity ?? 0));
       const product = productsRef.current.find((p) => p.id === line.productId);
       if (!product || more <= 0 || (source && !source.batchAllocations)) continue;
       const picked = pickBatches(stockBatchesRef.current, product.id, more, product.costPrice, todayLocal());
@@ -4267,7 +4279,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (!quantity) continue;
       const line = returnable.find((l) => l.item.id === itemId);
       if (!line) throw new Error('A returned item is not on this bill.');
-      if (!Number.isInteger(quantity) || quantity < 0 || quantity > line.returnable) {
+      if (quantityProblem(quantity, !line.item.unitsPerPack && !!productsRef.current.find((p) => p.id === line.item.productId)?.allowDecimal) !== null || quantity > line.returnable) {
         throw new Error(`Only ${line.returnable} x ${line.item.productName} can be returned.`);
       }
       // The units go back to the batches this line took them from, less what came back before.
@@ -4284,9 +4296,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           )
           .flatMap((i) => i.batchAllocations ?? []);
         // Batches count single units: a pack line gives back `quantity` packs of its size.
-        const unitsBack = quantity * (line.item.unitsPerPack ?? 1);
+        const unitsBack = roundQty(quantity * (line.item.unitsPerPack ?? 1));
         const { released } = releaseAllocations(remainingAllocations(line.item.batchAllocations, returnedBefore), unitsBack);
-        if (released.reduce((sum, a) => sum + a.quantity, 0) === unitsBack) allocations = released;
+        if (roundQty(released.reduce((sum, a) => sum + a.quantity, 0)) === unitsBack) allocations = released;
       }
       returnInputs.push({ item: line.item, alreadyReturned: line.returned, quantity, allocations });
     }
@@ -4298,7 +4310,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (!n.quantity) continue;
       const product = productsRef.current.find((p) => p.id === n.productId);
       if (!product) throw new Error('A new item is no longer in the product list.');
-      if (!Number.isInteger(n.quantity) || n.quantity < 0 || !(n.unitPrice >= 0) || !(n.discountAmount >= 0)) {
+      if (quantityProblem(n.quantity, !!product.allowDecimal) !== null || !(n.unitPrice >= 0) || !(n.discountAmount >= 0)) {
         throw new Error(`Check the quantity, price and discount of ${product.name}.`);
       }
       newInputs.push({
@@ -4316,12 +4328,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!settings.allowNegativeStock) {
       const deltas = new Map<string, number>();
       for (const r of returnInputs) {
-        if (r.item.productId) deltas.set(r.item.productId, (deltas.get(r.item.productId) || 0) + r.quantity * (r.item.unitsPerPack ?? 1));
+        if (r.item.productId) deltas.set(r.item.productId, roundQty((deltas.get(r.item.productId) || 0) + r.quantity * (r.item.unitsPerPack ?? 1)));
       }
-      for (const n of newInputs) deltas.set(n.productId, (deltas.get(n.productId) || 0) - n.quantity);
+      for (const n of newInputs) deltas.set(n.productId, roundQty((deltas.get(n.productId) || 0) - n.quantity));
       for (const [productId, delta] of deltas) {
         const product = productsRef.current.find((p) => p.id === productId);
-        if (product && delta < 0 && product.stockQuantity + delta < 0) {
+        if (product && delta < 0 && roundQty(product.stockQuantity + delta) < 0) {
           throw new Error(`Insufficient stock for ${product.name}.`);
         }
       }
@@ -5074,15 +5086,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const batches: StockBatch[] = [];
 
     for (const item of input.items) {
-      const quantity = Math.floor(item.quantity);
-      if (!Number.isFinite(quantity) || quantity <= 0) {
-        toast.error('Each item quantity must be at least 1');
-        return false;
-      }
-
       const product = productsRef.current.find((p) => p.id === item.productId);
       if (!product) {
         toast.error('One or more products were not found');
+        return false;
+      }
+      const quantity = roundQty(item.quantity);
+      const quantityIssue = quantityProblem(quantity, !!product.allowDecimal);
+      if (quantityIssue) {
+        toast.error(`${product.name}: ${quantityIssue}`);
         return false;
       }
 
@@ -5162,7 +5174,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const product = changedProducts.get(batch.productId) ?? productsRef.current.find((p) => p.id === batch.productId)!;
       changedProducts.set(batch.productId, {
         ...product,
-        stockQuantity: product.stockQuantity + batch.quantityReceived,
+        stockQuantity: roundQty(product.stockQuantity + batch.quantityReceived),
         // A free bonus row (cost 0) must not turn the product's cost into 0.
         costPrice: batch.unitCost > 0 ? batch.unitCost : product.costPrice,
         expiryDate: expiryFor(product, nextBatches),
@@ -5412,7 +5424,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const removeBatchStock: StoreContextType['removeBatchStock'] = ({ batchId, quantity, kind, reason, note }) => {
     const batch = stockBatchesRef.current.find((b) => b.id === batchId);
-    const plan = planBatchRemoval(batch, quantity);
+    const plan = planBatchRemoval(batch, quantity, !!productsRef.current.find((p) => p.id === batch?.productId)?.allowDecimal);
     if (!plan.ok || !batch) {
       toast.error(plan.error ?? 'That could not be done.');
       return false;

@@ -22,6 +22,7 @@ import {
 } from '@/lib/exchange';
 import type { Order, PayMethod, Product, TransferType } from '@/types/pos';
 import { paymentSummary } from '@/lib/payments';
+import { roundQty } from '@/lib/quantity';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -177,8 +178,11 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
   const updateLine = (productId: string, changes: Partial<NewLine>) =>
     setNewLines((prev) => prev.map((l) => (l.productId === productId ? { ...l, ...changes } : l)));
 
-  const setQty = (itemId: string, qty: number, max: number) =>
-    setReturnQty((prev) => ({ ...prev, [itemId]: Math.max(0, Math.min(max, Math.floor(qty) || 0)) }));
+  // Goods sold by weight come back in fractions; everything else in whole units.
+  const allowsDecimal = (productId?: string, packed?: boolean) => !packed && !!products.find((p) => p.id === productId)?.allowDecimal;
+
+  const setQty = (itemId: string, qty: number, max: number, decimal = false) =>
+    setReturnQty((prev) => ({ ...prev, [itemId]: Math.max(0, Math.min(max, (decimal ? roundQty(qty) : Math.floor(qty)) || 0)) }));
 
   const confirm = async () => {
     if (problem || submittingRef.current) return;
@@ -287,7 +291,7 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
                       title="Return one less"
                       className="w-6 h-6 rounded bg-muted hover:bg-muted/80 flex items-center justify-center text-muted-foreground hover:text-foreground disabled:opacity-40"
                       disabled={qty === 0}
-                      onClick={() => setQty(l.item.id, qty - 1, l.returnable)}
+                      onClick={() => setQty(l.item.id, qty - 1, l.returnable, allowsDecimal(l.item.productId, !!l.item.unitsPerPack))}
                     >
                       <Minus className="w-3 h-3" />
                     </button>
@@ -295,16 +299,17 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
                       type="number"
                       min={0}
                       max={l.returnable}
+                      step="any"
                       value={qty}
                       disabled={l.returnable === 0}
-                      onChange={(e) => setQty(l.item.id, parseInt(e.target.value), l.returnable)}
+                      onChange={(e) => setQty(l.item.id, Number(e.target.value), l.returnable, allowsDecimal(l.item.productId, !!l.item.unitsPerPack))}
                       className="w-12 h-7 text-center text-xs p-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                     />
                     <button
                       title="Return one more"
                       className="w-6 h-6 rounded bg-muted hover:bg-muted/80 flex items-center justify-center text-muted-foreground hover:text-foreground disabled:opacity-40"
                       disabled={qty >= l.returnable}
-                      onClick={() => setQty(l.item.id, qty + 1, l.returnable)}
+                      onClick={() => setQty(l.item.id, qty + 1, l.returnable, allowsDecimal(l.item.productId, !!l.item.unitsPerPack))}
                     >
                       <Plus className="w-3 h-3" />
                     </button>
@@ -376,21 +381,26 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
                     <button
                       title="Decrease quantity"
                       className="w-6 h-6 rounded bg-muted hover:bg-muted/80 flex items-center justify-center text-muted-foreground hover:text-foreground"
-                      onClick={() => updateLine(l.productId, { quantity: Math.max(1, l.quantity - 1) })}
+                      onClick={() => updateLine(l.productId, { quantity: allowsDecimal(l.productId) ? Math.max(0.001, roundQty(l.quantity - 1)) : Math.max(1, l.quantity - 1) })}
                     >
                       <Minus className="w-3 h-3" />
                     </button>
                     <Input
                       type="number"
-                      min={1}
+                      min={0}
+                      step="any"
                       value={l.quantity}
-                      onChange={(e) => updateLine(l.productId, { quantity: Math.max(1, parseInt(e.target.value) || 1) })}
+                      onChange={(e) =>
+                        updateLine(l.productId, {
+                          quantity: allowsDecimal(l.productId) ? roundQty(Math.max(0, Number(e.target.value) || 0)) : Math.max(1, parseInt(e.target.value) || 1),
+                        })
+                      }
                       className="w-12 h-7 text-center text-xs p-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                     />
                     <button
                       title="Increase quantity"
                       className="w-6 h-6 rounded bg-muted hover:bg-muted/80 flex items-center justify-center text-muted-foreground hover:text-foreground"
-                      onClick={() => updateLine(l.productId, { quantity: l.quantity + 1 })}
+                      onClick={() => updateLine(l.productId, { quantity: roundQty(l.quantity + 1) })}
                     >
                       <Plus className="w-3 h-3" />
                     </button>

@@ -18,6 +18,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { formatPKR } from '@/lib/format';
 import { lineDiscount, type DiscountType } from '@/lib/orderMath';
 import { useScanGuard } from '@/lib/scanGuard';
+import { parseQuantity, roundQty } from '@/lib/quantity';
 
 interface CartItemRowProps {
   item: CartItem;
@@ -40,12 +41,15 @@ export function CartItemRow({ item }: CartItemRowProps) {
   const [discountOpen, setDiscountOpen] = useState(false);
   const [tempDiscount, setTempDiscount] = useState('');
   const [tempType, setTempType] = useState<DiscountType>(item.discountType);
+  // What is being typed in the quantity box; null = show the line's quantity. Lets "0." be typed on the way to 0.5.
+  const [qtyText, setQtyText] = useState<string | null>(null);
 
   const unitName = item.pack ? item.pack.name : units.find(u => u.id === item.product.unitId)?.name || '';
   const key = cartKey(item);
   const perPack = item.pack?.unitsPerPack ?? 1;
   const unitPrice = cartUnitPrice(item);
-  const itemTotal = unitPrice * item.quantity;
+  const decimalOk = !!item.product.allowDecimal && !item.pack;
+  const itemTotal = Math.round(unitPrice * item.quantity * 100) / 100;
   const discount = calculateItemDiscount(item);
   const finalTotal = itemTotal - discount;
 
@@ -61,7 +65,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
     const otherUnits = cart
       .filter((i) => i.product.id === item.product.id && cartKey(i) !== key)
       .reduce((sum, i) => sum + cartUnits(i), 0);
-    const wantedUnits = otherUnits + quantity * perPack;
+    const wantedUnits = roundQty(otherUnits + quantity * perPack);
     if (quantity > item.quantity && wantedUnits > stock && !settings.allowNegativeStock) {
       toast.error(`Only ${stock} units in stock`);
       return;
@@ -78,7 +82,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
   };
 
   const handleQuantityChange = (delta: number) => {
-    const newQty = item.quantity + delta;
+    const newQty = roundQty(item.quantity + delta);
     if (newQty <= 0) {
       removeFromCart(key);
     } else {
@@ -145,14 +149,16 @@ export function CartItemRow({ item }: CartItemRowProps) {
             <Minus className="w-3 h-3" />
           </Button>
           <Input
-            value={item.quantity}
+            value={qtyText ?? item.quantity}
+            inputMode={decimalOk ? 'decimal' : 'numeric'}
             onChange={(e) => {
-              const val = parseInt(e.target.value, 10);
-              if (!isNaN(val) && val > 0) {
-                setQuantity(val);
-              }
+              const text = e.target.value;
+              setQtyText(text);
+              const val = parseQuantity(text, decimalOk);
+              if (val !== null) setQuantity(val);
             }}
             onFocus={(e) => e.target.select()}
+            onBlur={() => setQtyText(null)}
             // Enter leaves the box, so the next barcode scan isn't typed into the quantity.
             onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
             aria-label={`Quantity of ${item.product.name}`}

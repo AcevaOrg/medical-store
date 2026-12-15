@@ -1,0 +1,40 @@
+/*
+ * Quantities. Most products are counted in whole units; a product marked "sold by weight or
+ * volume" (Product.allowDecimal) may be sold, received and counted in fractions, to 3 decimals
+ * (a gram of a kilo, a millilitre of a litre). Every sum of quantities is rounded to 3 decimals so
+ * 0.1 + 0.2 stays 0.3 and stock never drifts by a speck.
+ */
+
+export const QTY_DECIMALS = 3;
+const FACTOR = 10 ** QTY_DECIMALS;
+
+/** A quantity rounded to 3 decimals (and never -0). */
+export const roundQty = (n: number): number => Math.round(n * FACTOR) / FACTOR + 0;
+
+/** Sum of quantities, rounded. */
+export const sumQty = (values: Iterable<number>): number => {
+  let total = 0;
+  for (const v of values) total += v;
+  return roundQty(total);
+};
+
+/** Whether a number has at most 3 decimals. */
+export const hasValidPrecision = (n: number): boolean => Math.abs(Math.round(n * FACTOR) - n * FACTOR) < 1e-6;
+
+/**
+ * Why `quantity` can't be sold or received, or null. `allowDecimal`: the product may be fractional.
+ * Always above zero, finite and at most 3 decimals.
+ */
+export function quantityProblem(quantity: number, allowDecimal: boolean): string | null {
+  if (!Number.isFinite(quantity) || quantity <= 0) return 'Enter a quantity above 0.';
+  if (allowDecimal) return hasValidPrecision(quantity) ? null : 'Use at most 3 decimals.';
+  return Number.isInteger(quantity) ? null : 'This product is sold in whole units only.';
+}
+
+/** Reads a quantity typed in a box; null when it is empty or not a valid quantity for the product. */
+export function parseQuantity(text: string, allowDecimal: boolean): number | null {
+  const t = text.trim();
+  if (!t || !/^\d*\.?\d+$/.test(t)) return null;
+  const n = Number(t);
+  return quantityProblem(n, allowDecimal) === null ? n : null;
+}

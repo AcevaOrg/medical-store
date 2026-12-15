@@ -28,6 +28,7 @@ import {
 import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
 import { isSensibleExpiry } from '@/lib/batches';
+import { quantityProblem, roundQty } from '@/lib/quantity';
 
 const productSchema = z.object({
   sku: z.string().min(1, 'SKU is required').max(50),
@@ -37,8 +38,9 @@ const productSchema = z.object({
   unitId: z.string().min(1, 'Unit is required'),
   costPrice: z.coerce.number().min(0, 'Must be positive'),
   sellingPrice: z.coerce.number().min(0, 'Must be positive'),
-  stockQuantity: z.coerce.number().int(),
-  lowStockThreshold: z.coerce.number().int().min(1, 'Must be at least 1'),
+  // Whole numbers are enforced in onSubmit, because products sold by weight may use decimals.
+  stockQuantity: z.coerce.number(),
+  lowStockThreshold: z.coerce.number().gt(0, 'Must be above 0'),
   expiryDate: z.string().optional(),
   barcode: z.string().max(100).optional(),
   barcodeEnabled: z.boolean().default(false),
@@ -60,6 +62,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
   const [supplierId, setSupplierId] = useState('none');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [packs, setPacks] = useState<ProductPack[]>(product?.packs ?? []);
+  const [allowDecimal, setAllowDecimal] = useState(product?.allowDecimal ?? false);
   // Selling below cost is allowed, but only after the second press of Save.
   const [belowCostAsked, setBelowCostAsked] = useState(false);
 
@@ -133,6 +136,19 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
       return;
     }
 
+    // Whole units unless the product is sold by weight or volume.
+    const lowProblem = quantityProblem(data.lowStockThreshold, allowDecimal);
+    if (lowProblem) return fail('lowStockThreshold', lowProblem);
+    if (data.stockQuantity !== 0) {
+      const stockProblem = quantityProblem(Math.abs(data.stockQuantity), allowDecimal);
+      if (stockProblem) return fail('stockQuantity', stockProblem);
+    }
+    if (allowDecimal && packs.length > 0) {
+      toast.error('A product sold by weight cannot also have pack sizes. Remove the packs or turn off decimals.');
+      setIsSubmitting(false);
+      return;
+    }
+
     // Packs: each needs a name, 2+ units and a price; their barcodes must not clash with any other code.
     const taken = new Set<string>();
     for (const p of products) {
@@ -159,7 +175,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
       const { stockQuantity, ...otherFields } = data;
       const saved = updateProduct(
         product.id,
-        form.formState.dirtyFields.stockQuantity ? { ...otherFields, packs: savedPacks, stockQuantity } : { ...otherFields, packs: savedPacks }
+        form.formState.dirtyFields.stockQuantity ? { ...otherFields, packs: savedPacks, allowDecimal, stockQuantity: roundQty(stockQuantity) } : { ...otherFields, packs: savedPacks, allowDecimal }
       );
       if (!saved) {
         setIsSubmitting(false);
@@ -176,12 +192,13 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
         unitId: data.unitId,
         costPrice: data.costPrice,
         sellingPrice: data.sellingPrice,
-        stockQuantity: data.stockQuantity,
-        lowStockThreshold: data.lowStockThreshold,
+        stockQuantity: roundQty(data.stockQuantity),
+        lowStockThreshold: roundQty(data.lowStockThreshold),
         expiryDate: data.expiryDate || undefined,
         barcode: data.barcode || undefined,
         barcodeEnabled: data.barcodeEnabled || false,
         packs: savedPacks.length > 0 ? savedPacks : undefined,
+        allowDecimal: allowDecimal || undefined,
       }, supplierId === 'none' ? undefined : supplierId);
       if (!saved) {
         setIsSubmitting(false);
@@ -336,7 +353,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
               <FormItem>
                 <FormLabel>Stock Quantity</FormLabel>
                 <FormControl>
-                  <Input {...field} type="number" min="0" />
+                  <Input {...field} type="number" min="0" step={allowDecimal ? '0.001' : '1'} />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -350,7 +367,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
               <FormItem>
                 <FormLabel>Low Stock Alert</FormLabel>
                 <FormControl>
-                  <Input {...field} type="number" min="1" />
+                  <Input {...field} type="number" min="0" step={allowDecimal ? '0.001' : '1'} />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -432,6 +449,16 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
             </FormItem>
           )}
         />
+
+        <div className="flex items-start gap-3 rounded-md border p-3">
+          <Checkbox id="allowDecimal" checked={allowDecimal} onCheckedChange={(v) => setAllowDecimal(v === true)} />
+          <div className="space-y-1">
+            <Label htmlFor="allowDecimal" className="cursor-pointer">Sold by weight or volume (allow decimals)</Label>
+            <p className="text-xs text-muted-foreground">
+              For loose goods such as 0.5 kg or 2.25 litres. Quantities can have up to 3 decimals. Leave off for tablets, bottles and boxes.
+            </p>
+          </div>
+        </div>
 
         <PackEditor packs={packs} onChange={setPacks} unitPrice={Number(form.watch('sellingPrice')) || 0} />
 

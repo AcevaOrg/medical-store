@@ -51,6 +51,8 @@ export interface Product {
   barcodeEnabled: boolean; // Whether barcode scanning is enabled for this product
   /** Other ways to sell it (strip, box). Empty or missing: sold by the single unit only. */
   packs?: ProductPack[];
+  /** Sold by weight or volume: quantities may have up to 3 decimals (see lib/quantity). Otherwise whole units. */
+  allowDecimal?: boolean;
 }
 
 /**

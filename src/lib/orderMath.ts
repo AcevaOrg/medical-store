@@ -94,7 +94,7 @@ export function computeSaleTotals(args: {
   const { lines, globalDiscount: globalDiscountValue, globalDiscountType, taxRate } = args;
   const itemDiscounts = lines.map((l) => lineDiscount(l.unitPrice, l.quantity, l.discountAmount, l.discountType));
   const itemDiscountTotal = round2(itemDiscounts.reduce((sum, d) => sum + d, 0));
-  const gross = lines.reduce((sum, l) => sum + l.unitPrice * l.quantity, 0);
+  const gross = lines.reduce((sum, l) => sum + round2(l.unitPrice * l.quantity), 0);
   const subtotal = round2(gross - itemDiscountTotal);
   const globalDiscount = billDiscount(subtotal, globalDiscountValue, globalDiscountType);
   const taxable = round2(subtotal - globalDiscount);
@@ -160,7 +160,7 @@ export function getOrderBreakdown(order: Order, items: OrderItem[]): OrderBreakd
   const taxable = round2(order.totalAmount - rounding - order.taxAmount - cardFee);
   const subtotal =
     items.length > 0
-      ? round2(items.reduce((sum, item) => sum + item.unitPriceAtSale * item.quantity, 0))
+      ? round2(items.reduce((sum, item) => sum + round2(item.unitPriceAtSale * item.quantity), 0))
       : order.subtotal;
   // An exchange's discount is legitimately negative when discounted goods come back, so it is
   // only kept at zero or above on a normal bill.
@@ -329,7 +329,7 @@ export function computeEditedOrderTotals(args: {
   let subtotal = 0;
   let itemDiscounts = 0;
   for (const item of newItems) {
-    const gross = item.unitPrice * item.quantity;
+    const gross = round2(item.unitPrice * item.quantity);
     const net = Math.max(0, gross - item.discountAmount);
     subtotal += net;
     itemDiscounts += gross - net;

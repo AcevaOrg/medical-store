@@ -136,3 +136,14 @@ describe('returns and edits of pack bills', () => {
     expect(editBlockReason(order, [order], [{}])).toBeNull();
   });
 });
+
+describe('decimal units', () => {
+  it('adds fractional cart lines of one product without drift', () => {
+    const product = { id: 'p1' } as never;
+    const lines = [
+      { product, quantity: 0.1 },
+      { product, quantity: 0.2 },
+    ] as never[];
+    expect(unitsByProduct(lines).get('p1')).toBe(0.3);
+  });
+});

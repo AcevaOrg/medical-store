@@ -15,6 +15,7 @@ import type {
 import { getOrderBreakdown } from '@/lib/orderMath';
 import { parseLocalDate, toLocalISODate, todayLocal } from '@/lib/dates';
 import { isExchangeOrder } from '@/lib/exchange';
+import { roundQty } from '@/lib/quantity';
 import { isCreditReversal } from '@/lib/ledger';
 
 export { isCreditReversal };
@@ -159,7 +160,7 @@ function toRows(map: Map<string, Acc>): ProfitRow[] {
       key,
       label: a.label,
       orders: a.orders.size,
-      quantity: round2(a.quantity),
+      quantity: roundQty(a.quantity),
       sales,
       cost,
       profit,

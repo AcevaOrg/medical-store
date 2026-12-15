@@ -1,6 +1,7 @@
 import type { ExpiryExchangeItem, OrderItem, StockBatch, SupplierExchange } from '@/types/pos';
 import type { StockMove } from '@/lib/batches';
 import { addMonths, isValidLocalDate } from '@/lib/dates';
+import { quantityProblem, roundQty } from '@/lib/quantity';
 
 /** Stock with this many months left or fewer is "near expiry". */
 export const NEAR_EXPIRY_MONTHS = 6;
@@ -50,18 +51,24 @@ export interface ExchangeLine {
 }
 
 /** What is wrong with the lines, or null when the exchange can be saved. */
-export function validateExchangeLines(lines: ExchangeLine[], batches: StockBatch[], today: string): string | null {
+export function validateExchangeLines(
+  lines: ExchangeLine[],
+  batches: StockBatch[],
+  today: string,
+  allowsDecimal: (productId: string) => boolean = () => false
+): string | null {
   if (lines.length === 0) return 'Select at least one batch to exchange';
   const byId = new Map(batches.map((b) => [b.id, b]));
   const sent = new Map<string, number>();
   for (const line of lines) {
     const batch = byId.get(line.batchId);
     if (!batch) return 'A selected batch no longer exists';
-    if (!Number.isInteger(line.quantity) || line.quantity < 1) return 'Quantity must be a whole number of at least 1';
+    const qtyIssue = quantityProblem(line.quantity, allowsDecimal(batch.productId));
+    if (qtyIssue) return qtyIssue;
     if (!isValidLocalDate(line.newExpiry)) return 'Enter a valid new expiry date';
     if (line.newExpiry <= today) return 'The new expiry must be in the future';
     if (batch.expiryDate && line.newExpiry <= batch.expiryDate) return 'The new expiry must be later than the old one';
-    sent.set(line.batchId, (sent.get(line.batchId) ?? 0) + line.quantity);
+    sent.set(line.batchId, roundQty((sent.get(line.batchId) ?? 0) + line.quantity));
   }
   for (const [batchId, quantity] of sent) {
     const batch = byId.get(batchId)!;
