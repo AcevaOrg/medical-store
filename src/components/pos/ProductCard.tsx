@@ -1,0 +1,72 @@
+import { memo } from 'react';
+import { ShoppingCart } from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
+import { cn } from '@/lib/utils';
+import { formatPKR } from '@/pages/Analytics';
+import type { Product } from '@/types/pos';
+
+interface ProductCardProps {
+  product: Product;
+  allowNegativeStock: boolean;
+  /** Must be the same function on every render, or the card redraws every time. */
+  onPick: (product: Product) => void;
+}
+
+/**
+ * One product on the till. Memoized: adding to the cart, typing in the search box or a background
+ * sync changes nothing here, so only a card whose own product changed (e.g. its stock after a sale)
+ * is drawn again.
+ */
+export const ProductCard = memo(function ProductCard({ product, allowNegativeStock, onPick }: ProductCardProps) {
+  const isLowStock = product.stockQuantity > 0 && product.stockQuantity < product.lowStockThreshold;
+  const isOutOfStock = product.stockQuantity <= 0;
+
+  return (
+    <button
+      onClick={() => onPick(product)}
+      disabled={isOutOfStock && !allowNegativeStock}
+      className="group relative p-4 glass-card rounded-xl text-left hover:bg-primary/5 hover:border-primary/30 transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed flex flex-col overflow-hidden"
+    >
+      <div className="absolute inset-0 bg-gradient-to-br from-primary/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
+
+      <div className="relative z-10 flex justify-between items-start gap-2 mb-3">
+        <span className="font-mono text-[10px] text-muted-foreground/70 bg-muted/50 px-1.5 py-0.5 rounded border border-border/50 truncate max-w-[70%]">
+          {product.sku}
+        </span>
+        {isLowStock && (
+          <Badge variant="outline" className="text-warning border-warning/50 bg-warning/10 text-[10px] px-1.5 h-5">
+            Low
+          </Badge>
+        )}
+        {isOutOfStock && (
+          <Badge variant="destructive" className="text-[10px] px-1.5 h-5 shadow-lg shadow-destructive/20">
+            Out
+          </Badge>
+        )}
+      </div>
+
+      <p className="relative z-10 font-medium text-sm break-words text-foreground/90 group-hover:text-primary transition-colors">
+        {product.name}
+      </p>
+      <span
+        className={cn(
+          'relative z-10 self-start mt-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded-md',
+          isOutOfStock
+            ? 'bg-destructive/20 text-destructive border border-destructive/30'
+            : isLowStock
+              ? 'bg-amber-500/20 text-amber-500 border border-amber-500/30'
+              : 'bg-success/20 text-success border border-success/30'
+        )}
+      >
+        Qty: {product.stockQuantity}
+      </span>
+
+      <div className="relative z-10 mt-auto pt-3 flex items-end justify-between">
+        <p className="text-lg font-bold text-foreground tracking-tight">{formatPKR(product.sellingPrice)}</p>
+        <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center text-primary opacity-0 group-hover:opacity-100 transform translate-y-2 group-hover:translate-y-0 transition-all duration-300">
+          <ShoppingCart className="w-4 h-4" />
+        </div>
+      </div>
+    </button>
+  );
+});
