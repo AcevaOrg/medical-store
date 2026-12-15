@@ -453,13 +453,18 @@ export default function Login() {
               <div className="lg-field">
                 <div className="lg-label-row">
                   <label className="lg-label" htmlFor="password">Password</label>
-                  <button
-                    type="button"
-                    className="lg-forgot-link"
-                    onClick={() => { setIsForgotPassword(true); setError(''); }}
-                  >
-                    Forgot password?
-                  </button>
+                  {window.posBackup ? (
+                    // The desktop app has no email link: an admin sets a new password in Settings.
+                    <span className="lg-forgot-link" style={{ cursor: 'default' }}>Forgot it? Ask your admin</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="lg-forgot-link"
+                      onClick={() => { setIsForgotPassword(true); setError(''); }}
+                    >
+                      Forgot password?
+                    </button>
+                  )}
                 </div>
                 <div className={`lg-input-group ${focusedField === 'password' ? 'lg-input-group--focused' : ''}`}>
                   <Lock className="lg-input-pre-icon" />

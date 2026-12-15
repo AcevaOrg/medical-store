@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { useStore } from '@/contexts/useStore';
+import { useCart, useStoreActions } from '@/contexts/storeSlices';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
 import {
@@ -11,7 +11,8 @@ import {
 import { CartItemRow } from '@/components/pos/CartItemRow';
 import { GlobalDiscountInput } from '@/components/pos/GlobalDiscountInput';
 import { TaxRateInput } from '@/components/pos/TaxRateInput';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
+import { formatRounding } from '@/lib/orderMath';
 import { ShoppingCart, Pause, Trash2, CreditCard } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -25,14 +26,14 @@ interface CartPanelProps {
 export function CartPanel({ onCheckout, onHold }: CartPanelProps) {
   const {
     cart,
-    clearCart,
-    holdCart,
     calculateSubtotal,
     calculateTotal,
+    calculateRounding,
     calculateGlobalDiscountAmount,
     globalDiscount,
     globalDiscountType,
-  } = useStore();
+  } = useCart();
+  const { clearCart, holdCart } = useStoreActions();
 
   // Price before any discount, so the item and bill discounts show as their own lines.
   const grossSubtotal = cart.reduce((sum, item) => sum + item.product.sellingPrice * item.quantity, 0);
@@ -102,6 +103,12 @@ export function CartPanel({ onCheckout, onHold }: CartPanelProps) {
               </div>
             )}
             <TaxRateInput />
+            {Math.abs(calculateRounding()) > 0.004 && (
+              <div className="flex justify-between text-muted-foreground">
+                <span>Rounding</span>
+                <span>{formatRounding(calculateRounding())}</span>
+              </div>
+            )}
             <Separator />
             <div className="flex justify-between text-xl font-bold">
               <span>Total</span>
@@ -155,7 +162,7 @@ interface CartDrawerProps {
 
 /** The cart as a slide-over, for windows too narrow to keep it beside the products. */
 export function CartDrawer({ open, onOpenChange, onCheckout }: CartDrawerProps) {
-  const { cart } = useStore();
+  const { cart } = useCart();
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>

@@ -1,6 +1,6 @@
 import type { BatchAllocation, Order, OrderItem, PaymentMethod } from '@/types/pos';
 import { averageCost } from '@/lib/batches';
-import { getOrderBreakdown, getOrderGlobalDiscount } from '@/lib/orderMath';
+import { getOrderBreakdown, getOrderGlobalDiscount, roundToRupee } from '@/lib/orderMath';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -141,6 +141,8 @@ export interface ExchangeTotals {
   taxAmount: number;
   cardFeeRate: number;
   cardFeeAmount: number;
+  /** Rounding to a whole rupee included in `totalAmount` (see Order.roundingAmount). */
+  roundingAmount: number;
   /** Positive: the customer pays this. Negative: this much goes back to the customer. */
   totalAmount: number;
 }
@@ -238,7 +240,9 @@ export function computeExchange(args: {
   const difference = round2(subtotal + taxAmount);
   const cardFeeRate = paymentMethod === 'card' && difference > 0 ? cardFeePercent || 0 : 0;
   const cardFeeAmount = cardFeeRate > 0 ? round2((difference * cardFeeRate) / 100) : 0;
-  const totalAmount = round2(difference + cardFeeAmount);
+  // Whole rupees, like every bill: the difference that changes hands is never in paisa.
+  const exactTotal = round2(difference + cardFeeAmount);
+  const totalAmount = roundToRupee(exactTotal);
   const returnedValue = round2(returnedNet + returnedTax);
   // Derived so that new value - returned value + card fee is exactly the total.
   const newValue = round2(difference + returnedValue);
@@ -255,6 +259,7 @@ export function computeExchange(args: {
       taxAmount,
       cardFeeRate: cardFeeAmount > 0 ? cardFeeRate : 0,
       cardFeeAmount,
+      roundingAmount: round2(totalAmount - exactTotal),
       totalAmount,
     },
   };

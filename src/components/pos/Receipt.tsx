@@ -1,12 +1,13 @@
 import { VENDOR_CREDIT, VENDOR_CREDIT_TEXT } from '@/lib/brand';
-import { useStore } from '@/contexts/useStore';
+import { useSales, useSettings, useStoreActions } from '@/contexts/storeSlices';
 import { Order, OrderItem as OrderItemType } from '@/types/pos';
 import { format } from 'date-fns';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import {
   exchangeShareLines,
   getExchangeBreakdown,
   getOrderBreakdown,
+  formatRounding,
   escapeHtml as esc,
   type ExchangeReceiptLine,
 } from '@/lib/orderMath';
@@ -61,7 +62,6 @@ function printHtmlReceipt(order: Order, items: OrderItemType[], settings: Receip
       <head>
         <title>${isExchange ? 'Exchange' : 'Invoice'} #${order.id.slice(-8).toUpperCase()}</title>
         <style>
-          @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
           * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -331,6 +331,7 @@ function printHtmlReceipt(order: Order, items: OrderItemType[], settings: Receip
         </div>
 
         <!-- Invoice Title -->
+        ${order.status === 'refunded' ? '<div class="invoice-title" style="background:#b00020">*** BILL CANCELLED ***</div>' : ''}
         ${isExchange ? exchangeTitleHtml(order) : `<div class="invoice-title">Invoice</div>
         <div class="invoice-number">#${order.id.slice(-8).toUpperCase()}</div>`}
 
@@ -406,6 +407,11 @@ function printHtmlReceipt(order: Order, items: OrderItemType[], settings: Receip
           <div class="summary-row">
             <span>Card Fee (${order.cardFeeRate ?? 0}%):</span>
             <span>${formatPKR(breakdown.cardFee)}</span>
+          </div>` : ''}
+          ${Math.abs(breakdown.rounding) > 0.004 ? `
+          <div class="summary-row">
+            <span>Rounding:</span>
+            <span>${formatRounding(breakdown.rounding)}</span>
           </div>` : ''}
           <div class="summary-row grand-total">
             <span>TOTAL:</span>
@@ -556,6 +562,11 @@ function exchangeBodyHtml(order: Order, items: OrderItemType[]): string {
             <span>Card Fee (${order.cardFeeRate ?? 0}%):</span>
             <span>${formatPKR(ex.cardFee)}</span>
           </div>` : ''}
+          ${Math.abs(ex.rounding) > 0.004 ? `
+          <div class="summary-row">
+            <span>Rounding:</span>
+            <span>${formatRounding(ex.rounding)}</span>
+          </div>` : ''}
           <div class="summary-row grand-total">
             <span>${totalLabel}</span>
             <span>${totalValue}</span>
@@ -578,7 +589,9 @@ interface ReceiptProps {
 }
 
 export function Receipt({ order, showActions = false }: ReceiptProps) {
-  const { settings, getOrderItems } = useStore();
+  const settings = useSettings();
+  const { getOrderItems } = useStoreActions();
+  useSales(); // redraw when the bill's lines arrive
   if (!order) {
     return null;
   }
@@ -587,6 +600,7 @@ export function Receipt({ order, showActions = false }: ReceiptProps) {
 
   const generateReceiptText = () => {
     let text = `*${settings.storeName}*\n`;
+    if (order.status === 'refunded') text += `*** BILL CANCELLED ***\n`;
     text += `${settings.address}\n`;
     text += `Tel: ${settings.phone}\n\n`;
     text += `Date: ${format(new Date(order.createdAt), 'dd/MM/yyyy HH:mm')}\n`;
@@ -627,6 +641,9 @@ export function Receipt({ order, showActions = false }: ReceiptProps) {
     text += `Tax (${breakdown.taxRate}%): ${formatPKR(order.taxAmount)}\n`;
     if (breakdown.cardFee > 0) {
       text += `Card Fee (${order.cardFeeRate ?? 0}%): ${formatPKR(breakdown.cardFee)}\n`;
+    }
+    if (Math.abs(breakdown.rounding) > 0.004) {
+      text += `Rounding: ${formatRounding(breakdown.rounding)}\n`;
     }
     text += `*TOTAL: ${formatPKR(order.totalAmount)}*\n\n`;
     text += `Payment: ${order.paymentMethod.toUpperCase()}`;

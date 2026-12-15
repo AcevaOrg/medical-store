@@ -89,3 +89,65 @@ describe('summaries', () => {
     expect(nearestExpiry([A, { ...B, quantityRemaining: 0 }])).toBe('2027-06-30');
   });
 });
+
+import { isRepeatedInvoice, isSensibleExpiry } from './batches';
+
+describe('isSensibleExpiry', () => {
+  it('accepts real dates in a sensible year', () => {
+    expect(isSensibleExpiry('2027-12-31')).toBe(true);
+    expect(isSensibleExpiry('2000-01-01')).toBe(true);
+  });
+  it('rejects typos and impossible dates', () => {
+    expect(isSensibleExpiry('0026-05-01')).toBe(false);
+    expect(isSensibleExpiry('1999-12-31')).toBe(false);
+    expect(isSensibleExpiry('2101-01-01')).toBe(false);
+    expect(isSensibleExpiry('2026-02-30')).toBe(false);
+    expect(isSensibleExpiry('05/01/2026')).toBe(false);
+    expect(isSensibleExpiry('')).toBe(false);
+  });
+});
+
+describe('isRepeatedInvoice', () => {
+  const purchases = [
+    { supplierId: 's1', invoiceNumber: 'INV-100' },
+    { supplierId: 's2', invoiceNumber: 'INV-200' },
+    { supplierId: 's1' },
+  ];
+  it('finds the same number for the same supplier, ignoring case and spaces', () => {
+    expect(isRepeatedInvoice(purchases, 's1', ' inv-100 ')).toBe(true);
+  });
+  it('allows the same number for another supplier, and blanks', () => {
+    expect(isRepeatedInvoice(purchases, 's1', 'INV-200')).toBe(false);
+    expect(isRepeatedInvoice(purchases, 's1', '')).toBe(false);
+  });
+});
+
+import { applyMovesMany } from './batches';
+
+describe('applyMovesMany', () => {
+  const batch = (id: string, productId: string, quantityRemaining: number) =>
+    ({ id, productId, unitCost: 5, quantityReceived: quantityRemaining, quantityRemaining, receivedAt: 'x' }) as StockBatch;
+  const move = (batchId: string, delta: number) => ({ batchId, unitCost: 5, delta });
+
+  it('gives the same result as applying product by product', () => {
+    const start = [batch('b1', 'p1', 10), batch('b2', 'p2', 20), batch('b3', 'p3', 5)];
+    const work = [
+      { productId: 'p1', move: move('b1', -3) },
+      { productId: 'p2', move: move('b2', -20) },
+      { productId: 'p1', move: move('b1', -2) },
+    ];
+    const many = applyMovesMany(start, work, 'now').batches;
+    let step = start;
+    for (const w of work) step = applyMoves(step, w.productId, [w.move], 'now').batches;
+    expect(many).toEqual(step);
+    expect(many.map((b) => b.quantityRemaining)).toEqual([5, 0, 5]);
+  });
+
+  it('does not change the list it was given, and creates missing batches', () => {
+    const start = [batch('b1', 'p1', 10)];
+    const out = applyMovesMany(start, [{ productId: 'p9', move: move('new', 4) }], 'now');
+    expect(start[0].quantityRemaining).toBe(10);
+    expect(out.created.map((b) => b.id)).toEqual(['new']);
+    expect(out.batches.find((b) => b.id === 'new')?.quantityRemaining).toBe(4);
+  });
+});

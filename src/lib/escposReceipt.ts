@@ -1,7 +1,7 @@
 import { VENDOR_CREDIT } from '@/lib/brand';
 import { format } from 'date-fns';
 import type { Order, OrderItem } from '@/types/pos';
-import { getExchangeBreakdown, getOrderBreakdown } from '@/lib/orderMath';
+import { formatRounding, getExchangeBreakdown, getOrderBreakdown } from '@/lib/orderMath';
 import { billNumber } from '@/lib/exchange';
 
 export type PaperColumns = 32 | 42 | 48;
@@ -176,6 +176,7 @@ export function buildReceiptBytes(
   if (settings.address) b.wrapped(settings.address);
   if (settings.phone) b.line(`Tel: ${settings.phone}`);
   b.rule('=');
+  if (order.status === 'refunded') b.bold(true).line('*** BILL CANCELLED ***').bold(false);
   if (breakdown.isExchange) {
     b.bold(true).line('EXCHANGE / RETURN').line(`#${billNumber(order.id)}`).bold(false);
     b.line(`Against bill #${billNumber(order.originalOrderId || '')}`);
@@ -228,6 +229,7 @@ function printSaleBody(b: EscPosBuilder, order: Order, items: OrderItem[], break
   if (breakdown.discount > 0) b.row('Discount:', `-${formatMoney(breakdown.discount)}`);
   b.row(`Tax (${breakdown.taxRate}%):`, formatMoney(order.taxAmount));
   if (breakdown.cardFee > 0) b.row(`Card Fee (${order.cardFeeRate ?? 0}%):`, formatMoney(breakdown.cardFee));
+  if (Math.abs(breakdown.rounding) > 0.004) b.row('Rounding:', formatRounding(breakdown.rounding));
   b.rule('=');
   b.bold(true);
   if (cols >= 42) {
@@ -287,6 +289,7 @@ function printExchangeBody(b: EscPosBuilder, order: Order, items: OrderItem[]) {
   if (ex.added.length > 0) b.row('New items:', formatMoney(ex.newNet));
   b.row('Tax:', signedMoney(ex.tax));
   if (ex.cardFee > 0) b.row(`Card Fee (${order.cardFeeRate ?? 0}%):`, formatMoney(ex.cardFee));
+  if (Math.abs(ex.rounding) > 0.004) b.row('Rounding:', formatRounding(ex.rounding));
   b.rule('=');
   b.bold(true);
   const label = ex.settlement === 'Even exchange' ? 'EVEN EXCHANGE' : `${ex.settlement.toUpperCase()}:`;

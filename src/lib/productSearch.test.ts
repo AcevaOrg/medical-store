@@ -62,3 +62,28 @@ describe('lookups by code', () => {
     expect(index.byBarcodeEnabled.has('8902')).toBe(false);
   });
 });
+
+import { refreshProductSearchIndex } from '@/lib/productSearch';
+
+describe('refreshProductSearchIndex', () => {
+  const make = (id: string, name: string, stock: number) =>
+    ({ id, name, sku: `sku-${id}`, barcode: '', barcodeEnabled: false, stockQuantity: stock }) as Product;
+
+  it('is kept when only stock changes, and shows the new stock', () => {
+    const first = [make('1', 'Panadol', 10), make('2', 'Brufen', 5)];
+    const a = refreshProductSearchIndex(null, first);
+    const afterSale = [make('1', 'Panadol', 9), make('2', 'Brufen', 5)];
+    const b = refreshProductSearchIndex(a, afterSale);
+    expect(b.entries).toBe(a.entries);
+    expect(searchProducts(b, 'panadol')[0].stockQuantity).toBe(9);
+  });
+
+  it('is rebuilt when a name changes or a product is added', () => {
+    const a = refreshProductSearchIndex(null, [make('1', 'Panadol', 10)]);
+    const renamed = refreshProductSearchIndex(a, [make('1', 'Panadol Extra', 10)]);
+    expect(renamed.entries).not.toBe(a.entries);
+    expect(searchProducts(renamed, 'extra')).toHaveLength(1);
+    const added = refreshProductSearchIndex(renamed, [make('1', 'Panadol Extra', 10), make('2', 'Brufen', 1)]);
+    expect(searchProducts(added, 'brufen')).toHaveLength(1);
+  });
+});

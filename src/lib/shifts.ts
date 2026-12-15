@@ -46,15 +46,20 @@ export function openShiftWithOrder(shifts: CashShift[], order: Pick<Order, 'cash
 
 /**
  * Works out a shift's cash. Bills count as they are now (an edited or cancelled bill counts as
- * edited/cancelled), and an udhaar payment as its ledger entry is now. Use the saved summary for a
- * closed shift instead; this is for open shifts and for the figures saved at check-out.
+ * edited/cancelled). Udhaar paid in cash counts as the cash that was taken, from the cash entry made
+ * at the time: deleting or editing the ledger entry afterwards does not make that cash vanish from
+ * the drawer figure (switching it between cash and card makes its own cash entry, see the store).
+ * Use the saved summary for a closed shift instead; this is for open shifts and for the figures
+ * saved at check-out.
  */
 export function summarizeShift(
   shift: CashShift,
-  data: { orders: Order[]; movements: CashMovement[]; customerTransactions: CustomerTransaction[] }
+  data: { orders: Order[]; movements: CashMovement[]; customerTransactions?: CustomerTransaction[] }
 ): ShiftSummary {
   const s: ShiftSummary = {
     billCount: 0,
+    cancelledCount: 0,
+    cancelledAmount: 0,
     exchangeCount: 0,
     cashSales: 0,
     cashRefunds: 0,
@@ -69,7 +74,15 @@ export function summarizeShift(
   };
 
   for (const order of data.orders) {
-    if (order.status === 'refunded' || !isOrderInShift(order, shift)) continue;
+    if (!isOrderInShift(order, shift)) continue;
+    if (order.status === 'refunded') {
+      // Not part of the sales, but shown at day close so a cancelled bill can't go unnoticed.
+      if (!order.originalOrderId) {
+        s.cancelledCount = (s.cancelledCount ?? 0) + 1;
+        s.cancelledAmount = (s.cancelledAmount ?? 0) + order.totalAmount;
+      }
+      continue;
+    }
     if (order.originalOrderId) s.exchangeCount += 1;
     else s.billCount += 1;
     const total = order.totalAmount;
@@ -90,13 +103,10 @@ export function summarizeShift(
     }
   }
 
-  const transactions = new Map(data.customerTransactions.map((t) => [t.id, t]));
   for (const m of data.movements) {
     if (m.shiftId !== shift.id) continue;
     if (m.kind === 'customer_payment') {
-      // Only what is still a cash payment counts: an entry deleted or changed to card adds nothing.
-      const t = m.customerTransactionId ? transactions.get(m.customerTransactionId) : undefined;
-      if (t && t.type === 'payment' && t.paymentMethod === 'cash') s.customerPayments += t.amount;
+      s.customerPayments += m.type === 'in' ? m.amount : -m.amount;
     } else if (m.kind === 'bill_adjustment') {
       s.earlierBillsCash += m.type === 'in' ? m.amount : -m.amount;
     } else if (m.type === 'in') {
@@ -108,7 +118,7 @@ export function summarizeShift(
 
   const money = [
     'cashSales', 'cashRefunds', 'cardSales', 'transferSales', 'creditSales',
-    'customerPayments', 'cashIn', 'cashOut', 'earlierBillsCash',
+    'customerPayments', 'cashIn', 'cashOut', 'earlierBillsCash', 'cancelledAmount',
   ] as const;
   for (const key of money) s[key] = round2(s[key]);
 
@@ -169,6 +179,9 @@ export function shiftReportText(
   if (summary.cashOut) lines.push(`- Cash out: ${money(summary.cashOut)}`);
   if (summary.earlierBillsCash) {
     lines.push(`${summary.earlierBillsCash > 0 ? '+' : '-'} Older bills changed: ${money(Math.abs(summary.earlierBillsCash))}`);
+  }
+  if (summary.cancelledCount) {
+    lines.push(`Cancelled bills: ${summary.cancelledCount} (${money(summary.cancelledAmount ?? 0)}), not counted above`);
   }
   lines.push(`*Expected: ${money(summary.expectedCash)}*`);
   if (shift.countedCash !== undefined) {

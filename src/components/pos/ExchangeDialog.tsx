@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { format } from 'date-fns';
 import { toast } from 'sonner';
 import { ArrowLeftRight, Banknote, Building2, CreditCard, Minus, Plus, Smartphone, Trash2, Undo2, User, UserCheck } from 'lucide-react';
+import { CustomerPicker } from '@/components/pos/CustomerPicker';
 import { useStore } from '@/contexts/useStore';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -467,23 +468,7 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
               <Label className="text-xs">
                 Customer {paymentMethod === 'credit' ? <span className="text-destructive">*</span> : '(optional)'}
               </Label>
-              <Select value={customerId} onValueChange={(v) => setCustomerId(v === 'none' ? '' : v)}>
-                <SelectTrigger className="h-9 text-sm">
-                  <SelectValue placeholder="No customer" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">--- No customer ---</SelectItem>
-                  {customers.map((c) => (
-                    <SelectItem key={c.id} value={c.id}>
-                      <div className="flex items-center gap-2">
-                        <User className="w-3.5 h-3.5 text-muted-foreground" />
-                        <span>{c.name}</span>
-                        <span className="text-[10px] text-muted-foreground">({c.phone})</span>
-                      </div>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <CustomerPicker customers={customers} value={customerId} onChange={setCustomerId} placeholder="No customer" noneLabel="--- No customer ---" className="h-9 text-sm" />
             </div>
 
             {paymentMethod === 'cash' && total > 0 && (

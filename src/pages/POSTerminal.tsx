@@ -1,5 +1,11 @@
-import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
-import { useStore } from '@/contexts/useStore';
+import { useEffect, useRef, useState, useCallback, useMemo, useDeferredValue } from 'react';
+import { CustomerPicker } from '@/components/pos/CustomerPicker';
+import { useCart, useCatalog, useLedgers, useSales, useSettings, useShift, useStoreActions } from '@/contexts/storeSlices';
+import { useAuth } from '@/contexts/useAuth';
+import { expiredUnitsByProduct } from '@/lib/batches';
+import { todayLocal } from '@/lib/dates';
+import { searchOrders } from '@/lib/history';
+import { SCAN_EVENT, type ScanEventDetail } from '@/lib/scanGuard';
 import { cn } from '@/lib/utils';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
@@ -28,7 +34,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import {
   Search,
   ShoppingCart,
@@ -48,7 +54,7 @@ import { toast } from 'sonner';
 import { Order, PaymentMethod, Product } from '@/types/pos';
 import { format } from 'date-fns';
 import { computeEditedOrderTotals, exchangeShareLines } from '@/lib/orderMath';
-import { buildProductSearchIndex, searchProducts } from '@/lib/productSearch';
+import { refreshProductSearchIndex, searchProducts, type ProductSearchIndex } from '@/lib/productSearch';
 import {
   billNumber,
   cancelBlockReason,
@@ -77,15 +83,15 @@ const billAmountLabel = (order: Order) => exchangeAmountLabel(order) ?? `Total: 
 
 
 export default function POSTerminal() {
+  const { products, stockBatches } = useCatalog();
+  const { cart, heldCarts, calculateTotal } = useCart();
+  const { orders } = useSales();
+  const { customers } = useLedgers();
+  const { currentShift } = useShift();
+  const settings = useSettings();
   const {
-    products,
-    cart,
-    orders,
     addToCart,
     clearCart,
-    heldCarts,
-    settings,
-    calculateTotal,
     updateOrderFull,
     cancelOrder,
     holdCart,
@@ -93,10 +99,12 @@ export default function POSTerminal() {
     removeFromCart,
     getOrderItems,
     getOrderEditLogs,
-    customers,
     getCustomerById,
-    currentShift,
-  } = useStore();
+    getExpiredStockIssue,
+    ensureBillsLoaded,
+  } = useStoreActions();
+  useSales(); // (bill lines and history are read through getOrderItems / getOrderEditLogs below)
+  const { isAdmin } = useAuth();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
@@ -171,6 +179,35 @@ export default function POSTerminal() {
     return matches;
   }, [orders, customers, billSearch]);
 
+  // Memory holds only recent bills. A search also looks through older ones saved on this PC and
+  // brings the matches into memory, so they can be viewed, printed, edited, exchanged or cancelled.
+  const [searchingOlder, setSearchingOlder] = useState(false);
+  useEffect(() => {
+    const q = billSearch.trim();
+    if (!isManageBillsDialogOpen || q.length < 2) {
+      setSearchingOlder(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchingOlder(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const names = new Map(customers.map((c) => [c.id, c.name.toLowerCase()]));
+        const found = await searchOrders({ text: q }, names, BILL_LIST_LIMIT);
+        if (!cancelled) await ensureBillsLoaded(found.map((o) => o.id));
+      } catch (error) {
+        console.error('Could not search older bills:', error);
+      } finally {
+        if (!cancelled) setSearchingOlder(false);
+      }
+    }, 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [billSearch, isManageBillsDialogOpen]);
+
   // Bills with returns/exchanges against them that still stand.
   const exchangedBillIds = useMemo(() => {
     const ids = new Set<string>();
@@ -208,58 +245,106 @@ export default function POSTerminal() {
 
   // The product text is lowercased once per product change, not on every key press, and a scan
   // finds its product by lookup instead of a pass over every product (see lib/productSearch).
-  const searchIndex = useMemo(() => buildProductSearchIndex(products), [products]);
-  const filteredProducts = useMemo(() => searchProducts(searchIndex, searchQuery), [searchIndex, searchQuery]);
+  const searchIndexRef = useRef<ProductSearchIndex | null>(null);
+  const searchIndex = useMemo(() => {
+    searchIndexRef.current = refreshProductSearchIndex(searchIndexRef.current, products);
+    return searchIndexRef.current;
+  }, [products]);
+  // The text box answers at once; the grid follows a moment later, so typing never waits for a big list.
+  const deferredQuery = useDeferredValue(searchQuery.trim());
+  const filteredProducts = useMemo(() => searchProducts(searchIndex, deferredQuery), [searchIndex, deferredQuery]);
 
   // The grid draws a screenful at a time: a cashier scans or searches, so drawing every product of
   // a big shop would only slow each key press down. Starts over whenever the search changes.
   const [gridLimit, setGridLimit] = useState(GRID_PAGE_SIZE);
-  useEffect(() => setGridLimit(GRID_PAGE_SIZE), [searchQuery]);
+  useEffect(() => setGridLimit(GRID_PAGE_SIZE), [deferredQuery]);
   const shownProducts = useMemo(() => filteredProducts.slice(0, gridLimit), [filteredProducts, gridLimit]);
+
+  // Units past their expiry date per product, for the badge on the cards. One pass over the
+  // batches, redone only when stock or products change.
+  const expiredByProduct = useMemo(
+    () => expiredUnitsByProduct(stockBatches, products, todayLocal()),
+    [stockBatches, products]
+  );
+
+  /**
+   * Adds a product unless that would use expired stock. A cashier is refused; an admin is warned
+   * and asked to confirm when paying. Returns whether it was added.
+   */
+  const addCheckedToCart = (product: Product): boolean => {
+    const inCart = cart.find((i) => i.product.id === product.id)?.quantity ?? 0;
+    const issue = getExpiredStockIssue(product.id, inCart + 1);
+    if (issue) {
+      const detail = `${issue.expiredUnits} expired, ${issue.sellableUnits} in date`;
+      if (!isAdmin) {
+        toast.error(`${product.name} has expired stock (${detail}). Ask an admin.`);
+        return false;
+      }
+      toast.warning(`${product.name} has expired stock (${detail}). You will be asked to confirm at payment.`);
+    }
+    addToCart(product);
+    return true;
+  };
 
   const cartItemsCount = cart.reduce((sum, item) => sum + item.quantity, 0);
 
-  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' && searchQuery) {
-      const query = searchQuery.trim().toLowerCase();
-      const barcodeProductAny = searchIndex.byBarcodeAny.get(query);
+  // What Enter does in the search box, also used for a barcode scanned into some other box on the
+  // till (see lib/scanGuard): a barcode or SKU adds that product; a single match adds it too.
+  const addFromSearchText = (text: string) => {
+    const query = text.trim().toLowerCase();
+    if (!query) return;
+    const barcodeProductAny = searchIndex.byBarcodeAny.get(query);
 
-      if (barcodeProductAny && !barcodeProductAny.barcodeEnabled) {
-        toast.error('Barcode scanning is disabled for this product');
-        setSearchQuery('');
-        return;
-      }
-
-      const product = searchIndex.byBarcodeEnabled.get(query) || searchIndex.bySku.get(query);
-
-      if (product) {
-        if (product.stockQuantity <= 0 && !settings.allowNegativeStock) {
-          toast.error('Out of stock');
-        } else {
-          addToCart(product);
-          toast.success(`Added ${product.name}`);
-        }
-        setSearchQuery('');
-      } else if (filteredProducts.length === 1) {
-        const singleProduct = filteredProducts[0];
-        if (singleProduct.stockQuantity <= 0 && !settings.allowNegativeStock) {
-          toast.error('Out of stock');
-        } else {
-          addToCart(singleProduct);
-          toast.success(`Added ${singleProduct.name}`);
-        }
-        setSearchQuery('');
-      }
+    if (barcodeProductAny && !barcodeProductAny.barcodeEnabled) {
+      toast.error('Barcode scanning is disabled for this product');
+      setSearchQuery('');
+      return;
     }
+
+    const product = searchIndex.byBarcodeEnabled.get(query) || searchIndex.bySku.get(query);
+    const matches = product ? [] : text.trim() === deferredQuery ? filteredProducts : searchProducts(searchIndex, text.trim());
+    const chosen = product ?? (matches.length === 1 ? matches[0] : undefined);
+    if (!chosen) {
+      if (text !== searchQuery) toast.error(`No product found for "${text}"`);
+      return;
+    }
+    if (chosen.stockQuantity <= 0 && !settings.allowNegativeStock) {
+      toast.error('Out of stock');
+    } else if (addCheckedToCart(chosen)) {
+      toast.success(`Added ${chosen.name}`);
+    }
+    setSearchQuery('');
   };
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && searchQuery) addFromSearchText(searchQuery);
+  };
+
+  // A barcode scanned while focus was in a number box (discount, tax...) comes here, unless a
+  // window is open: then it is dropped, never added behind the window.
+  const scanHandlerRef = useRef<(code: string) => boolean>(() => false);
+  scanHandlerRef.current = (code: string) => {
+    if (isCheckoutOpen || isCartOpen || isManageBillsDialogOpen || isEditBillDialogOpen || exchangeTarget || cancelTarget || isStartShiftOpen) {
+      return false;
+    }
+    addFromSearchText(code);
+    return true;
+  };
+  useEffect(() => {
+    const onScan = (event: Event) => {
+      const detail = (event as CustomEvent<ScanEventDetail>).detail;
+      if (scanHandlerRef.current(detail.code)) detail.handled = true;
+    };
+    window.addEventListener(SCAN_EVENT, onScan);
+    return () => window.removeEventListener(SCAN_EVENT, onScan);
+  }, []);
 
   const handleProductClick = (product: typeof products[0]) => {
     if (product.stockQuantity <= 0 && !settings.allowNegativeStock) {
       toast.error('Out of stock');
       return;
     }
-    addToCart(product);
-    toast.success(`Added ${product.name}`);
+    if (addCheckedToCart(product)) toast.success(`Added ${product.name}`);
     searchInputRef.current?.focus();
   };
   // Always the latest handler behind one function that never changes, so the product cards (which
@@ -410,10 +495,22 @@ export default function POSTerminal() {
       const isTypingElsewhere =
         !!target && !isSearchBox && !!target.closest('input, textarea, select, [contenteditable="true"]');
 
-      // If the receipt prompt is showing, P prints it
-      if (showReceipt && (e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const inAnyField = !!target?.closest('input, textarea, select, [contenteditable="true"]');
+      const plainKey = !e.ctrlKey && !e.metaKey && !e.altKey;
+
+      // If the receipt prompt is showing, P prints it. Not while a field has focus: a "p" typed
+      // into the search box (the start of the next scan or product name) must not print.
+      if (showReceipt && (e.key === 'p' || e.key === 'P') && plainKey && !inAnyField) {
         e.preventDefault();
         handlePrintReceipt();
+        return;
+      }
+
+      // Any other typing while the receipt prompt is up is the start of the next sale: close the
+      // prompt and hand the keystrokes to the search box (this key is delivered to it).
+      if (showReceipt && !inAnyField && plainKey && e.key.length === 1 && /[A-Za-z0-9]/.test(e.key)) {
+        setShowReceipt(false);
+        searchInputRef.current?.focus();
         return;
       }
 
@@ -474,7 +571,9 @@ export default function POSTerminal() {
         }
       } else if (e.key === 'F9') {
         e.preventDefault();
-        if (cart.length > 0 && !billDialogOpen) {
+        // Not while the pay window (or the cart sheet) is open: holding then would empty the cart
+        // under the window and let an empty Rs 0 bill be saved.
+        if (cart.length > 0 && !billDialogOpen && !isCheckoutOpen && !isCartOpen) {
           holdCart(`Bill held at ${new Date().toLocaleTimeString()}`);
           toast.success('Bill placed on hold');
         }
@@ -490,8 +589,11 @@ export default function POSTerminal() {
           const newQty = lastItem.quantity + 1;
           const liveStock =
             products.find((p) => p.id === lastItem.product.id)?.stockQuantity ?? lastItem.product.stockQuantity;
+          const expiredIssue = getExpiredStockIssue(lastItem.product.id, newQty);
           if (liveStock < newQty && !settings.allowNegativeStock) {
             toast.error('Cannot add more: Out of stock');
+          } else if (expiredIssue && !isAdmin) {
+            toast.error(`${lastItem.product.name}: only ${expiredIssue.sellableUnits} in date. Ask an admin.`);
           } else {
             updateCartItem(lastItem.product.id, { quantity: newQty });
           }
@@ -510,6 +612,8 @@ export default function POSTerminal() {
     cart,
     products,
     settings.allowNegativeStock,
+    getExpiredStockIssue,
+    isAdmin,
     isCheckoutOpen,
     isCartOpen,
     isManageBillsDialogOpen,
@@ -534,9 +638,8 @@ export default function POSTerminal() {
     <div className="flex h-full relative overflow-hidden">
       <div className="flex-1 flex flex-col h-full relative">
       {/* Header with Search */}
-      <div className="p-6 border-b border-border/50 bg-background/40 backdrop-blur-md sticky top-0 z-10">
+      <div className="p-6 border-b border-border/50 bg-background sticky top-0 z-10">
         <div className="relative max-w-3xl mx-auto">
-          <div className="absolute inset-0 bg-primary/20 blur-xl rounded-full opacity-20 animate-pulse" />
           <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-primary" />
           <Input
             ref={searchInputRef}
@@ -593,6 +696,7 @@ export default function POSTerminal() {
               key={product.id}
               product={product}
               allowNegativeStock={settings.allowNegativeStock}
+              expiredUnits={expiredByProduct.get(product.id) ?? 0}
               onPick={pickProduct}
             />
           ))}
@@ -615,7 +719,7 @@ export default function POSTerminal() {
       </div>
 
       {/* Bottom Cart Button */}
-      <div className="lg:hidden p-6 border-t border-border/50 bg-background/60 backdrop-blur-md">
+      <div className="lg:hidden p-6 border-t border-border/50 bg-background">
         {/* The count badge sits outside the button: the button clips its shimmer (overflow-hidden),
             which also cut off a badge placed inside it. */}
         <div className="relative">
@@ -645,7 +749,7 @@ export default function POSTerminal() {
       </div>
 
       {/* Cart, always in view beside the products */}
-      <aside className="hidden lg:flex flex-col shrink-0 w-80 xl:w-96 h-full border-l border-border/50 bg-card/50 backdrop-blur-md">
+      <aside className="hidden lg:flex flex-col shrink-0 w-80 xl:w-96 h-full border-l border-border/50 bg-card">
         <h2 className="flex items-center gap-2 p-4 border-b text-lg font-semibold">
           <ShoppingCart className="w-5 h-5" />
           Cart ({cartItemsCount} items)
@@ -688,7 +792,7 @@ export default function POSTerminal() {
               {billSearch.trim()
                 ? listedOrders.length >= BILL_LIST_LIMIT
                   ? `Showing the newest ${BILL_LIST_LIMIT} matches. Type more to narrow it down.`
-                  : `${listedOrders.length} matching bill${listedOrders.length === 1 ? '' : 's'}`
+                  : `${listedOrders.length} matching bill${listedOrders.length === 1 ? '' : 's'}${searchingOlder ? ' - looking through older bills...' : ''}`
                 : `Newest ${BILL_LIST_LIMIT} bills. Search to find older ones.`}
             </p>
           </div>
@@ -1019,37 +1123,22 @@ export default function POSTerminal() {
                     'Select Customer (Optional)'
                   )}
                 </Label>
-                <Select
+                <CustomerPicker
+                  customers={customers}
                   value={editCustomerId}
-                  onValueChange={(val) => {
-                    if (val === 'none') {
-                      setEditCustomerId('');
-                      return;
-                    }
+                  placeholder="Search or select a customer"
+                  noneLabel="--- Clear Selection ---"
+                  className="h-9 text-sm"
+                  onChange={(val) => {
                     setEditCustomerId(val);
+                    if (!val) return;
                     const customer = getCustomerById(val);
                     if (customer) {
                       setEditClientName(customer.name);
                       setEditClientPhone(customer.phone);
                     }
                   }}
-                >
-                  <SelectTrigger className="h-9 text-sm">
-                    <SelectValue placeholder="Search or select a customer" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="none">--- Clear Selection ---</SelectItem>
-                    {customers.map((c) => (
-                      <SelectItem key={c.id} value={c.id}>
-                        <div className="flex items-center gap-2">
-                          <User className="w-3.5 h-3.5 text-muted-foreground" />
-                          <span>{c.name}</span>
-                          <span className="text-[10px] text-muted-foreground">({c.phone})</span>
-                        </div>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                />
               </div>
               <div className="space-y-1">
                 <Label className="text-xs">Payment Method</Label>

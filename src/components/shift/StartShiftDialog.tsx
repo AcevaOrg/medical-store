@@ -5,7 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useStore } from '@/contexts/useStore';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 
 interface StartShiftDialogProps {
   open: boolean;

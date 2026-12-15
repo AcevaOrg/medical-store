@@ -1,18 +1,20 @@
 import { useEffect, useState } from 'react';
-import { useStore } from '@/contexts/useStore';
+import { useCart, useStoreActions } from '@/contexts/storeSlices';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { cn } from '@/lib/utils';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import type { DiscountType } from '@/lib/orderMath';
+import { useScanGuard } from '@/lib/scanGuard';
 
 /** Makes the chosen discount type (Rs or %) stand out. */
 const SELECTED = 'data-[state=on]:bg-primary data-[state=on]:text-primary-foreground';
 
 /** Discount on the whole bill, after item discounts, in percent or rupees. */
 export function GlobalDiscountInput() {
-  const { globalDiscount, globalDiscountType, setGlobalDiscount, calculateSubtotal } = useStore();
+  const { globalDiscount, globalDiscountType, calculateSubtotal } = useCart();
+  const { setGlobalDiscount } = useStoreActions();
   const [inputValue, setInputValue] = useState(globalDiscount > 0 ? String(globalDiscount) : '');
 
   // Follow the store when the discount changes from outside this box (a held bill recalled, the
@@ -31,6 +33,8 @@ export function GlobalDiscountInput() {
     setInputValue(value);
     setGlobalDiscount(Math.max(0, parseFloat(value) || 0), globalDiscountType);
   };
+
+  const onScanKey = useScanGuard(handleValueChange);
 
   const handleTypeChange = (type: string) => {
     if (type) {
@@ -64,6 +68,7 @@ export function GlobalDiscountInput() {
           inputMode="decimal"
           value={inputValue}
           onChange={(e) => handleValueChange(e.target.value)}
+          onKeyDown={onScanKey}
           min="0"
           max={globalDiscountType === 'percentage' ? 100 : subtotal}
           step="any"

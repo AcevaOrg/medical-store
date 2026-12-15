@@ -206,7 +206,8 @@ export default function Customers() {
 
   const handleDeleteCustomer = () => {
     if (!selectedCustomer) return;
-    deleteCustomer(selectedCustomer.id);
+    // Refused (with a message) while the customer still has a balance.
+    if (!deleteCustomer(selectedCustomer.id)) return;
     toast.success('Customer deleted successfully');
     setShowDeleteDialog(false);
     setSelectedCustomer(null);
@@ -411,7 +412,6 @@ export default function Customers() {
           <head>
             <title>Customer Ledger - ${escapeHtml(customer.name)}</title>
             <style>
-              @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
               * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -716,7 +716,7 @@ export default function Customers() {
 
             <!-- Footer -->
             <div class="receipt-footer">
-              <div class="footer-message">${settings.receiptFooterMessage}</div>
+              <div class="footer-message">${escapeHtml(settings.receiptFooterMessage)}</div>
               <div class="divider-dots">• • • • • • • • • • •</div>
               <div class="footer-generated">Generated: ${new Date().toLocaleString()}</div>
             </div>

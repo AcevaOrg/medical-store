@@ -12,7 +12,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { addMonths, parseLocalDate, todayLocal } from '@/lib/dates';
 import { NEAR_EXPIRY_MONTHS, nearExpiryBatches, type ExchangeLine } from '@/lib/expiryExchange';
 import { NO_SUPPLIER_KEY, supplierLabel } from '@/lib/reports';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 
 const MAX_ROWS = 200;
 const WINDOWS = ['3', '4', '5', String(NEAR_EXPIRY_MONTHS), '9', '12', 'all'];

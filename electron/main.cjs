@@ -1,9 +1,11 @@
 const { app, BrowserWindow, shell, Menu, ipcMain } = require('electron');
 const path = require('path');
-const { printRaw } = require('./printer.cjs');
+const { printRaw, warmUp: warmUpPrinter, shutdown: shutdownPrinter } = require('./printer.cjs');
+const backup = require('./backup.cjs');
 
 // Only one copy of the POS may run at a time (two copies would fight over the local database).
-if (!app.requestSingleInstanceLock()) {
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
   app.quit();
 }
 
@@ -45,7 +47,8 @@ function createWindow() {
       shell.openExternal(url);
       return { action: 'deny' };
     }
-    return { action: 'allow' };
+    // Only the blank windows the app itself opens for printing; anything else is refused.
+    return url === 'about:blank' || url === '' ? { action: 'allow' } : { action: 'deny' };
   });
 
   // The app window must never navigate away from the app itself.
@@ -95,6 +98,29 @@ ipcMain.handle('printer:print', async (event, printerName, bytes) => {
   await printRaw(printerName, bytes);
 });
 
-app.whenReady().then(createWindow);
+// Backups of the local database (see backup.cjs): only the main POS window may use them.
+function guarded(channel, fn) {
+  ipcMain.handle(channel, async (event, ...args) => {
+    if (!isFromMainWindow(event)) throw new Error('Not allowed');
+    return fn(...args);
+  });
+}
+guarded('backup:begin', (kind) => backup.begin(kind));
+guarded('backup:chunk', (id, text) => backup.chunk(id, text));
+guarded('backup:end', (id) => backup.end(id));
+guarded('backup:abort', (id) => backup.abort(id));
+guarded('backup:list', () => backup.list());
+guarded('backup:readOpen', (name) => backup.openRead(name));
+guarded('backup:readLines', (id, max) => backup.readLines(id, max));
+guarded('backup:readClose', (id) => backup.closeRead(id));
+guarded('backup:openFolder', () => backup.openFolder());
+
+if (gotLock) {
+  app.whenReady().then(() => {
+    createWindow();
+    warmUpPrinter(); // so the first receipt does not wait for the print helper to start
+  });
+}
+app.on('before-quit', shutdownPrinter);
 
 app.on('window-all-closed', () => app.quit());

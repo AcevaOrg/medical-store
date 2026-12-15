@@ -2,20 +2,23 @@ import { Toaster } from "@/components/ui/toaster";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { lazy, Suspense } from "react";
 import { HashRouter, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider } from "@/contexts/AuthContext";
 import { useAuth } from "@/contexts/useAuth";
 import { StoreProvider } from "@/contexts/StoreContext";
 import { ThemeProvider } from "@/contexts/ThemeContext";
+import { AutoBackup } from "@/components/AutoBackup";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { AppLayout } from "@/components/layout/AppLayout";
 import Login from "./pages/Login";
 import POSTerminal from "./pages/POSTerminal";
 import Inventory from "./pages/Inventory";
-import Analytics from "./pages/Analytics";
-import Reports from "./pages/Reports";
+const Analytics = lazy(() => import("./pages/Analytics"));
+const Reports = lazy(() => import("./pages/Reports"));
 import Customers from "./pages/Customers";
 import Suppliers from "./pages/Suppliers";
-import Settings from "./pages/Settings";
+const Settings = lazy(() => import("./pages/Settings"));
 import NotFound from "./pages/NotFound";
 
 const queryClient = new QueryClient();
@@ -34,6 +37,7 @@ function AppRoutes() {
   const { user } = useAuth();
   
   return (
+    <Suspense fallback={<div className="flex items-center justify-center h-screen">Loading...</div>}>
     <Routes>
       <Route path="/login" element={user ? <Navigate to="/pos" replace /> : <Login />} />
       <Route path="/" element={<Navigate to="/pos" replace />} />
@@ -46,6 +50,7 @@ function AppRoutes() {
       <Route path="/settings" element={<ProtectedRoute adminOnly><AppLayout><Settings /></AppLayout></ProtectedRoute>} />
       <Route path="*" element={<NotFound />} />
     </Routes>
+    </Suspense>
   );
 }
 
@@ -63,7 +68,10 @@ const App = () => (
         >
           <AuthProvider>
             <StoreProvider>
-              <AppRoutes />
+              <AutoBackup />
+              <ErrorBoundary>
+                <AppRoutes />
+              </ErrorBoundary>
             </StoreProvider>
           </AuthProvider>
         </HashRouter>

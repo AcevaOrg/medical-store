@@ -11,7 +11,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import { billNumber, isExchangeOrder } from '@/lib/exchange';
 import type { Order } from '@/types/pos';
 

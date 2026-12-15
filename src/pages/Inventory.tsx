@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import {
   useReactTable,
   getCoreRowModel,
@@ -64,7 +64,7 @@ import { NO_SUPPLIER_KEY, supplierLabel } from '@/lib/reports';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { parseLocalDate, todayLocal } from '@/lib/dates';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 
 export default function Inventory() {
   const { products, units, categories, suppliers, stockBatches, cart, heldCarts, deleteProducts, addCategory, updateCategory, deleteCategory } =
@@ -354,7 +354,22 @@ export default function Inventory() {
       rowSelection,
     },
     onSortingChange: setSorting,
-    onGlobalFilterChange: setGlobalFilter,
+    // Search only name, SKU and barcode (the default looks at every column, so "100" matched prices).
+    globalFilterFn: (row, _columnId, filterValue: string) => {
+      const p = row.original;
+      const hay = `${p.name} ${p.sku} ${p.barcode ?? ''}`.toLowerCase();
+      return String(filterValue)
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean)
+        .every((word) => hay.includes(word));
+    },
+    onGlobalFilterChange: (value) => {
+      setGlobalFilter(value);
+      table.setPageIndex(0); // a new search starts on its first page
+    },
+    // Saving an edit or a sale elsewhere must not throw the user back to page 1.
+    autoResetPageIndex: false,
     onRowSelectionChange: setRowSelection,
     getCoreRowModel: getCoreRowModel(),
     getFilteredRowModel: getFilteredRowModel(),
@@ -364,6 +379,13 @@ export default function Inventory() {
       pagination: { pageSize: 20 },
     },
   });
+
+  // Rows can disappear (deleted, sold out of a filter): never stay on a page that no longer exists.
+  const pageCount = table.getPageCount();
+  const pageIndex = table.getState().pagination.pageIndex;
+  useEffect(() => {
+    if (pageCount > 0 && pageIndex >= pageCount) table.setPageIndex(pageCount - 1);
+  }, [pageCount, pageIndex, table]);
 
   const selectedCount = Object.keys(rowSelection).length;
 
@@ -611,7 +633,20 @@ export default function Inventory() {
         <div className="text-sm text-muted-foreground">
           Page {table.getState().pagination.pageIndex + 1} of {table.getPageCount()}
         </div>
-        <div className="flex gap-2">
+        <div className="flex items-center gap-2">
+          <Input
+            type="number"
+            min={1}
+            max={Math.max(1, table.getPageCount())}
+            placeholder="Go to page"
+            aria-label="Go to page"
+            className="h-8 w-28"
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter') return;
+              const n = Number((e.target as HTMLInputElement).value);
+              if (Number.isInteger(n) && n >= 1) table.setPageIndex(Math.min(n, Math.max(1, table.getPageCount())) - 1);
+            }}
+          />
           <Button
             variant="outline"
             size="sm"

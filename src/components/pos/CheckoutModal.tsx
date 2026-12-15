@@ -1,5 +1,17 @@
-import { useState } from 'react';
-import { useStore } from '@/contexts/useStore';
+import { useEffect, useRef, useState } from 'react';
+import { CustomerPicker } from '@/components/pos/CustomerPicker';
+import { useCart, useCatalog, useLedgers, useSettings, useStoreActions } from '@/contexts/storeSlices';
+import { useAuth } from '@/contexts/useAuth';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { PaymentMethod, TransferType, Order } from '@/types/pos';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -20,7 +32,8 @@ import {
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { Banknote, CreditCard, ArrowLeftRight, UserCheck, Building2, Smartphone, User } from 'lucide-react';
 import { toast } from 'sonner';
-import { formatPKR } from '@/pages/Analytics';
+import { useScanGuard } from '@/lib/scanGuard';
+import { formatPKR } from '@/lib/format';
 
 // cardFeePercent is now retrieved from settings in useStore hook
 
@@ -31,19 +44,14 @@ interface CheckoutModalProps {
 }
 
 export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalProps) {
-  const {
-    cart,
-    createOrder,
-    clearCart,
-    calculateTotal,
-    globalDiscount,
-    globalDiscountType,
-    cartTaxRate,
-    settings,
-    customers,
-    getCustomerById,
-    products,
-  } = useStore();
+  const { cart, getCartTotals, globalDiscount, globalDiscountType, cartTaxRate } = useCart();
+  const settings = useSettings();
+  const { customers } = useLedgers();
+  const { products } = useCatalog();
+  const { createOrder, clearCart, getCustomerById, getExpiredStockIssue } = useStoreActions();
+  const { isAdmin } = useAuth();
+  // Set while an admin is asked to confirm selling expired stock on this bill.
+  const [expiredPrompt, setExpiredPrompt] = useState<string[] | null>(null);
 
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [amountTendered, setAmountTendered] = useState('');
@@ -54,15 +62,36 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const total = calculateTotal();
+  // Worked out by the same function createOrder uses, so the amount shown is the amount saved.
+  const sale = getCartTotals(paymentMethod === 'card' ? settings.cardFeePercent : 0);
+  const total = sale.totalAmount;
   const tendered = parseFloat(amountTendered) || 0;
-  // Card fee calculation (UI) - based on store settings
-  const cardFeeRate = settings.cardFeePercent;
-  const cardFee = paymentMethod === 'card' && cardFeeRate > 0 ? (total * cardFeeRate) / 100 : 0;
-  const finalTotal = total + cardFee;
+  const cardFeeRate = sale.cardFeeRate;
+  const cardFee = sale.cardFeeAmount;
+  const finalTotal = total;
   const change = tendered - finalTotal;
 
+  // A second click (or a key press) while the sale is being saved must not save it twice.
+  const submittingRef = useRef(false);
+
+  // A closed window forgets everything typed in it: an abandoned credit sale must not come back
+  // for the next customer.
+  useEffect(() => {
+    if (!open) {
+      setAmountTendered('');
+      setPaymentMethod('cash');
+      setClientName('');
+      setClientPhone('');
+      setTransferType('bank');
+      setTransactionId('');
+      setSelectedCustomerId('');
+    }
+  }, [open]);
+
+  const onScanKey = useScanGuard(setAmountTendered);
+
   const canProceed = () => {
+    if (cart.length === 0) return false;
     if (paymentMethod === 'cash') {
       return tendered >= finalTotal;
     }
@@ -76,7 +105,12 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
     return true; // card
   };
 
-  const handleComplete = async () => {
+  const handleComplete = async (allowExpired = false) => {
+    if (submittingRef.current) return;
+    if (cart.length === 0) {
+      toast.error('The cart is empty.');
+      return;
+    }
     for (const item of cart) {
       // Check against current stock: the cart's product copy may be older than a stock change.
       const liveStock = products.find((p) => p.id === item.product.id)?.stockQuantity ?? item.product.stockQuantity;
@@ -84,6 +118,22 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
         toast.error(`Insufficient stock for ${item.product.name}`);
         return;
       }
+    }
+
+    // Expired stock: a cashier is refused; an admin confirms for this bill only.
+    const expiredLines = cart.flatMap((item) => {
+      const issue = getExpiredStockIssue(item.product.id, item.quantity);
+      return issue
+        ? [`${issue.productName}: ${item.quantity} wanted, ${issue.expiredUnits} expired, ${issue.sellableUnits} in date`]
+        : [];
+    });
+    if (expiredLines.length > 0 && !allowExpired) {
+      if (!isAdmin) {
+        toast.error(`Expired stock in this sale. Ask an admin. ${expiredLines.join('; ')}`);
+      } else {
+        setExpiredPrompt(expiredLines);
+      }
+      return;
     }
 
     // For credit, get customer info
@@ -106,6 +156,7 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
       customerId = customer.id;
     }
 
+    submittingRef.current = true;
     setIsSubmitting(true);
     try {
       const order = await createOrder({
@@ -120,6 +171,7 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
         transferType: paymentMethod === 'transfer' ? transferType : undefined,
         transactionId: paymentMethod === 'transfer' ? transactionId : undefined,
         customerId: paymentMethod === 'credit' ? customerId : undefined,
+        allowExpired: allowExpired && expiredLines.length > 0,
       });
 
       clearCart();
@@ -129,6 +181,7 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
       console.error('Checkout error:', error);
       toast.error(error instanceof Error && error.message ? error.message : 'Failed to complete checkout');
     } finally {
+      submittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -224,6 +277,14 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
                   type="number"
                   value={amountTendered}
                   onChange={(e) => setAmountTendered(e.target.value)}
+                  onKeyDown={(e) => {
+                    onScanKey(e); // a barcode scanned into this box is sent to the product search
+                    // Enter on enough cash finishes the sale: no reaching for the mouse.
+                    if (e.key === 'Enter' && !e.defaultPrevented && canProceed()) {
+                      e.preventDefault();
+                      void handleComplete();
+                    }
+                  }}
                   placeholder="0"
                   min="0"
                   step="1"
@@ -302,27 +363,7 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
               {customers.length > 0 && (
                 <div className="space-y-2">
                   <Label className="text-sm">Select Existing Customer <span className="text-destructive">*</span></Label>
-                  <Select value={selectedCustomerId} onValueChange={setSelectedCustomerId}>
-                    <SelectTrigger className="bg-background">
-                      <SelectValue placeholder="Select a customer" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {customers.map((customer) => (
-                        <SelectItem key={customer.id} value={customer.id}>
-                          <div className="flex items-center gap-2">
-                            <User className="w-4 h-4 text-muted-foreground" />
-                            <span>{customer.name}</span>
-                            <span className="text-muted-foreground">({customer.phone})</span>
-                            {customer.balance > 0 && (
-                              <span className="text-xs text-red-500 ml-2">
-                                Balance: Rs. {customer.balance.toLocaleString()}
-                              </span>
-                            )}
-                          </div>
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  <CustomerPicker customers={customers} value={selectedCustomerId} onChange={setSelectedCustomerId} placeholder="Select a customer" showBalance />
                   
                   {selectedCustomerId && (
                     <div className="p-2 rounded bg-background/50 text-xs">
@@ -374,13 +415,43 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
           <Button
             size="lg"
             className="w-full h-12"
-            onClick={handleComplete}
+            onClick={() => void handleComplete()}
             disabled={!canProceed() || isSubmitting}
           >
             {isSubmitting ? 'Processing...' : 'Complete Sale'}
           </Button>
         </div>
       </DialogContent>
+
+      <AlertDialog open={expiredPrompt !== null} onOpenChange={(o) => !o && setExpiredPrompt(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Sell expired stock?</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2">
+                <p>This sale uses units past their expiry date:</p>
+                <ul className="list-disc pl-5 text-sm">
+                  {(expiredPrompt ?? []).map((line) => (
+                    <li key={line}>{line}</li>
+                  ))}
+                </ul>
+                <p>Selling expired medicine can harm a customer. Only continue if you are sure.</p>
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Go back</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                setExpiredPrompt(null);
+                void handleComplete(true);
+              }}
+            >
+              Sell anyway
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Dialog>
   );
 }

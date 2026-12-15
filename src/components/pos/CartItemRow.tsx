@@ -1,4 +1,5 @@
-import { useStore } from '@/contexts/useStore';
+import { useCart, useCatalog, useSettings, useStoreActions } from '@/contexts/storeSlices';
+import { useAuth } from '@/contexts/useAuth';
 import { CartItem } from '@/types/pos';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -13,8 +14,9 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import { Label } from '@/components/ui/label';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import { lineDiscount, type DiscountType } from '@/lib/orderMath';
+import { useScanGuard } from '@/lib/scanGuard';
 
 interface CartItemRowProps {
   item: CartItem;
@@ -29,7 +31,11 @@ function discountLabel(value: number, type: DiscountType): string {
 }
 
 export function CartItemRow({ item }: CartItemRowProps) {
-  const { units, products, settings, updateCartItem, removeFromCart, calculateItemDiscount } = useStore();
+  const { units, products } = useCatalog();
+  const settings = useSettings();
+  const { calculateItemDiscount } = useCart();
+  const { updateCartItem, removeFromCart, getExpiredStockIssue } = useStoreActions();
+  const { isAdmin } = useAuth();
   const [discountOpen, setDiscountOpen] = useState(false);
   const [tempDiscount, setTempDiscount] = useState('');
   const [tempType, setTempType] = useState<DiscountType>(item.discountType);
@@ -52,6 +58,14 @@ export function CartItemRow({ item }: CartItemRowProps) {
       toast.error(`Only ${stock} in stock`);
       return;
     }
+    if (quantity > item.quantity) {
+      // Expired stock is not sold by a cashier; an admin confirms it when paying.
+      const issue = getExpiredStockIssue(item.product.id, quantity);
+      if (issue && !isAdmin) {
+        toast.error(`Only ${issue.sellableUnits} in date (${issue.expiredUnits} expired). Ask an admin.`);
+        return;
+      }
+    }
     updateCartItem(item.product.id, { quantity });
   };
 
@@ -63,6 +77,8 @@ export function CartItemRow({ item }: CartItemRowProps) {
       setQuantity(newQty);
     }
   };
+
+  const onScanKey = useScanGuard(setTempDiscount);
 
   const handleOpenChange = (open: boolean) => {
     if (open) {
@@ -206,6 +222,9 @@ export function CartItemRow({ item }: CartItemRowProps) {
                   value={tempDiscount}
                   onChange={(e) => setTempDiscount(e.target.value)}
                   onKeyDown={(e) => {
+                    onScanKey(e);
+                    // A scanned barcode was taken out of the box above; it is not "apply".
+                    if (e.defaultPrevented) return;
                     if (e.key === 'Enter') {
                       e.preventDefault();
                       handleApplyDiscount();

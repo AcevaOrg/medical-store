@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { LogOut } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -8,7 +8,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useAuth } from '@/contexts/useAuth';
 import { useStore } from '@/contexts/useStore';
 import { DENOMINATIONS, denominationTotal } from '@/lib/shifts';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import type { CashShift } from '@/types/pos';
 import { DifferenceBadge, ShiftShareButtons, ShiftSummaryView } from './ShiftSummaryView';
 
@@ -66,6 +66,13 @@ export function CloseShiftDialog({ shift, open, onOpenChange }: CloseShiftDialog
   };
 
   const shown = closed ?? shift;
+  // The drawer figure is worked out from every bill and payment of the shift, so only while the
+  // admin has the dialog open (not on every till redraw), and once per render.
+  const liveSummary = useMemo(
+    () => (open && isAdmin && shown && !closed ? getShiftSummary(shown) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- getShiftSummary changes every render
+    [open, isAdmin, shown, closed]
+  );
   const someoneElse = shown && user && shown.userId !== user.id;
 
   return (
@@ -149,8 +156,8 @@ export function CloseShiftDialog({ shift, open, onOpenChange }: CloseShiftDialog
               <div className="rounded-md bg-muted/40 p-3 text-sm space-y-1">
                 <p className="text-xs text-muted-foreground">Admin view (the cashier does not see this before counting)</p>
                 <div className="flex items-center justify-between">
-                  <span>Should be in drawer: {formatPKR(getShiftSummary(shown).expectedCash)}</span>
-                  <DifferenceBadge difference={total - getShiftSummary(shown).expectedCash} />
+                  <span>Should be in drawer: {formatPKR(liveSummary?.expectedCash ?? 0)}</span>
+                  <DifferenceBadge difference={total - (liveSummary?.expectedCash ?? 0)} />
                 </div>
               </div>
             )}

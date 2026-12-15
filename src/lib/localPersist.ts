@@ -73,6 +73,18 @@ export function dexieRowStore<T extends { id: string }>(table: Table<T, string>)
   };
 }
 
+/**
+ * For tables memory only holds PART of (old bills): rows that leave memory must stay in the local
+ * database, so this store never deletes and never clears. Removing rows on purpose is done
+ * separately (lib/history deleteHistoryRows).
+ */
+export function dexiePutOnlyStore<T extends { id: string }>(table: Table<T, string>): RowStore<T> {
+  const put = async (rows: readonly T[]) => {
+    if (rows.length > 0) await table.bulkPut(rows as T[]);
+  };
+  return { replaceAll: put, apply: (changed) => put(changed) };
+}
+
 export interface TableWriter<T> {
   /** Saves the latest list. Returns at once; the write happens in the background. */
   save(rows: readonly T[]): void;

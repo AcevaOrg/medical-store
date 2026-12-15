@@ -25,6 +25,7 @@ import {
 } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
+import { isSensibleExpiry } from '@/lib/batches';
 
 const productSchema = z.object({
   sku: z.string().min(1, 'SKU is required').max(50),
@@ -56,6 +57,8 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
   const { categories, units, products, suppliers, addProduct, updateProduct } = useStore();
   const [supplierId, setSupplierId] = useState('none');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // Selling below cost is allowed, but only after the second press of Save.
+  const [belowCostAsked, setBelowCostAsked] = useState(false);
 
   const form = useForm<ProductFormData>({
     resolver: zodResolver(productSchema),
@@ -115,6 +118,16 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
         (p) => p.barcode?.trim().toLowerCase() === barcode && p.id !== product?.id && baseSku(p.sku) !== baseSku(data.sku)
       );
       if (sameBarcode) return fail('barcode', `Barcode already used by ${sameBarcode.name} (${sameBarcode.sku})`);
+    }
+
+    // An empty or zero price would sell the product for nothing.
+    if (!(data.sellingPrice > 0)) return fail('sellingPrice', 'Enter the selling price');
+    if (data.expiryDate && !isSensibleExpiry(data.expiryDate)) return fail('expiryDate', 'Check the expiry date (year)');
+    if (data.sellingPrice < data.costPrice && !belowCostAsked) {
+      setBelowCostAsked(true);
+      setIsSubmitting(false);
+      toast.warning('The selling price is lower than the cost price. Press Save again if that is right.');
+      return;
     }
 
     // The database rejects a product whose category or unit no longer exists.
@@ -268,8 +281,13 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
               <FormItem>
                 <FormLabel>Cost Price (Rs.)</FormLabel>
                 <FormControl>
-                  <Input {...field} type="number" step="0.01" min="0" />
+                  <Input {...field} type="number" step="0.01" min="0" onChange={(e) => { setBelowCostAsked(false); field.onChange(e); }} />
                 </FormControl>
+                {product && (
+                  <p className="text-xs text-muted-foreground">
+                    Stock received from a supplier keeps its own cost: edit that under Batches.
+                  </p>
+                )}
                 <FormMessage />
               </FormItem>
             )}
@@ -282,7 +300,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
               <FormItem>
                 <FormLabel>Selling Price (Rs.)</FormLabel>
                 <FormControl>
-                  <Input {...field} type="number" step="0.01" min="0" />
+                  <Input {...field} type="number" step="0.01" min="0" onChange={(e) => { setBelowCostAsked(false); field.onChange(e); }} />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -328,8 +346,13 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
               <FormItem>
                 <FormLabel>Expiry Date</FormLabel>
                 <FormControl>
-                  <Input {...field} type="date" />
+                  <Input {...field} type="date" min="2000-01-01" max="2100-12-31" />
                 </FormControl>
+                {product && (
+                  <p className="text-xs text-muted-foreground">
+                    Batches from suppliers have their own expiry: edit that under Batches.
+                  </p>
+                )}
                 <FormMessage />
               </FormItem>
             )}

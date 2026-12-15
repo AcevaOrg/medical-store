@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Pencil } from 'lucide-react';
 import { useStore } from '@/contexts/useStore';
+import { useProductSales } from '@/contexts/useHistory';
 import { useAuth } from '@/contexts/useAuth';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -13,7 +14,7 @@ import { sortForUse } from '@/lib/batches';
 import { parseLocalDate, todayLocal } from '@/lib/dates';
 import { daysBetween, NO_SUPPLIER_KEY, supplierLabel } from '@/lib/reports';
 import { buildSupplierProductStats } from '@/lib/supplierStock';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import type { StockBatch } from '@/types/pos';
 import { toast } from 'sonner';
 
@@ -38,7 +39,9 @@ function ExpiryCell({ date }: { date?: string }) {
 }
 
 export function ProductBatchesDialog({ productId, onClose }: { productId: string | null; onClose: () => void }) {
-  const { products, categories, suppliers, stockBatches, orders, orderItems, updateStockBatch } = useStore();
+  const { products, categories, suppliers, stockBatches, updateStockBatch } = useStore();
+  // This product's sales from any date (older ones are read from this PC's saved history).
+  const { orders, orderItems } = useProductSales(productId);
   const { isAdmin } = useAuth();
   const [editing, setEditing] = useState<StockBatch | null>(null);
   const [form, setForm] = useState({ unitCost: '', expiryDate: '', supplierId: NO_SUPPLIER_KEY });
@@ -53,7 +56,7 @@ export function ProductBatchesDialog({ productId, onClose }: { productId: string
       suppliers,
       stockBatches,
       orders,
-      orderItems: orderItems.filter((i) => i.productId === productId),
+      orderItems,
     });
   }, [productId, products, categories, suppliers, stockBatches, orders, orderItems]);
 

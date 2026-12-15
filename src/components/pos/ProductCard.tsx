@@ -2,12 +2,14 @@ import { memo } from 'react';
 import { ShoppingCart } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import type { Product } from '@/types/pos';
 
 interface ProductCardProps {
   product: Product;
   allowNegativeStock: boolean;
+  /** Units past their expiry date (0 when none). */
+  expiredUnits?: number;
   /** Must be the same function on every render, or the card redraws every time. */
   onPick: (product: Product) => void;
 }
@@ -17,7 +19,7 @@ interface ProductCardProps {
  * sync changes nothing here, so only a card whose own product changed (e.g. its stock after a sale)
  * is drawn again.
  */
-export const ProductCard = memo(function ProductCard({ product, allowNegativeStock, onPick }: ProductCardProps) {
+export const ProductCard = memo(function ProductCard({ product, allowNegativeStock, expiredUnits = 0, onPick }: ProductCardProps) {
   const isLowStock = product.stockQuantity > 0 && product.stockQuantity < product.lowStockThreshold;
   const isOutOfStock = product.stockQuantity <= 0;
 
@@ -36,6 +38,11 @@ export const ProductCard = memo(function ProductCard({ product, allowNegativeSto
         {isLowStock && (
           <Badge variant="outline" className="text-warning border-warning/50 bg-warning/10 text-[10px] px-1.5 h-5">
             Low
+          </Badge>
+        )}
+        {expiredUnits > 0 && (
+          <Badge variant="destructive" className="text-[10px] px-1.5 h-5" title={`${expiredUnits} unit(s) past expiry`}>
+            {expiredUnits >= product.stockQuantity ? 'Expired' : `${expiredUnits} exp`}
           </Badge>
         )}
         {isOutOfStock && (

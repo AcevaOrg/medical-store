@@ -1,15 +1,18 @@
 import { useEffect, useState } from 'react';
-import { useStore } from '@/contexts/useStore';
+import { useCart, useSettings, useStoreActions } from '@/contexts/storeSlices';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
+import { useScanGuard } from '@/lib/scanGuard';
 
 /**
  * Tax line of the cart with the tax % editable for this bill only. Starts at the store's tax rate
  * (Settings) and goes back to it when the cart is cleared or the sale is completed.
  */
 export function TaxRateInput() {
-  const { cartTaxRate, setCartTaxRate, calculateTax, settings } = useStore();
+  const { cartTaxRate, calculateTax } = useCart();
+  const { setCartTaxRate } = useStoreActions();
+  const settings = useSettings();
   const [inputValue, setInputValue] = useState(String(cartTaxRate));
 
   // Follow the store when the rate changes from outside this box (a held bill recalled, the cart
@@ -28,6 +31,8 @@ export function TaxRateInput() {
     setCartTaxRate(parseFloat(value) || 0);
   };
 
+  const onScanKey = useScanGuard(handleChange);
+
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between gap-2">
@@ -41,6 +46,7 @@ export function TaxRateInput() {
             inputMode="decimal"
             value={inputValue}
             onChange={(e) => handleChange(e.target.value)}
+            onKeyDown={onScanKey}
             onBlur={() => {
               if (inputValue.trim() === '') setInputValue(String(cartTaxRate));
             }}

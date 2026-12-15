@@ -1,12 +1,13 @@
-import { useStore } from '@/contexts/useStore';
+import { useCart, useStoreActions } from '@/contexts/storeSlices';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Clock, X } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 
 export function HeldCartsPanel() {
-  const { heldCarts, recallCart, deleteHeldCart } = useStore();
+  const { heldCarts } = useCart();
+  const { recallCart, deleteHeldCart } = useStoreActions();
 
   if (heldCarts.length === 0) return null;
 

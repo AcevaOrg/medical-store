@@ -198,6 +198,14 @@ export interface Order {
   cardFeeAmount?: number;
   cardFeeRate?: number;
   /**
+   * Rounding to a whole rupee that is part of `totalAmount` (total minus the exact amount, between
+   * -0.5 and 0.5). Missing on bills made before totals were rounded.
+   */
+  roundingAmount?: number;
+  /** How the cart-wide discount was entered, so a percentage still applies when the bill is edited. */
+  billDiscountType?: 'fixed' | 'percentage';
+  billDiscountValue?: number;
+  /**
    * Set on an exchange/return: the bill the goods came back from. Such an order is dated when
    * the exchange happened; returned goods are lines with a negative quantity, replacement goods
    * are normal lines, and the total is the difference (negative = money refunded).
@@ -263,6 +271,12 @@ export interface HeldCart {
 export interface ShiftSummary {
   /** Sales bills in the shift (exchanges not counted). */
   billCount: number;
+  /**
+   * Bills of this shift's cashier, made during the shift, that have been cancelled since (they are
+   * left out of everything else here). Missing on shifts closed before this was tracked.
+   */
+  cancelledCount?: number;
+  cancelledAmount?: number;
   exchangeCount: number;
   /** Cash taken on bills and on exchanges where the customer paid extra. */
   cashSales: number;
@@ -322,6 +336,45 @@ export interface CashMovement {
   customerTransactionId?: string;
   createdBy: string;
   createdAt: string;
+}
+
+/**
+ * What a signed-in person did that matters for checking the till afterwards: cancelling or editing
+ * a bill, changing or deleting a ledger entry, deleting records, changing a price. Written once,
+ * never edited or deleted (the database has no update or delete rule for it).
+ */
+export type ActivityAction =
+  | 'bill_cancelled'
+  | 'bill_edited'
+  | 'exchange_created'
+  | 'expired_stock_sold'
+  | 'customer_deleted'
+  | 'ledger_edited'
+  | 'ledger_deleted'
+  | 'supplier_deleted'
+  | 'purchase_edited'
+  | 'purchase_deleted'
+  | 'products_deleted'
+  | 'price_changed'
+  | 'stock_adjusted'
+  | 'batch_edited'
+  | 'settings_changed';
+
+export interface ActivityEntry {
+  id: string;
+  /** When it happened (ISO). */
+  at: string;
+  userId: string;
+  userName: string;
+  role: string;
+  action: ActivityAction;
+  /** What kind of record: 'bill', 'customer', 'product'... */
+  entity: string;
+  entityId?: string;
+  /** One line in plain words, e.g. "Cancelled bill #AB12CD34 (Rs 1,250). Reason: wrong item". */
+  summary: string;
+  /** The values before/after, for anyone who needs the detail. */
+  details?: Record<string, unknown>;
 }
 
 export interface OrderEditLog {

@@ -336,7 +336,11 @@ export default function Suppliers() {
   const deletingSupplier = deletingSupplierId ? getSupplierById(deletingSupplierId) : undefined;
   const confirmDeleteSupplier = () => {
     if (!deletingSupplier) return;
-    deleteSupplier(deletingSupplier.id);
+    // Refused (with a message) while the supplier still has a balance.
+    if (!deleteSupplier(deletingSupplier.id)) {
+      setDeletingSupplierId(null);
+      return;
+    }
     if (selectedSupplierId === deletingSupplier.id) setSelectedSupplierId('');
     toast.success('Supplier deleted');
     setDeletingSupplierId(null);
@@ -468,7 +472,6 @@ export default function Suppliers() {
           <head>
             <title>Supplier Ledger${supplier ? ` - ${escapeHtml(supplier.name)}` : ''}</title>
             <style>
-              @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
               * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -785,7 +788,7 @@ export default function Suppliers() {
             ` : ''}
             <!-- Footer -->
             <div class="receipt-footer">
-              <div class="footer-message">${settings.receiptFooterMessage}</div>
+              <div class="footer-message">${escapeHtml(settings.receiptFooterMessage)}</div>
               <div class="divider-dots">• • • • • • • • • • •</div>
               <div class="footer-generated">Generated: ${new Date().toLocaleString()}</div>
             </div>

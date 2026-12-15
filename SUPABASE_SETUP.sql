@@ -334,6 +334,41 @@ grant execute on function private.is_admin() to authenticated;
 
 drop function if exists public.is_admin();
 
+-- Staff check helper: true when the signed-in login has a role in this store (a row in user_roles).
+-- Every data table below is limited to staff. Before this, "signed in" was enough, and Supabase lets
+-- anyone create a login unless "Allow new users to sign up" is turned off (see README), so a stranger
+-- holding the public key from the app could read and change everything.
+create or replace function private.is_staff()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists(
+    select 1
+    from public.user_roles
+    where user_id = (select auth.uid())
+  );
+$$;
+
+revoke execute on function private.is_staff() from public, anon;
+grant execute on function private.is_staff() to authenticated;
+
+-- Roles must be linked to the login by id (the app used to also find them by email, which the new
+-- rule does not accept). This links any role saved under an email to that login's id.
+update public.user_roles r
+set user_id = u.id
+from auth.users u
+where lower(u.email) = lower(r.email)
+  and r.user_id is distinct from u.id
+  and not exists (select 1 from public.user_roles other where other.user_id = u.id and other.id <> r.id);
+
+-- Logins that still have NO role (they lose access with the rule above). Run this to see them,
+-- and delete them under Authentication > Users, or give them a role from Settings > Users:
+--   select u.email, u.created_at from auth.users u
+--   left join public.user_roles r on r.user_id = u.id where r.id is null;
+
 -- user_roles: users can read their own row, admins can read all.
 drop policy if exists "Users can read their own role" on public.user_roles;
 drop policy if exists "Users can read role by email" on public.user_roles;
@@ -356,7 +391,7 @@ create policy "Admins can read all roles" on public.user_roles
   using ((select private.is_admin()));
 
 -- ============================================================
--- Data tables: signed-in users only.
+-- Data tables: staff only (a login with a role in user_roles).
 -- The old "Allow public access" policies (USING (true)) let anyone holding the
 -- public anon key read and change every table. They are removed here.
 -- ============================================================
@@ -388,43 +423,43 @@ drop policy if exists "Authenticated can read store_settings" on public.store_se
 
 create policy "Authenticated access to categories" on public.categories
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to units" on public.units
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to products" on public.products
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to customers" on public.customers
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to customer_transactions" on public.customer_transactions
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to customer_reminders" on public.customer_reminders
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to suppliers" on public.suppliers
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to supplier_purchases" on public.supplier_purchases
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to supplier_payment_schedules" on public.supplier_payment_schedules
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to orders" on public.orders
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to order_items" on public.order_items
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 
--- Store settings: every signed-in user reads them (receipts need the store name),
+-- Store settings: every staff member reads them (receipts need the store name),
 -- only admins can change them.
 create policy "Authenticated can read store_settings" on public.store_settings
   for select to authenticated
-  using ((select auth.uid()) is not null);
+  using ((select private.is_staff()));
 create policy "Admins can insert store_settings" on public.store_settings
   for insert to authenticated
   with check ((select private.is_admin()));

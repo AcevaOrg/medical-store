@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createTableWriter, diffRows, type RowStore } from '@/lib/localPersist';
+import { createTableWriter, dexiePutOnlyStore, diffRows, type RowStore } from '@/lib/localPersist';
 
 interface Row {
   id: string;
@@ -232,5 +232,17 @@ describe('createTableWriter', () => {
     await writer.idle();
     expect(writer.isSynced()).toBe(true);
     spy.mockRestore();
+  });
+});
+
+describe('dexiePutOnlyStore', () => {
+  it('writes rows but never deletes or clears, so rows trimmed from memory stay on disk', async () => {
+    const table = { bulkPut: vi.fn(async () => undefined), bulkDelete: vi.fn(), clear: vi.fn() };
+    const store = dexiePutOnlyStore(table as never);
+    await store.apply([{ id: 'a' }], ['gone']);
+    await store.replaceAll([{ id: 'b' }]);
+    expect(table.bulkPut).toHaveBeenCalledTimes(2);
+    expect(table.bulkDelete).not.toHaveBeenCalled();
+    expect(table.clear).not.toHaveBeenCalled();
   });
 });
