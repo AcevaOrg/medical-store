@@ -6,6 +6,7 @@ import {
   averageCost,
   nearestExpiry,
   pickBatches,
+  planBatchRemoval,
   releaseAllocations,
   remainingAllocations,
   stockBySupplier,
@@ -149,5 +150,23 @@ describe('applyMovesMany', () => {
     expect(start[0].quantityRemaining).toBe(10);
     expect(out.created.map((b) => b.id)).toEqual(['new']);
     expect(out.batches.find((b) => b.id === 'new')?.quantityRemaining).toBe(4);
+  });
+});
+
+describe('planBatchRemoval', () => {
+  const batch = { id: 'b1', supplierId: 's1', unitCost: 12, quantityRemaining: 5 };
+
+  it('plans a negative move from that batch', () => {
+    expect(planBatchRemoval(batch, 3)).toEqual({
+      ok: true,
+      moves: [{ batchId: 'b1', supplierId: 's1', unitCost: 12, delta: -3 }],
+    });
+  });
+
+  it('refuses more than the batch holds, fractions, zero and a missing batch', () => {
+    expect(planBatchRemoval(batch, 6).ok).toBe(false);
+    expect(planBatchRemoval(batch, 1.5).ok).toBe(false);
+    expect(planBatchRemoval(batch, 0).ok).toBe(false);
+    expect(planBatchRemoval(undefined, 1).ok).toBe(false);
   });
 });

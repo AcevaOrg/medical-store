@@ -1,6 +1,9 @@
 import type { Order, OrderItem } from '@/types/pos';
+import { logoToRaster } from '@/lib/escposLogo';
 import {
+  DRAWER_KICK,
   buildReceiptBytes,
+  type ReceiptExtras,
   buildTestPageBytes,
   type PaperColumns,
   type ReceiptStoreSettings,
@@ -10,6 +13,10 @@ export interface ThermalPrinterConfig {
   /** Windows print queue name. Empty means direct printing is off. */
   printerName: string;
   columns: PaperColumns;
+  /** Open the cash drawer (wired to the printer) when a cash bill is printed. */
+  openDrawer: boolean;
+  /** Print the store logo at the top of receipts. */
+  printLogo: boolean;
 }
 
 export interface InstalledPrinter {
@@ -19,7 +26,7 @@ export interface InstalledPrinter {
 
 // Stored on this computer only: each till has its own printer.
 const STORAGE_KEY = 'pos.thermalPrinter';
-const DEFAULT_CONFIG: ThermalPrinterConfig = { printerName: '', columns: 48 };
+const DEFAULT_CONFIG: ThermalPrinterConfig = { printerName: '', columns: 48, openDrawer: false, printLogo: false };
 
 export function getThermalPrinterConfig(): ThermalPrinterConfig {
   try {
@@ -27,7 +34,12 @@ export function getThermalPrinterConfig(): ThermalPrinterConfig {
     if (!raw) return { ...DEFAULT_CONFIG };
     const parsed = JSON.parse(raw);
     const columns = [32, 42, 48].includes(parsed?.columns) ? parsed.columns : DEFAULT_CONFIG.columns;
-    return { printerName: typeof parsed?.printerName === 'string' ? parsed.printerName : '', columns };
+    return {
+      printerName: typeof parsed?.printerName === 'string' ? parsed.printerName : '',
+      columns,
+      openDrawer: parsed?.openDrawer === true,
+      printLogo: parsed?.printLogo === true,
+    };
   } catch {
     return { ...DEFAULT_CONFIG };
   }
@@ -59,7 +71,26 @@ export async function printReceiptDirect(
 ): Promise<void> {
   const config = getThermalPrinterConfig();
   if (!window.posPrinter || !config.printerName) throw new Error('Thermal printer is not set up');
-  await window.posPrinter.print(config.printerName, buildReceiptBytes(order, items, settings, config.columns));
+  const extras: ReceiptExtras = {};
+  if (config.printLogo && settings.logo) {
+    try {
+      extras.logo = await logoToRaster(settings.logo, Math.min(config.columns * 8, 384));
+    } catch (error) {
+      console.warn('Receipt printed without the logo:', error); // a bad logo must never stop a receipt
+    }
+  }
+  // Only for a bill just made: printing an old bill again must not pop the drawer open.
+  const justMade = Date.now() - Date.parse(order.createdAt) < 10 * 60 * 1000;
+  if (config.openDrawer && order.paymentMethod === 'cash' && order.status !== 'refunded' && order.totalAmount > 0 && justMade) {
+    extras.openDrawer = true;
+  }
+  await window.posPrinter.print(config.printerName, buildReceiptBytes(order, items, settings, config.columns, extras));
+}
+
+/** Opens the cash drawer without printing a receipt (for testing the connection). */
+export async function openCashDrawer(config: ThermalPrinterConfig): Promise<void> {
+  if (!window.posPrinter || !config.printerName) throw new Error('Choose a printer first');
+  await window.posPrinter.print(config.printerName, new Uint8Array(DRAWER_KICK));
 }
 
 export async function printTestPage(storeName: string, config: ThermalPrinterConfig): Promise<void> {

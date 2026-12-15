@@ -24,23 +24,30 @@ export function cashOfOrder(order: Pick<Order, 'paymentMethod' | 'status' | 'tot
 /** Timestamps from the database and from this PC are written differently, so compare them as times. */
 const time = (iso: string) => Date.parse(iso);
 
-/** Whether a bill was made by the shift's cashier between its check-in and check-out. */
-export function isOrderInShift(order: Pick<Order, 'cashierId' | 'createdAt'>, shift: CashShift): boolean {
+/**
+ * Whether a bill was made by the shift's cashier, on the shift's till, between its check-in and
+ * check-out. A bill or shift with no till (made before tills existed) matches any till.
+ */
+export function isOrderInShift(order: Pick<Order, 'cashierId' | 'createdAt' | 'tillId'>, shift: CashShift): boolean {
   if (order.cashierId !== shift.userId) return false;
+  if (order.tillId && shift.tillId && order.tillId !== shift.tillId) return false;
   const at = time(order.createdAt);
   return at >= time(shift.openedAt) && (!shift.closedAt || at <= time(shift.closedAt));
 }
 
-/** The user's open shift (the newest one, if two were opened on different PCs while offline). */
-export function findOpenShift(shifts: CashShift[], userId: string | undefined): CashShift | undefined {
+/**
+ * The user's open shift on this till (the newest one, if two were opened while offline). The same
+ * person can have a shift open on another till at the same time; that one is not theirs here.
+ */
+export function findOpenShift(shifts: CashShift[], userId: string | undefined, tillId?: string): CashShift | undefined {
   if (!userId) return undefined;
   return shifts
-    .filter((s) => s.userId === userId && !s.closedAt)
+    .filter((s) => s.userId === userId && !s.closedAt && (!tillId || !s.tillId || s.tillId === tillId))
     .sort((a, b) => time(b.openedAt) - time(a.openedAt))[0];
 }
 
 /** An open shift whose live figures already include this bill (then a change to it needs no cash entry). */
-export function openShiftWithOrder(shifts: CashShift[], order: Pick<Order, 'cashierId' | 'createdAt'>): CashShift | undefined {
+export function openShiftWithOrder(shifts: CashShift[], order: Pick<Order, 'cashierId' | 'createdAt' | 'tillId'>): CashShift | undefined {
   return shifts.find((s) => !s.closedAt && isOrderInShift(order, s));
 }
 

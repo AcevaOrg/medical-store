@@ -10,6 +10,8 @@ import {
   nearestExpiry,
   openingBatchId,
   pickBatches,
+  planBatchRemoval,
+  type RemovalKind,
   releaseAllocations,
   remainingAllocations,
   type ExpiredStockIssue,
@@ -56,7 +58,7 @@ import {
 } from '@/types/pos';
 import { useAuth } from './useAuth';
 import { StoreContext } from './StoreContextValue';
-import { supabase, getCloudWriteActivity } from '@/lib/supabase';
+import { supabase, getCloudWriteActivity, CLOUD_URL } from '@/lib/supabase';
 import {
   fetchCloudSnapshot,
   mapCategory,
@@ -81,6 +83,7 @@ import {
 import { toast } from 'sonner';
 import {
   applyCustomerLedger,
+  creditLimitProblem,
   applySupplierLedger,
   customerPaymentCharges,
   customerTxEffect,
@@ -90,6 +93,7 @@ import {
   isValidAmount,
 } from '@/lib/ledger';
 import { db, loadArrayFromDexie, saveSettingsToDexie, loadSettingsFromDexie } from '@/db/db';
+import { getTill, nextBillNo, catchUpBillSeq } from '@/lib/till';
 import { createTableWriter, dexieRowStore, dexiePutOnlyStore, type TableWriter } from '@/lib/localPersist';
 import {
   applyDelta,
@@ -139,6 +143,7 @@ import {
   type ShiftSlice,
   type SyncSlice,
 } from '@/contexts/storeSlices';
+import type { ImportCustomerRow, ImportProductRow } from '@/lib/csvImport';
 import { activityRow, rs } from '@/lib/activityLog';
 import { describeRefusal, findSuspiciousTables, GUARDED_TABLES, type GuardedTable } from '@/lib/snapshotGuard';
 import { billDiscount, computeEditedOrderTotals, computeSaleTotals, lineDiscount, type SaleTotals } from '@/lib/orderMath';
@@ -154,6 +159,7 @@ import {
   isExchangeOrder,
   type ExchangeNewItem,
   type ExchangeReturn,
+  rememberBillNumbers,
 } from '@/lib/exchange';
 import {
   cashOfOrder,
@@ -250,12 +256,13 @@ export interface StoreContextType {
   customers: Customer[];
   customerTransactions: CustomerTransaction[];
   customerReminders: CustomerReminder[];
-  addCustomer: (customer: Omit<Customer, 'id' | 'createdAt' | 'totalCredit' | 'totalPaid' | 'balance'>) => void;
+  addCustomer: (customer: Omit<Customer, 'id' | 'createdAt' | 'totalCredit' | 'totalPaid' | 'balance'>) => string;
   updateCustomer: (id: string, customer: Partial<Customer>) => void;
   /** Refuses (returns false) while the customer has a balance. */
   deleteCustomer: (id: string) => boolean;
   getCustomerById: (id: string) => Customer | undefined;
   addCustomerPayment: (customerId: string, amount: number, description: string, paymentMethod: 'cash' | 'card') => boolean;
+  addCustomerCredit: (customerId: string, amount: number, description: string) => boolean;
   /** `date` is YYYY-MM-DD; the entry keeps its time of day. Bill entries only allow the description to change. */
   updateCustomerTransaction: (
     id: string,
@@ -429,6 +436,20 @@ export interface StoreContextType {
    * PC (see lib/snapshotGuard). Only for an admin who has confirmed it on screen.
    */
   forceCloudRefresh: () => Promise<void>;
+  /**
+   * Takes units out of one batch: written off (expired, damaged, lost) or sent back to its supplier.
+   * Recorded as a stock movement and in the activity log. Returns false (with a message) if refused.
+   */
+  removeBatchStock: (input: { batchId: string; quantity: number; kind: RemovalKind; reason: string; note?: string }) => boolean;
+  /**
+   * Adds many products from a checked spreadsheet in one go (one state update, a few big uploads),
+   * with their opening stock as batches. Rows are already validated (see lib/csvImport).
+   */
+  importProducts: (rows: ImportProductRow[]) => number;
+  /** Adds many customers (and their opening balances) from a checked spreadsheet in one go. */
+  importCustomers: (rows: ImportCustomerRow[]) => number;
+  /** Gives a product that another PC's SKU blocked a new SKU, then uploads it again. */
+  renameSkuOfFailedProduct: (changeId: string, sku: string) => boolean;
   /** Loads bills (and their lines and history) that may be older than memory holds. */
   ensureBillsLoaded: (ids: string[]) => Promise<void>;
   syncStatus: SyncStatus;
@@ -471,6 +492,8 @@ export interface FailedChange {
   label: string;
   error?: string;
   since: string;
+  /** A new product refused because its SKU is taken (on another PC): offer to rename it. */
+  renameSku?: { productName: string; sku: string };
 }
 
 /** What a queued change was, in plain words (for the list of changes that could not upload). */
@@ -505,6 +528,7 @@ const SYNC_OP_LABELS: Record<string, string> = {
   db_writes: 'Saved changes',
   shift_writes: 'Check-in / check-out',
   stock_movement: 'Stock change',
+  stock_movements: 'Stock changes',
 };
 const describeSyncOp = (type: string) => SYNC_OP_LABELS[type] ?? 'Change';
 
@@ -513,6 +537,8 @@ type PendingSyncOperationType =
   /** A new sale as one database call (see pos_record_sale in MULTI_PC_SETUP.sql). */
   | 'sale'
   | 'customer_add'
+  /** Several stock changes in one queue entry (an import). */
+  | 'stock_movements'
   | 'customer_update'
   | 'customer_delete'
   | 'customer_payment'
@@ -735,6 +761,8 @@ const orderUploadRow = (order: Order) => ({
   transaction_id: order.transactionId ?? null,
   customer_id: order.customerId || null,
   original_order_id: order.originalOrderId ?? null,
+  till_id: order.tillId ?? null,
+  bill_no: order.billNo ?? null,
 });
 
 const customerTransactionRow = (t: CustomerTransaction) => ({
@@ -775,6 +803,8 @@ const cashShiftRow = (s: CashShift) => ({
   id: s.id,
   user_id: s.userId,
   user_name: s.userName,
+  till_id: s.tillId ?? null,
+  till_name: s.tillName ?? null,
   opened_at: s.openedAt,
   opening_cash: s.openingCash,
   opening_note: s.openingNote ?? null,
@@ -797,6 +827,7 @@ const cashMovementRow = (m: CashMovement) => ({
   reason: m.reason,
   order_id: m.orderId ?? null,
   customer_transaction_id: m.customerTransactionId ?? null,
+  till_id: m.tillId ?? null,
   created_by: m.createdBy,
   created_at: m.createdAt,
 });
@@ -992,7 +1023,7 @@ const DELTA_RETRY_MS = 60 * 60000;
 const IDLE_BEFORE_REFRESH_MS = 30000;
 const REFRESH_OVERDUE_FACTOR = 3;
 // The database version this app needs (see MULTI_PC_SETUP.sql); uploads wait until it is there.
-const REQUIRED_SCHEMA_VERSION = 8;
+const REQUIRED_SCHEMA_VERSION = 9;
 // Check-in/check-out shifts need version 4, but it is optional: until the database has it, shifts
 // stay on this PC (and upload once it is there) while everything else uploads as usual.
 const SHIFTS_SCHEMA_VERSION = 4;
@@ -1295,6 +1326,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               phone: c.phone,
               address: c.address,
               nic: c.nic,
+              credit_limit: c.creditLimit ?? null,
               created_at: c.createdAt,
             },
             { onConflict: 'id' }
@@ -1638,6 +1670,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      // An import's opening stock: in order, each applied once by the database (safe to retry).
+      case 'stock_movements': {
+        for (const movement of (op.payload as { movements: StockMovement[] }).movements) await applyStockMovement(movement);
+        return;
+      }
+
       case 'db_writes':
       case 'shift_writes': {
         const payload = op.payload as { writes: DbWrite[] };
@@ -1692,7 +1730,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   );
 
   const processPendingSyncQueue = useCallback((): Promise<SyncResult> => {
-    if (!import.meta.env.VITE_SUPABASE_URL) {
+    if (!CLOUD_URL) {
       return Promise.resolve({ synced: 0, failed: 0, reason: 'unconfigured' });
     }
     if (!user) {
@@ -1816,6 +1854,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // Memory holds recent bills only (older ones were written to the local database before this).
     const { keep: keptOrders } = splitByWindow(snap.orders, historyCutoff(), new Set(current.orders.map((o) => o.id)));
     const keptIds = new Set(keptOrders.map((o) => o.id));
+    rememberBillNumbers(keptOrders);
     setOrders((prev) => mergeRows(prev, keptOrders));
     setOrderItems((prev) => mergeRows(prev, snap.orderItems.filter((i) => keptIds.has(i.orderId))));
     if (snap.settings) {
@@ -1918,7 +1957,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const markerRef = useRef<string | null>(null);
   const markerLoadedRef = useRef(false);
   const deltaFailedAtRef = useRef(0);
-  const markerKey = `cloudMarker:${import.meta.env.VITE_SUPABASE_URL ?? ''}`;
+  const markerKey = `cloudMarker:${CLOUD_URL ?? ''}`;
 
   const loadMarker = useCallback(async () => {
     if (markerLoadedRef.current) return;
@@ -1979,6 +2018,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setCategories((prev) => applyDelta(prev, c.categories, d.categories));
     setUnits((prev) => applyDelta(prev, c.units, d.units));
     setProducts((prev) => applyDelta(prev, c.products, d.products));
+    rememberBillNumbers(keep);
     setOrders((prev) => applyDelta(prev, keep, d.orders, { newestFirst: true, timeOf: byCreated }));
     setOrderItems((prev) =>
       applyDelta(prev, c.orderItems.filter((i) => keptIds.has(i.orderId)), d.orderItems)
@@ -2076,7 +2116,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   /** Brings in changes made on other devices, in the background. Returns true if the cloud copy was applied. */
   const refreshFromCloud = useCallback(async (options?: { force?: boolean }): Promise<boolean> => {
-    if (!import.meta.env.VITE_SUPABASE_URL || !signedInRef.current || cloudLoadInProgressRef.current) return false;
+    if (!CLOUD_URL || !signedInRef.current || cloudLoadInProgressRef.current) return false;
     if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
     const startedAt = Date.now();
     const before = dataRef.current;
@@ -2127,6 +2167,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         break;
       case 'orders': {
         const mapped = isDelete ? null : mapOrder(row);
+        if (mapped) rememberBillNumbers([mapped]);
         if (isDelete) void deleteHistoryRows({ orders: [id] });
         // An old bill memory does not hold goes to the local database only.
         if (mapped && mapped.createdAt < historyCutoff() && !heldOrder(id)) {
@@ -2238,7 +2279,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setLoading(true);
         
         // Check if Supabase is configured
-        if (!import.meta.env.VITE_SUPABASE_URL) {
+        if (!CLOUD_URL) {
           console.warn('Supabase not configured, using local storage fallback');
           await loadFromDexie(true);
           setLoading(false);
@@ -2334,6 +2375,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       writers.orders.prime(history.orders);
       writers.orderItems.prime(history.orderItems);
       writers.orderEditLogs.prime(history.orderEditLogs);
+      // Never hand out a bill number this till already used, even if its saved counter was lost.
+      catchUpBillSeq(history.orders.map((o) => o.billNo));
       setOrders(history.orders);
       setOrderItems(history.orderItems);
       
@@ -2386,7 +2429,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Wi-Fi without internet, where no 'online' event ever fires), otherwise check the cloud for
   // changes made on other devices.
   useEffect(() => {
-    if (!import.meta.env.VITE_SUPABASE_URL || !user) return;
+    if (!CLOUD_URL || !user) return;
     const timer = window.setInterval(() => {
       if (pendingSyncOpsRef.current.some((op) => !isOnHold(op))) {
         void processQueueRef.current();
@@ -2415,7 +2458,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // or two. Changes arriving while this PC still has uploads waiting are held back and applied
   // once those are in, so they can't hide this PC's own newer changes.
   useEffect(() => {
-    if (!import.meta.env.VITE_SUPABASE_URL || !user) return;
+    if (!CLOUD_URL || !user) return;
     let subscribedBefore = false;
     const channel = supabase.channel(`pos-live-${user.id}`);
     // Shift tables only once the database has them, so a missing table can't upset the channel.
@@ -2613,7 +2656,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   };
 
   const saveStockBatches = (added: StockBatch[]) => {
-    if (added.length === 0 || !import.meta.env.VITE_SUPABASE_URL) return;
+    if (added.length === 0 || !CLOUD_URL) return;
     enqueuePendingSync('db_writes', {
       writes: [{ table: 'stock_batches', kind: 'upsert', ignoreDuplicates: true, rows: added.map(stockBatchRow) }],
     });
@@ -2661,7 +2704,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     productsRef.current = apply(productsRef.current);
     setProducts(apply);
 
-    if (!import.meta.env.VITE_SUPABASE_URL) return;
+    if (!CLOUD_URL) return;
     saveStockBatches(created);
     for (const { productId, move, reason } of work) {
       const movement: StockMovement = { id: generateId(), productId, batchId: move.batchId, delta: move.delta, reason, orderId, createdAt };
@@ -2751,7 +2794,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       createdAt: now,
     };
     setSupplierExchanges((prev) => [exchange, ...prev]);
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', {
         writes: [{ table: 'supplier_exchanges', kind: 'upsert', rows: [supplierExchangeRow(exchange)] }],
       });
@@ -2788,7 +2831,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     stockBatchesRef.current = stockBatchesRef.current.filter((b) => !freshIds.has(b.id));
     setStockBatches((prev) => prev.filter((b) => !freshIds.has(b.id)));
     setSupplierExchanges((prev) => prev.filter((e) => e.id !== id));
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', {
         writes: [
           { table: 'stock_batches', kind: 'delete', in: ['id', [...freshIds]] },
@@ -2830,11 +2873,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (product && expiryDate !== product.expiryDate) {
       productsRef.current = productsRef.current.map((p) => (p.id === product.id ? { ...p, expiryDate } : p));
       setProducts((prev) => prev.map((p) => (p.id === product.id ? { ...p, expiryDate } : p)));
-      if (import.meta.env.VITE_SUPABASE_URL) {
+      if (CLOUD_URL) {
         enqueuePendingSync('product_update', { id: product.id, dbUpdates: { expiry_date: expiryDate || null } });
       }
     }
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', {
         writes: [
           {
@@ -2863,7 +2906,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     productsRef.current = [...productsRef.current, newProduct];
     setProducts((prev) => [...prev, newProduct]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('product_add', { newProduct, omitStock: true });
     }
     if (product.stockQuantity > 0) addStockAsBatch(newProduct, product.stockQuantity, 'Opening stock', supplierId);
@@ -2919,7 +2962,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
     }
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (updates.sku) dbUpdates.sku = updates.sku;
       if (updates.name) dbUpdates.name = updates.name;
@@ -2991,7 +3034,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     stockBatchesRef.current = stockBatchesRef.current.filter((b) => !removing.has(b.productId));
     setStockBatches((prev) => prev.filter((b) => !removing.has(b.productId)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('product_delete', { ids });
       enqueuePendingSync('db_writes', { writes: [{ table: 'stock_batches', kind: 'delete', in: ['product_id', ids] }] });
     }
@@ -3020,7 +3063,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     unitsRef.current = [...unitsRef.current, newUnit];
     setUnits((prev) => [...prev, newUnit]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', { writes: [{ table: 'units', kind: 'upsert', rows: newUnit }] });
     }
     return true;
@@ -3046,7 +3089,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     unitsRef.current = unitsRef.current.map((u) => (u.id === id ? next : u));
     setUnits((prev) => prev.map((u) => (u.id === id ? next : u)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', {
         writes: [{ table: 'units', kind: 'update', values: { name: next.name, description: next.description ?? null }, eq: ['id', id] }],
       });
@@ -3075,7 +3118,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     unitsRef.current = unitsRef.current.filter((u) => u.id !== id);
     setUnits((prev) => prev.filter((u) => u.id !== id));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // In this order: the products move first (also any the other PC added), then the unit goes.
       const writes: DbWrite[] = [];
       if (target) writes.push({ table: 'products', kind: 'update', values: { unit_id: target }, eq: ['unit_id', id] });
@@ -3104,7 +3147,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     categoriesRef.current = [...categoriesRef.current, newCategory];
     setCategories((prev) => [...prev, newCategory]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', { writes: [{ table: 'categories', kind: 'upsert', rows: newCategory }] });
     }
     return true;
@@ -3130,7 +3173,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     categoriesRef.current = categoriesRef.current.map((c) => (c.id === id ? next : c));
     setCategories((prev) => prev.map((c) => (c.id === id ? next : c)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', {
         writes: [{ table: 'categories', kind: 'update', values: { name: next.name, description: next.description }, eq: ['id', id] }],
       });
@@ -3158,7 +3201,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     categoriesRef.current = categoriesRef.current.filter((c) => c.id !== id);
     setCategories((prev) => prev.filter((c) => c.id !== id));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const writes: DbWrite[] = [];
       if (target) writes.push({ table: 'products', kind: 'update', values: { category_id: target }, eq: ['category_id', id] });
       writes.push({ table: 'categories', kind: 'delete', eq: ['id', id] });
@@ -3391,7 +3434,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const cashMovementsRef = useRef(cashMovements);
   cashMovementsRef.current = cashMovements;
 
-  const currentShift = findOpenShift(cashShifts, user?.id) ?? null;
+  const currentShift = findOpenShift(cashShifts, user?.id, getTill().id) ?? null;
   const userLabel = () => user?.fullName || user?.email || 'Unknown';
 
   /**
@@ -3418,9 +3461,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         entityId,
         summary,
         details,
+        tillId: getTill().id,
       };
       void db.activityLog.put(entry).catch((error) => console.error('Could not save the activity log entry:', error));
-      if (import.meta.env.VITE_SUPABASE_URL) {
+      if (CLOUD_URL) {
         enqueuePendingSync('db_writes', {
           writes: [{ table: 'activity_log', kind: 'upsert', rows: activityRow(entry), ignoreDuplicates: true }],
         });
@@ -3436,16 +3480,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       list.some((s) => s.id === shift.id) ? list.map((s) => (s.id === shift.id ? shift : s)) : [shift, ...list];
     cashShiftsRef.current = put(cashShiftsRef.current);
     setCashShifts(put);
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('shift_writes', { writes: [{ table: 'cash_shifts', kind: 'upsert', rows: cashShiftRow(shift) }] });
     }
   };
 
   const recordCashMovement = (entry: Omit<CashMovement, 'id' | 'createdAt' | 'createdBy'>): CashMovement => {
-    const movement: CashMovement = { ...entry, id: generateId(), createdAt: new Date().toISOString(), createdBy: userLabel() };
+    const movement: CashMovement = {
+      ...entry,
+      id: generateId(),
+      createdAt: new Date().toISOString(),
+      createdBy: userLabel(),
+      tillId: getTill().id,
+    };
     cashMovementsRef.current = [...cashMovementsRef.current, movement];
     setCashMovements((prev) => [...prev, movement]);
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('shift_writes', { writes: [{ table: 'cash_movements', kind: 'upsert', rows: cashMovementRow(movement) }] });
     }
     return movement;
@@ -3456,7 +3506,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       toast.error('Sign in first');
       return false;
     }
-    if (findOpenShift(cashShiftsRef.current, user.id)) {
+    if (findOpenShift(cashShiftsRef.current, user.id, getTill().id)) {
       toast.error('Your shift is already open.');
       return false;
     }
@@ -3468,6 +3518,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       id: generateId(),
       userId: user.id,
       userName: userLabel(),
+      tillId: getTill().id,
+      tillName: getTill().name,
       openedAt: new Date().toISOString(),
       openingCash: round2(openingCash),
       openingNote: note?.trim() || undefined,
@@ -3477,7 +3529,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   };
 
   const addCashMovement = (type: 'in' | 'out', amount: number, reason: string): boolean => {
-    const shift = findOpenShift(cashShiftsRef.current, user?.id);
+    const shift = findOpenShift(cashShiftsRef.current, user?.id, getTill().id);
     if (!shift) {
       toast.error('Start your shift first.');
       return false;
@@ -3551,7 +3603,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const recordOlderBillCash = (before: Order, after: Order | null, label: string) => {
     const delta = round2((after ? cashOfOrder(after) : 0) - cashOfOrder(before));
     if (Math.abs(delta) < 0.005 || openShiftWithOrder(cashShiftsRef.current, before)) return;
-    const shift = findOpenShift(cashShiftsRef.current, user?.id);
+    const shift = findOpenShift(cashShiftsRef.current, user?.id, getTill().id);
     if (!shift) {
       toast.warning(
         `No shift is open, so the Rs ${Math.abs(delta).toLocaleString('en-PK')} ${delta < 0 ? 'given back' : 'taken'} for this bill is not counted in any cash drawer.`
@@ -3584,7 +3636,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const createOrder = async (options: CreateOrderOptions): Promise<Order> => {
     // Every sale belongs to a shift, so the cash count at check-out includes it.
-    if (!findOpenShift(cashShiftsRef.current, user?.id)) {
+    if (!findOpenShift(cashShiftsRef.current, user?.id, getTill().id)) {
       throw new Error('Check in first: start your shift before making a sale.');
     }
     const {
@@ -3641,11 +3693,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const itemDiscountTotal = sale.itemDiscountTotal;
     const changeGiven = amountTendered ? amountTendered - totalAmount : undefined;
 
+    if (paymentMethod === 'credit' && customerId) {
+      const owing = customersRef.current.find((c) => c.id === customerId);
+      const problem = owing ? creditLimitProblem(owing, totalAmount) : null;
+      if (problem) throw new Error(problem);
+    }
+
     const order: Order = {
       id: generateId(),
       createdAt: new Date().toISOString(),
       cashierId: user?.id || 'unknown',
       cashierName: user?.fullName || 'Unknown',
+      tillId: getTill().id,
+      billNo: nextBillNo(),
       subtotal,
       taxAmount,
       discountAmount: round2(globalDiscountAmt + itemDiscountTotal),
@@ -3671,7 +3731,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // if one ever appeared twice, move line by line so the second pick sees what the first took.)
     const saleMoves: Array<{ productId: string; moves: StockMove[]; reason: string }> = [];
     // What the cloud needs for this sale is gathered here and uploaded as one call (see 'sale').
-    const upload = import.meta.env.VITE_SUPABASE_URL ? { movements: [] as StockMovement[], ledger: [] as CustomerTransaction[] } : null;
+    const upload = CLOUD_URL ? { movements: [] as StockMovement[], ledger: [] as CustomerTransaction[] } : null;
     const lineByLine = new Set(items.map((i) => i.product.id)).size !== items.length;
     const newOrderItems: OrderItem[] = items.map((item, index) => {
       const product = productById(productsRef.current, item.product.id);
@@ -3700,6 +3760,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     moveStockMany(saleMoves, order.id, upload?.movements);
 
     // Optimistic update
+    rememberBillNumbers([order]);
     setOrders((prev) => [order, ...prev]);
     setOrderItems((prev) => [...prev, ...newOrderItems]);
     if (expiredSold.length > 0) {
@@ -3749,7 +3810,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const updateOrder = async (id: string, updates: Partial<Order>) => {
     setOrders((prev) => prev.map((o) => (o.id === id ? { ...o, ...updates } : o)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (updates.paymentMethod !== undefined) dbUpdates.payment_method = updates.paymentMethod;
       if (updates.status !== undefined) dbUpdates.status = updates.status;
@@ -3796,7 +3857,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       previousItems: [...previousItems],
     };
     setOrderEditLogs((prev) => [...prev, log]);
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       editLogsQueuedRef.current.add(log.id);
       enqueuePendingSync('db_writes', { writes: [{ table: 'order_edit_logs', kind: 'upsert', rows: orderEditLogRow(log) }] });
     }
@@ -3814,7 +3875,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       prev.map((c) => (c.id === transaction.customerId ? applyCustomerLedger(c, { added: [transaction] }) : c))
     );
     if (collect) collect.push(transaction);
-    else if (import.meta.env.VITE_SUPABASE_URL) {
+    else if (CLOUD_URL) {
       enqueuePendingSync(transaction.type === 'credit' ? 'customer_credit' : 'customer_payment', { transaction });
     }
   };
@@ -4106,7 +4167,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setOrders((prev) => prev.map((o) => (o.id === id ? updatedOrder : o)));
     recordOlderBillCash(existingOrder, updatedOrder, `Bill #${billNumber(id)} edited`);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // The whole bill is uploaded again (so cleared fields are cleared in the cloud too), then the old lines removed.
       enqueuePendingSync('order_with_items', {
         order: updatedOrder,
@@ -4139,7 +4200,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     newItems: Array<{ productId: string; quantity: number; unitPrice: number; discountAmount: number }>,
     settlement: ExchangeSettlement
   ): Promise<Order> => {
-    if (!findOpenShift(cashShiftsRef.current, user?.id)) {
+    if (!findOpenShift(cashShiftsRef.current, user?.id, getTill().id)) {
       throw new Error('Check in first: start your shift before an exchange or return.');
     }
     const original = orders.find((o) => o.id === originalOrderId);
@@ -4248,6 +4309,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       createdAt: new Date().toISOString(),
       cashierId: user?.id || 'unknown',
       cashierName: user?.fullName || 'Unknown',
+      tillId: getTill().id,
+      billNo: nextBillNo(),
       subtotal: totals.subtotal,
       taxAmount: totals.taxAmount,
       discountAmount: totals.discountAmount,
@@ -4274,9 +4337,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       productId: line.productId && productsRef.current.some((p) => p.id === line.productId) ? line.productId : '',
     }));
 
+    rememberBillNumbers([order]);
     setOrders((prev) => [order, ...prev]);
     setOrderItems((prev) => [...prev, ...exchangeItems]);
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('order_with_items', { order, orderItems: exchangeItems });
     }
 
@@ -4336,7 +4400,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     setSettings((prev) => ({ ...prev, ...updates }));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (updates.storeName !== undefined) dbUpdates.store_name = updates.storeName;
       if (updates.address !== undefined) dbUpdates.address = updates.address;
@@ -4369,9 +4433,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     customersRef.current = [...customersRef.current, newCustomer];
     setCustomers((prev) => [...prev, newCustomer]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('customer_add', { customer: newCustomer });
     }
+    return newCustomer.id;
   };
 
   const updateCustomer = (id: string, updates: Partial<Customer>) => {
@@ -4381,13 +4446,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       prev.map((c) => (c.id === id ? { ...c, ...details } : c))
     );
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (details.name !== undefined) dbUpdates.name = details.name;
       if (details.phone !== undefined) dbUpdates.phone = details.phone;
       if (details.address !== undefined) dbUpdates.address = details.address;
       // A cleared NIC arrives as `nic: undefined` and must be cleared in the cloud too.
       if ('nic' in details) dbUpdates.nic = details.nic?.trim() || null;
+      // A cleared limit arrives as `creditLimit: undefined` and must be cleared in the cloud too.
+      if ('creditLimit' in details) dbUpdates.credit_limit = details.creditLimit && details.creditLimit > 0 ? details.creditLimit : null;
 
       if (Object.keys(dbUpdates).length > 0) enqueuePendingSync('customer_update', { id, dbUpdates });
     }
@@ -4420,7 +4487,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       prev.some((o) => o.customerId === id) ? prev.map((o) => (o.customerId === id ? { ...o, customerId: undefined } : o)) : prev
     );
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('customer_delete', { id });
     }
     return true;
@@ -4463,14 +4530,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setCustomerTransactions((prev) => [...prev, transaction]);
     setCustomers((prev) => prev.map((c) => (c.id === customerId ? applyCustomerLedger(c, { added: [transaction] }) : c)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // The customer's totals follow from the entry in the database.
       enqueuePendingSync('customer_payment', { transaction });
     }
 
     // Udhaar paid in cash goes into the drawer of whoever took it.
     if (paymentMethod === 'cash') {
-      const shift = findOpenShift(cashShiftsRef.current, user?.id);
+      const shift = findOpenShift(cashShiftsRef.current, user?.id, getTill().id);
       if (shift) {
         const name = customers.find((c) => c.id === customerId)?.name || 'customer';
         recordCashMovement({
@@ -4485,6 +4552,43 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         toast.warning('No shift is open, so this cash is not counted in any cash drawer.');
       }
     }
+    return true;
+  };
+
+  /**
+   * A credit (udhaar) entry typed in by hand: an opening balance carried over from the old
+   * register, or goods given outside the till. It is a ledger entry like a credit bill, without a
+   * bill, so the balance, the statement and the database totals all follow it.
+   */
+  const addCustomerCredit = (customerId: string, amount: number, description: string): boolean => {
+    const customer = customersRef.current.find((c) => c.id === customerId);
+    if (!customer) {
+      toast.error('Customer not found');
+      return false;
+    }
+    if (!isValidAmount(amount)) {
+      toast.error('Enter an amount above 0 with at most 2 decimals');
+      return false;
+    }
+    const value = Number(amount.toFixed(2));
+    const text = description.trim() || 'Opening balance';
+    const transaction: CustomerTransaction = {
+      id: generateId(),
+      customerId,
+      type: 'credit',
+      amount: value,
+      description: text,
+      createdAt: new Date().toISOString(),
+    };
+    customerTransactionsRef.current = [...customerTransactionsRef.current, transaction];
+    setCustomerTransactions((prev) => [...prev, transaction]);
+    setCustomers((prev) => prev.map((c) => (c.id === customerId ? applyCustomerLedger(c, { added: [transaction] }) : c)));
+    logActivity('ledger_credit_added', 'customer', customerId, `Added credit of ${rs(value)} to ${customer.name}: ${text}`, {
+      customer: customer.name,
+      amount: value,
+      description: text,
+    });
+    if (CLOUD_URL) enqueuePendingSync('customer_credit', { transaction });
     return true;
   };
 
@@ -4506,7 +4610,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (wasCash === isCash) return;
     // Only cash that really went into a drawer can be taken out again.
     if (wasCash && !cashMovementsRef.current.some((m) => m.customerTransactionId === old.id && m.kind === 'customer_payment' && m.type === 'in')) return;
-    const shift = findOpenShift(cashShiftsRef.current, user?.id);
+    const shift = findOpenShift(cashShiftsRef.current, user?.id, getTill().id);
     const amount = wasCash ? old.amount : next.amount;
     if (!shift) {
       toast.warning(`No shift is open, so the Rs ${amount.toLocaleString('en-PK')} that moved ${wasCash ? 'out of' : 'into'} the drawer is not counted in any cash drawer.`);
@@ -4577,7 +4681,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     );
 
     // The customer's totals follow from the edited entry in the database.
-    if (import.meta.env.VITE_SUPABASE_URL && Object.keys(dbUpdates).length > 0) {
+    if (CLOUD_URL && Object.keys(dbUpdates).length > 0) {
       enqueuePendingSync('customer_transaction_update', { id, dbUpdates });
     }
     return true;
@@ -4602,7 +4706,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       { customerId: old.customerId, amount: old.amount, method: old.paymentMethod ?? null, description: old.description, at: old.createdAt }
     );
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // The customer's totals follow from the removed entry in the database.
       enqueuePendingSync('customer_transaction_delete', { id, customerId: old.customerId });
     }
@@ -4640,7 +4744,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     customerRemindersRef.current = [reminder, ...customerRemindersRef.current];
     setCustomerReminders((prev) => [reminder, ...prev]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('customer_reminder_add', { reminder });
     }
     return true;
@@ -4659,7 +4763,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       prev.map((reminder) => (reminder.id === id ? { ...reminder, ...changes } : reminder))
     );
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (changes.frequency !== undefined) dbUpdates.frequency = changes.frequency;
       if (changes.nextReminderDate !== undefined) dbUpdates.next_reminder_date = changes.nextReminderDate;
@@ -4677,7 +4781,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     customerRemindersRef.current = customerRemindersRef.current.filter((r) => r.id !== id);
     setCustomerReminders((prev) => prev.filter((reminder) => reminder.id !== id));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('customer_reminder_delete', { id });
     }
   };
@@ -4717,7 +4821,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     suppliersRef.current = [newSupplier, ...suppliersRef.current];
     setSuppliers((prev) => [newSupplier, ...prev]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('supplier_add', { supplier: newSupplier });
     }
   };
@@ -4727,7 +4831,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const { id: _id, createdAt: _createdAt, totalPurchased: _purchased, totalPaid: _paid, balance: _balance, ...details } = updates;
     setSuppliers((prev) => prev.map((s) => (s.id === id ? { ...s, ...details } : s)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (details.name !== undefined) dbUpdates.name = details.name;
       if (details.phone !== undefined) dbUpdates.phone = details.phone;
@@ -4761,7 +4865,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSupplierPurchases((prev) => prev.filter((p) => p.supplierId !== id));
     setSupplierPaymentSchedules((prev) => prev.filter((s) => s.supplierId !== id));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('supplier_delete', { id });
     }
     return true;
@@ -4800,7 +4904,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSupplierPurchases((prev) => [newPurchase, ...prev]);
     setSuppliers((prev) => prev.map((s) => (s.id === newPurchase.supplierId ? applySupplierLedger(s, { added: [newPurchase] }) : s)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // The supplier's totals follow from the entry in the database.
       enqueuePendingSync('supplier_purchase_add', { purchase: newPurchase });
     }
@@ -4841,7 +4945,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       { supplierId: old.supplierId, before: { amount: old.amount, description: old.description, date: old.purchaseDate }, after: { amount: next.amount, description: next.description, date: next.purchaseDate } }
     );
     // The supplier's totals follow from the edited entry in the database.
-    if (import.meta.env.VITE_SUPABASE_URL && Object.keys(dbUpdates).length > 0) {
+    if (CLOUD_URL && Object.keys(dbUpdates).length > 0) {
       enqueuePendingSync('supplier_purchase_update', { id, dbUpdates });
     }
     return true;
@@ -4862,7 +4966,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       date: old.purchaseDate,
     });
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // The supplier's totals follow from the removed entry in the database.
       enqueuePendingSync('supplier_purchase_delete', { id, supplierId: old.supplierId });
     }
@@ -5013,7 +5117,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSuppliers((prev) => prev.map((s) => (s.id === supplier.id ? applySupplierLedger(s, { added: ledgerEntries }) : s)));
 
     // Uploaded in the background through the sync queue.
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('supplier_stock_receive_batch', {
         // Only the two things that change on the product; stock arrives as movements.
         productPatches: [...changedProducts.values()].map((p) => ({
@@ -5095,7 +5199,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     supplierPaymentSchedulesRef.current = [newSchedule, ...supplierPaymentSchedulesRef.current];
     setSupplierPaymentSchedules((prev) => [newSchedule, ...prev]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('supplier_schedule_add', { schedule: newSchedule });
     }
     return true;
@@ -5119,7 +5223,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       prev.map((s) => (s.id === id ? { ...s, ...changes } : s))
     );
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (changes.frequency !== undefined) dbUpdates.frequency = changes.frequency;
       if (changes.nextPaymentDate !== undefined) dbUpdates.next_payment_date = changes.nextPaymentDate;
@@ -5138,7 +5242,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     supplierPaymentSchedulesRef.current = supplierPaymentSchedulesRef.current.filter((s) => s.id !== id);
     setSupplierPaymentSchedules((prev) => prev.filter((s) => s.id !== id));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('supplier_schedule_delete', { id });
     }
   };
@@ -5179,7 +5283,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSupplierPurchases((prev) => [paymentEntry, ...prev]);
     setSuppliers((prev) => prev.map((s) => (s.id === supplier.id ? applySupplierLedger(s, { added: [paymentEntry] }) : s)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // The supplier's totals follow from the entry in the database.
       enqueuePendingSync('supplier_payment_add', { purchase: paymentEntry });
     }
@@ -5207,7 +5311,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   };
 
   const manualSync = useCallback(async () => {
-    if (!import.meta.env.VITE_SUPABASE_URL) {
+    if (!CLOUD_URL) {
       toast.error('Supabase is not configured.');
       return;
     }
@@ -5248,6 +5352,221 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (result.synced === 0) toast.success('Everything is up to date.');
   }, [processPendingSyncQueue, user, updateQueue, checkShiftsReady]);
 
+  const removeBatchStock: StoreContextType['removeBatchStock'] = ({ batchId, quantity, kind, reason, note }) => {
+    const batch = stockBatchesRef.current.find((b) => b.id === batchId);
+    const plan = planBatchRemoval(batch, quantity);
+    if (!plan.ok || !batch) {
+      toast.error(plan.error ?? 'That could not be done.');
+      return false;
+    }
+    if (kind === 'writeoff' && reason === 'Other' && !note?.trim()) {
+      toast.error('Write what happened to the stock.');
+      return false;
+    }
+    const product = productsRef.current.find((p) => p.id === batch.productId);
+    const supplier = suppliersRef.current.find((s) => s.id === batch.supplierId);
+    const label = kind === 'writeoff' ? `Write-off (${reason})` : `Returned to ${supplier?.name ?? 'supplier'}`;
+    moveStock(batch.productId, plan.moves, note?.trim() ? `${label}: ${note.trim()}` : label);
+    logActivity(
+      kind === 'writeoff' ? 'stock_written_off' : 'stock_returned',
+      'product',
+      batch.productId,
+      `${product?.name ?? 'Product'}: ${quantity} unit${quantity === 1 ? '' : 's'} ${kind === 'writeoff' ? `written off (${reason})` : `returned to ${supplier?.name ?? 'the supplier'}`}${note?.trim() ? `. ${note.trim()}` : ''}`,
+      {
+        batchId,
+        quantity,
+        reason,
+        note: note?.trim() || null,
+        supplierId: batch.supplierId ?? null,
+        costValue: Math.round(quantity * batch.unitCost * 100) / 100,
+      }
+    );
+    toast.success(kind === 'writeoff' ? 'Stock written off' : 'Return recorded');
+    return true;
+  };
+
+  /** Uploads rows of one table in big chunks instead of one queue entry per row. */
+  const enqueueRowChunks = (table: string, rows: unknown[], ignoreDuplicates = false) => {
+    for (let i = 0; i < rows.length; i += 200) {
+      enqueuePendingSync('db_writes', {
+        writes: [{ table, kind: 'upsert', rows: rows.slice(i, i + 200), ignoreDuplicates }],
+      });
+    }
+  };
+
+  const importProducts: StoreContextType['importProducts'] = (rows) => {
+    if (rows.length === 0) return 0;
+    const taken = new Set(productsRef.current.map((p) => p.sku.trim().toLowerCase()));
+    const fresh = rows.filter((r) => !taken.has(r.sku.trim().toLowerCase()));
+    if (fresh.length === 0) return 0;
+
+    const products: Product[] = fresh.map((r) => ({
+      id: generateId(),
+      sku: r.sku,
+      name: r.name,
+      description: r.description,
+      categoryId: r.categoryId,
+      unitId: r.unitId,
+      costPrice: r.costPrice,
+      sellingPrice: r.sellingPrice,
+      stockQuantity: 0,
+      lowStockThreshold: r.lowStock,
+      expiryDate: r.expiryDate,
+      barcode: r.barcode,
+      barcodeEnabled: !!r.barcode,
+    }));
+    productsRef.current = [...productsRef.current, ...products];
+    setProducts((prev) => [...prev, ...products]);
+
+    if (CLOUD_URL) {
+      // Stock is left out: the opening stock goes up as stock movements below.
+      enqueueRowChunks(
+        'products',
+        products.map((p) => ({
+          id: p.id,
+          sku: p.sku,
+          name: p.name,
+          description: p.description,
+          category_id: p.categoryId,
+          unit_id: p.unitId,
+          cost_price: p.costPrice,
+          selling_price: p.sellingPrice,
+          low_stock_threshold: p.lowStockThreshold,
+          expiry_date: p.expiryDate || null,
+          barcode: p.barcode || null,
+          barcode_enabled: p.barcodeEnabled,
+        }))
+      );
+    }
+
+    // Opening stock: an empty batch per product first, then all the units move in together.
+    const receivedAt = new Date().toISOString();
+    const batches: StockBatch[] = [];
+    const entries: Array<{ productId: string; moves: StockMove[]; reason: string }> = [];
+    products.forEach((p, i) => {
+      const quantity = fresh[i].stock;
+      if (quantity <= 0) return;
+      const batch: StockBatch = {
+        id: openingBatchId(p.id),
+        productId: p.id,
+        unitCost: p.costPrice,
+        quantityReceived: quantity,
+        quantityRemaining: 0,
+        expiryDate: p.expiryDate,
+        receivedAt,
+      };
+      batches.push(batch);
+      entries.push({ productId: p.id, moves: [{ batchId: batch.id, unitCost: batch.unitCost, delta: quantity }], reason: 'Opening stock (import)' });
+    });
+    if (batches.length > 0) {
+      stockBatchesRef.current = [...stockBatchesRef.current, ...batches];
+      setStockBatches((prev) => [...prev, ...batches]);
+      saveStockBatches(batches);
+      const collected: StockMovement[] = [];
+      moveStockMany(entries, undefined, collected);
+      for (let i = 0; i < collected.length; i += 200) {
+        enqueuePendingSync('stock_movements', { movements: collected.slice(i, i + 200) });
+      }
+    }
+    logActivity('products_imported', 'product', undefined, `Imported ${products.length} product${products.length === 1 ? '' : 's'} from a file`, {
+      count: products.length,
+      withOpeningStock: batches.length,
+    });
+    return products.length;
+  };
+
+  const importCustomers: StoreContextType['importCustomers'] = (rows) => {
+    if (rows.length === 0) return 0;
+    const now = new Date().toISOString();
+    const created: Customer[] = [];
+    const ledger: CustomerTransaction[] = [];
+    for (const r of rows) {
+      let customer: Customer = {
+        id: generateId(),
+        name: r.name,
+        phone: r.phone,
+        address: r.address,
+        nic: r.nic,
+        creditLimit: r.creditLimit,
+        createdAt: now,
+        totalCredit: 0,
+        totalPaid: 0,
+        balance: 0,
+      };
+      if (r.openingBalance) {
+        const entry: CustomerTransaction = {
+          id: generateId(),
+          customerId: customer.id,
+          type: 'credit',
+          amount: r.openingBalance,
+          description: 'Opening balance',
+          createdAt: now,
+        };
+        ledger.push(entry);
+        customer = applyCustomerLedger(customer, { added: [entry] });
+      }
+      created.push(customer);
+    }
+    customersRef.current = [...customersRef.current, ...created];
+    setCustomers((prev) => [...prev, ...created]);
+    if (ledger.length > 0) {
+      customerTransactionsRef.current = [...customerTransactionsRef.current, ...ledger];
+      setCustomerTransactions((prev) => [...prev, ...ledger]);
+    }
+
+    if (CLOUD_URL) {
+      enqueueRowChunks(
+        'customers',
+        created.map((c) => ({
+          id: c.id,
+          name: c.name,
+          phone: c.phone,
+          address: c.address,
+          nic: c.nic ?? null,
+          credit_limit: c.creditLimit ?? null,
+          created_at: c.createdAt,
+        }))
+      );
+      // The customer's totals follow from these entries in the database.
+      enqueueRowChunks('customer_transactions', ledger.map(customerTransactionRow));
+    }
+    logActivity('customers_imported', 'customer', undefined, `Imported ${created.length} customer${created.length === 1 ? '' : 's'} from a file`, {
+      count: created.length,
+      openingBalances: ledger.length,
+      openingBalanceTotal: Math.round(ledger.reduce((s, t) => s + t.amount, 0) * 100) / 100,
+    });
+    return created.length;
+  };
+
+  const renameSkuOfFailedProduct = (changeId: string, sku: string): boolean => {
+    const clean = sku.trim();
+    if (!clean) {
+      toast.error('Enter a SKU.');
+      return false;
+    }
+    const op = pendingSyncOpsRef.current.find((o) => o.id === changeId && o.type === 'product_add');
+    const product = (op?.payload as { newProduct?: Product } | undefined)?.newProduct;
+    if (!op || !product) {
+      toast.error('That change is no longer waiting.');
+      return false;
+    }
+    if (productsRef.current.some((p) => p.id !== product.id && p.sku.toLowerCase() === clean.toLowerCase())) {
+      toast.error('This PC already has a product with that SKU. Choose another.');
+      return false;
+    }
+    productsRef.current = productsRef.current.map((p) => (p.id === product.id ? { ...p, sku: clean } : p));
+    setProducts((prev) => prev.map((p) => (p.id === product.id ? { ...p, sku: clean } : p)));
+    updateQueue((ops) =>
+      ops.map((o) =>
+        o.id === changeId
+          ? { ...o, payload: { ...(o.payload as object), newProduct: { ...product, sku: clean } }, parked: false, retryCount: 0, lastError: undefined }
+          : o
+      )
+    );
+    scheduleSync(0);
+    return true;
+  };
+
   const forceCloudRefresh = useCallback(async () => {
     if (!user) return;
     await processPendingSyncQueue();
@@ -5280,7 +5599,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     live: isLive,
     failedChanges: pendingSyncOps
       .filter((op) => op.parked)
-      .map((op) => ({ id: op.id, label: describeSyncOp(op.type), error: op.lastError, since: op.createdAt })),
+      .map((op): FailedChange => {
+        const clash =
+          op.type === 'product_add' && /products_sku_unique|duplicate key.*sku/i.test(op.lastError ?? '')
+            ? (op.payload as { newProduct?: Product }).newProduct
+            : undefined;
+        return {
+          id: op.id,
+          label: describeSyncOp(op.type),
+          error: op.lastError,
+          since: op.createdAt,
+          renameSku: clash ? { productName: clash.name, sku: clash.sku } : undefined,
+        };
+      }),
     cloudCopyRefused,
   };
 
@@ -5308,6 +5639,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         deleteCustomer,
         getCustomerById,
         addCustomerPayment,
+        addCustomerCredit,
         updateCustomerTransaction,
         deleteCustomerTransaction,
         getCustomerTransactions,
@@ -5386,6 +5718,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         manualSync,
         forceCloudRefresh,
         ensureBillsLoaded,
+        renameSkuOfFailedProduct,
+        removeBatchStock,
+        importProducts,
+        importCustomers,
         syncStatus,
   };
 

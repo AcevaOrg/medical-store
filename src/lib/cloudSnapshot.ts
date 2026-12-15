@@ -144,6 +144,8 @@ export const mapOrder = (o: any): Order => ({
   billDiscountType: o.bill_discount_type ?? undefined,
   billDiscountValue: o.bill_discount_value ?? undefined,
   originalOrderId: o.original_order_id ?? undefined,
+  tillId: o.till_id ?? undefined,
+  billNo: o.bill_no ?? undefined,
 });
 
 export const mapOrderItem = (i: any): OrderItem => ({
@@ -217,6 +219,7 @@ export const mapCustomer = (c: any): Customer => ({
   totalCredit: c.total_credit,
   totalPaid: c.total_paid,
   balance: c.balance,
+  creditLimit: c.credit_limit == null ? undefined : Number(c.credit_limit),
 });
 
 export const mapCustomerTransaction = (t: any): CustomerTransaction => ({
@@ -285,6 +288,8 @@ export const mapCashShift = (s: any): CashShift => ({
   id: s.id,
   userId: s.user_id,
   userName: s.user_name ?? '',
+  tillId: s.till_id ?? undefined,
+  tillName: s.till_name ?? undefined,
   openedAt: s.opened_at,
   openingCash: Number(s.opening_cash ?? 0),
   openingNote: s.opening_note ?? undefined,
@@ -307,6 +312,7 @@ export const mapCashMovement = (m: any): CashMovement => ({
   reason: m.reason ?? '',
   orderId: m.order_id ?? undefined,
   customerTransactionId: m.customer_transaction_id ?? undefined,
+  tillId: m.till_id ?? undefined,
   createdBy: m.created_by ?? '',
   createdAt: m.created_at,
 });

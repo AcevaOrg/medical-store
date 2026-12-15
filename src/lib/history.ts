@@ -1,4 +1,5 @@
 import { db } from '@/db/db';
+import { rememberBillNumbers } from '@/lib/exchange';
 import type { Order, OrderEditLog, OrderItem } from '@/types/pos';
 
 /*
@@ -22,6 +23,12 @@ export interface HistoryBundle {
 }
 
 export const emptyBundle = (): HistoryBundle => ({ orders: [], orderItems: [], orderEditLogs: [] });
+
+/** Remembers these bills' running numbers (so every screen formats them the same) and returns them. */
+const noted = (orders: Order[]): Order[] => {
+  rememberBillNumbers(orders);
+  return orders;
+};
 
 const newestFirst = (a: Order, b: Order) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0);
 
@@ -78,7 +85,7 @@ async function linkedBills(orders: Order[], alsoExchangesOf: string[] = []): Pro
 /** What memory holds at start: recent bills, bills linked to them, and their lines and history. */
 export async function loadRecentHistory(cutoff = historyCutoff()): Promise<HistoryBundle> {
   const recent = await db.orders.where('createdAt').aboveOrEqual(cutoff).toArray();
-  const orders = [...recent, ...(await linkedBills(recent))].sort(newestFirst);
+  const orders = noted([...recent, ...(await linkedBills(recent))].sort(newestFirst));
   return { orders, ...(await itemsAndLogs(orders.map((o) => o.id))) };
 }
 
@@ -88,7 +95,7 @@ export async function loadRecentHistory(cutoff = historyCutoff()): Promise<Histo
  */
 export async function loadBillBundle(ids: string[]): Promise<HistoryBundle> {
   const roots = (await db.orders.bulkGet(ids)).filter((o): o is Order => !!o);
-  const orders = [...roots, ...(await linkedBills(roots, roots.map((o) => o.id)))].sort(newestFirst);
+  const orders = noted([...roots, ...(await linkedBills(roots, roots.map((o) => o.id)))].sort(newestFirst));
   return { orders, ...(await itemsAndLogs(orders.map((o) => o.id))) };
 }
 
@@ -114,7 +121,7 @@ export async function loadHistoryRange(from: string | null, to: string | null): 
     const missing = [...new Set(logs.map((l) => l.orderId))].filter((id) => !byId.has(id));
     if (missing.length > 0) for (const o of await db.orders.bulkGet(missing)) if (o) byId.set(o.id, o);
   }
-  const orders = [...byId.values()].sort(newestFirst);
+  const orders = noted([...byId.values()].sort(newestFirst));
   return { orders, ...(await itemsAndLogs(orders.map((o) => o.id))) };
 }
 
@@ -122,7 +129,7 @@ export async function loadHistoryRange(from: string | null, to: string | null): 
 export async function loadProductSales(productId: string): Promise<Pick<HistoryBundle, 'orders' | 'orderItems'>> {
   const orderItems = await db.orderItems.where('productId').equals(productId).toArray();
   const ids = [...new Set(orderItems.map((i) => i.orderId))];
-  const orders = (await db.orders.bulkGet(ids)).filter((o): o is Order => !!o).sort(newestFirst);
+  const orders = noted((await db.orders.bulkGet(ids)).filter((o): o is Order => !!o).sort(newestFirst));
   return { orders, orderItems };
 }
 
@@ -165,13 +172,14 @@ export async function searchOrders(
       const total = Math.abs(order.totalAmount);
       const hit =
         order.id.slice(-8).toLowerCase().includes(q) ||
+        (order.billNo || '').toLowerCase().includes(q) ||
         (order.clientName || '').toLowerCase().includes(q) ||
         (order.clientPhone || '').toLowerCase().includes(q) ||
         (!!order.customerId && (customerNames.get(order.customerId) || '').includes(q)) ||
         (isAmount && (String(Math.round(total)) === amountQuery || total.toFixed(2).startsWith(amountQuery)));
       if (hit) matches.push(order);
     });
-  return matches;
+  return noted(matches);
 }
 
 /** Writes bills' rows straight to the local database (changes from the cloud for any age of bill). */

@@ -12,6 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ReportTable, StatCard } from '@/components/reports/ReportTable';
 import { ShiftsReport } from '@/components/reports/ShiftsReport';
+import { CashMovementsTab, DaySummaryTab, ExpiryByBatchTab, PurchasesByItemTab } from '@/components/reports/MoreReports';
 import { formatCell, formatMoney as money, type ReportColumn } from '@/lib/reportExport';
 import { parseLocalDate, toLocalISODate, todayLocal } from '@/lib/dates';
 import {
@@ -171,6 +172,10 @@ export default function Reports() {
             <TabsTrigger value="suppliers">Supplier Payables</TabsTrigger>
             <TabsTrigger value="supplier-ledger">Supplier Ledger</TabsTrigger>
             <TabsTrigger value="stock">Stock</TabsTrigger>
+            <TabsTrigger value="expiry">Expiry by Batch</TabsTrigger>
+            <TabsTrigger value="day-summary">Day Summary</TabsTrigger>
+            <TabsTrigger value="cash-moves">Cash In/Out</TabsTrigger>
+            <TabsTrigger value="purchases">Purchases</TabsTrigger>
             {isAdmin && <TabsTrigger value="activity">Activity</TabsTrigger>}
           </TabsList>
 
@@ -237,6 +242,22 @@ export default function Reports() {
 
           <TabsContent value="stock">
             <StockTab asOf={asOfToday} data={{ products, categories, suppliers, stockBatches }} />
+          </TabsContent>
+
+          <TabsContent value="expiry">
+            <ExpiryByBatchTab asOf={asOfToday} />
+          </TabsContent>
+
+          <TabsContent value="day-summary">
+            <DaySummaryTab range={range} period={period} />
+          </TabsContent>
+
+          <TabsContent value="cash-moves">
+            <CashMovementsTab range={range} period={period} />
+          </TabsContent>
+
+          <TabsContent value="purchases">
+            <PurchasesByItemTab range={range} period={period} />
           </TabsContent>
 
           {isAdmin && (

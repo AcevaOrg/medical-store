@@ -52,15 +52,26 @@ Delete those logins under **Authentication > Users**, or give them a role.
 
 ```bash
 npm install
-cp .env.example .env   # then fill in the Project URL and anon key (Project Settings > API)
 npm run dist
 ```
+
+One installer serves every client. On its first start the app asks for a **store code**; make one
+per client with the project URL and its **public** anon key (never the service-role key):
+
+```bash
+node scripts/make-store-code.cjs https://<project>.supabase.co <anon-key>
+```
+
+Paste the printed `MSP1-...` code into the app once on each PC. It only says which database to use;
+staff still sign in with their own accounts. (A PC that holds no shop data yet can change the code
+from the login screen; one with data cannot, so its data is never sent to a different store.)
+Alternatively, fill in `.env` (`cp .env.example .env`) and the address is built into the installer.
 
 The installer and a portable version are written to `release/`:
 `Medical Store POS-Setup-<version>.exe` and `Medical Store POS-Portable-<version>.exe`.
 
-The build stops if `.env` is not filled in, because an app built without it runs in demo mode with
-well-known logins.
+Demo mode (with well-known logins) exists only in development builds; an installer without a store
+code or a built-in address asks for a store code and cannot start in demo mode.
 
 ### 5. On the store's PC
 
@@ -84,6 +95,13 @@ Version 8 adds two things, both optional for PCs that have not updated yet:
   for over 45 days, or just restored a backup downloads everything once. Now and then you can
   run `delete from public.deleted_rows where deleted_at < now() - interval '90 days';`.
 
+Version 9 adds tills and credit limits (run the SQL after every PC has the new app):
+
+- **Tills.** Each PC has its own id and bill code (**Settings > This till**). Bills, shifts, cash
+  entries and the activity log carry it, so two tills can run under one login and a shift only
+  collects its own till's bills. Bills get running numbers per till (`T1-000123`).
+- **Credit limit** per customer (`customers.credit_limit`), checked when a bill is put on credit.
+
 Each PC keeps the last 90 days of bills in memory and the rest in its local database (reports,
 Manage Bills search and per-product screens read older bills from there). Nothing is dropped from the
 local database when bills leave memory.
@@ -104,7 +122,7 @@ backup back on that PC after a typed confirmation.
 - [ ] The admin password is not the one used during setup.
 - [ ] Backups work: **Settings > Backups > Back up now** creates a file in *Documents > Medical Store POS Backups*; show the owner how to copy that folder to a USB drive.
 - [ ] After running `MULTI_PC_SETUP.sql`, no notice says the SKU index was skipped (if it did, rename the duplicate SKUs and run section 12 again).
-- [ ] The installer was built from a `.env` pointing at the client's project, not a test project.
+- [ ] The store code on every PC is the one made for this client's project, not a test project. Name each PC under **Settings > This till** and give each a different bill code (T1, T2, ...).
 
 ## Development
 
@@ -114,7 +132,7 @@ npm run electron:dev   # desktop window on top of the dev server
 npm run lint
 ```
 
-Without `.env` the app runs in demo mode with data kept on this PC only
-(`admin@pos.com` / `password`). Never hand a build like that to a customer.
+Without `.env` (and no saved store code) the dev server runs in demo mode with data kept on this PC
+only (`admin@pos.com` / `password`). A built app never does.
 
 `npm run icons` regenerates `build/icon.png` and `build/icon.ico` from `build/icon.svg`.

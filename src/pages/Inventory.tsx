@@ -51,7 +51,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Plus, Trash2, Search, ArrowUpDown, Package, FolderOpen, Edit, X, RefreshCw } from 'lucide-react';
+import { Plus, Trash2, Search, ArrowUpDown, Package, FolderOpen, Edit, X, RefreshCw, Upload } from 'lucide-react';
 import { ProductForm } from '@/components/inventory/ProductForm';
 import { QuickAddModal } from '@/components/inventory/QuickAddModal';
 import { ExpiryExchangeModal } from '@/components/inventory/ExpiryExchangeModal';
@@ -65,6 +65,7 @@ import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { parseLocalDate, todayLocal } from '@/lib/dates';
 import { formatPKR } from '@/lib/format';
+import { ImportDialog } from '@/components/ImportDialog';
 
 export default function Inventory() {
   const { products, units, categories, suppliers, stockBatches, cart, heldCarts, deleteProducts, addCategory, updateCategory, deleteCategory } =
@@ -74,6 +75,7 @@ export default function Inventory() {
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
+  const [isImportOpen, setIsImportOpen] = useState(false);
   const [isReceiveSupplierStockOpen, setIsReceiveSupplierStockOpen] = useState(false);
   const [isExpiryExchangeOpen, setIsExpiryExchangeOpen] = useState(false);
   const nearExpiryCount = useMemo(() => countNearExpiry(stockBatches, NEAR_EXPIRY_MONTHS, todayLocal()), [stockBatches]);
@@ -497,6 +499,10 @@ export default function Inventory() {
             <Package className="w-4 h-4 mr-2" />
             Quick Add Stock
           </Button>
+          <Button variant="outline" onClick={() => setIsImportOpen(true)}>
+            <Upload className="w-4 h-4 mr-2" />
+            Import from file
+          </Button>
           <Button
             variant="outline"
             onClick={() => {
@@ -683,6 +689,7 @@ export default function Inventory() {
 
       {/* Quick Add Stock Modal */}
       <QuickAddModal open={isQuickAddOpen} onOpenChange={setIsQuickAddOpen} />
+      <ImportDialog kind="products" open={isImportOpen} onOpenChange={setIsImportOpen} />
 
       {/* Receive Stock from Supplier Modal */}
       <ExpiryExchangeModal open={isExpiryExchangeOpen} onOpenChange={setIsExpiryExchangeOpen} />

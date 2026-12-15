@@ -13,7 +13,7 @@
 --
 -- Version 5 adds supplier batches (section 7), version 6 expiry exchanges (section 8), version 7
 -- locks every table to staff (section 0), version 8 adds one-call sales (section 13) and changes-only
--- syncing (section 14). This app needs version 8: until this file has been run,
+-- syncing (section 14), version 9 tills (section 15). This app needs version 9: until this file has been run,
 -- changes are kept on the PC and upload afterwards. Install the new app on every PC FIRST, then run it.
 
 -- ---------------------------------------------------------------------------
@@ -556,13 +556,13 @@ begin
     id, created_at, cashier_id, cashier_name, subtotal, tax_amount, discount_amount, total_amount,
     card_fee_amount, card_fee_rate, rounding_amount, bill_discount_type, bill_discount_value,
     payment_method, status, amount_tendered, change_given, client_name, client_phone,
-    transfer_type, transaction_id, customer_id, original_order_id
+    transfer_type, transaction_id, customer_id, original_order_id, till_id, bill_no
   )
   select r.id, r.created_at, r.cashier_id, r.cashier_name, r.subtotal, r.tax_amount, r.discount_amount,
          r.total_amount, coalesce(r.card_fee_amount, 0), coalesce(r.card_fee_rate, 0),
          coalesce(r.rounding_amount, 0), r.bill_discount_type, r.bill_discount_value,
          r.payment_method, r.status, r.amount_tendered, r.change_given, r.client_name, r.client_phone,
-         r.transfer_type, r.transaction_id, r.customer_id, r.original_order_id
+         r.transfer_type, r.transaction_id, r.customer_id, r.original_order_id, r.till_id, r.bill_no
   from jsonb_populate_record(null::public.orders, o) r
   on conflict (id) do nothing;
 
@@ -691,15 +691,31 @@ $$;
 --   delete from public.deleted_rows where deleted_at < now() - interval '90 days';
 
 -- ---------------------------------------------------------------------------
+-- 15. Tills (version 9)
+-- ============================================================
+-- Each PC (till) has its own id, saved on its bills, shifts, cash entries and activity log lines, so
+-- two tills can run at once under one login, and a shift only collects its own till's bills.
+-- Older rows have no till and keep working.
+alter table public.orders add column if not exists till_id text;
+alter table public.orders add column if not exists bill_no text;
+alter table public.cash_shifts add column if not exists till_id text;
+alter table public.cash_shifts add column if not exists till_name text;
+alter table public.cash_movements add column if not exists till_id text;
+alter table public.activity_log add column if not exists till_id text;
+-- Optional limit on how much udhaar one customer may owe (null = no limit).
+alter table public.customers add column if not exists credit_limit numeric;
+
+-- ---------------------------------------------------------------------------
 -- 9. Tells the app which features this database is ready for
 -- ---------------------------------------------------------------------------
 -- 2 = several PCs (sections 1-4), 3 = returns/exchanges and bill history (section 5),
 -- 4 = check-in/check-out shifts (section 6), 5 = supplier batches (section 7),
--- 6 = expiry exchanges (section 8), 7 = staff-only access (section 0).
+-- 6 = expiry exchanges (section 8), 7 = staff-only access (section 0), 8 = one-call sales and
+-- changes-only syncing (sections 13-14), 9 = tills (section 15).
 create or replace function public.pos_schema_version()
 returns integer
 language sql
 stable
-as $$ select 8 $$;
+as $$ select 9 $$;
 
 notify pgrst, 'reload schema';

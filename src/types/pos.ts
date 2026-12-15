@@ -105,6 +105,7 @@ export interface Customer {
   totalCredit: number; // Total credit given
   totalPaid: number; // Total amount paid back
   balance: number; // Outstanding balance (credit - paid)
+  creditLimit?: number; // Most this customer may owe; empty = no limit
 }
 
 export interface CustomerTransaction {
@@ -202,6 +203,10 @@ export interface Order {
    * -0.5 and 0.5). Missing on bills made before totals were rounded.
    */
   roundingAmount?: number;
+  /** The till (PC) that made the bill. Missing on bills made before tills existed. */
+  tillId?: string;
+  /** Running number given at the till, e.g. "T1-000123". Missing on older bills (they show the end of their id). */
+  billNo?: string;
   /** How the cart-wide discount was entered, so a percentage still applies when the bill is edited. */
   billDiscountType?: 'fixed' | 'percentage';
   billDiscountValue?: number;
@@ -302,6 +307,9 @@ export interface CashShift {
   id: string;
   userId: string;
   userName: string;
+  /** The till (PC) the shift was opened on. Missing on older shifts. */
+  tillId?: string;
+  tillName?: string;
   openedAt: string;
   /** Cash in the drawer at check-in. */
   openingCash: number;
@@ -334,6 +342,8 @@ export interface CashMovement {
   orderId?: string;
   /** For customer_payment: the ledger entry, so an edited or deleted payment counts as it is now. */
   customerTransactionId?: string;
+  /** The till (PC) that made the entry. Missing on older entries. */
+  tillId?: string;
   createdBy: string;
   createdAt: string;
 }
@@ -350,14 +360,19 @@ export type ActivityAction =
   | 'expired_stock_sold'
   | 'customer_deleted'
   | 'ledger_edited'
+  | 'ledger_credit_added'
   | 'ledger_deleted'
   | 'supplier_deleted'
   | 'purchase_edited'
   | 'purchase_deleted'
   | 'products_deleted'
+  | 'products_imported'
+  | 'customers_imported'
   | 'price_changed'
   | 'stock_adjusted'
   | 'batch_edited'
+  | 'stock_written_off'
+  | 'stock_returned'
   | 'settings_changed';
 
 export interface ActivityEntry {
@@ -375,6 +390,8 @@ export interface ActivityEntry {
   summary: string;
   /** The values before/after, for anyone who needs the detail. */
   details?: Record<string, unknown>;
+  /** The till (PC) it happened on. */
+  tillId?: string;
 }
 
 export interface OrderEditLog {

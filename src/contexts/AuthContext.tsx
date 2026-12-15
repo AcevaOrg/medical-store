@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, ReactNode, useCallback } from 'react';
 import { User, UserRole, UserCredentials } from '@/types/pos';
 import { createClient, type User as SupabaseAuthUser } from '@supabase/supabase-js';
-import { supabase } from '@/lib/supabase';
+import { supabase, CLOUD_URL, CLOUD_ANON_KEY } from '@/lib/supabase';
 import { toast } from 'sonner';
 import { AuthContext } from './AuthContextValue';
 
@@ -58,9 +58,9 @@ async function callManageUsers(body: Record<string, unknown>): Promise<{ ok: boo
 
 // ============================================================
 // Local / Demo Mode
-// Activated automatically when VITE_SUPABASE_URL is not set.
+// Only ever reached in development: a packaged app asks for a store code (see main.tsx) instead.
 // ============================================================
-const IS_LOCAL_MODE = !import.meta.env.VITE_SUPABASE_URL;
+const IS_LOCAL_MODE = !CLOUD_URL;
 
 const DEFAULT_LOCAL_USERS: UserCredentials[] = [
   { email: 'admin@pos.com', password: 'password', fullName: 'Admin User', role: 'admin' },
@@ -645,7 +645,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     if (newCredentials.password) {
       // Check the current password with a separate client, so this session is left untouched.
-      const checker = createClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_ANON_KEY, {
+      const checker = createClient(CLOUD_URL as string, CLOUD_ANON_KEY as string, {
         auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
       });
       const { error: checkError } = await checker.auth.signInWithPassword({ email: oldEmail, password: currentPassword || '' });

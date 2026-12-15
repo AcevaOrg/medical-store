@@ -11,8 +11,23 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
  */
 export const isExchangeOrder = (order: Pick<Order, 'originalOrderId'>) => !!order.originalOrderId;
 
-/** Bill number as staff see it on screen and on receipts: the last 8 characters of the id. */
-export const billNumber = (id: string) => id.slice(-8).toUpperCase();
+/**
+ * Running numbers of bills (e.g. "T1-000123"), by bill id. Filled by the store whenever bills come
+ * into memory, so every screen and receipt that formats a bill number shows the same one, without
+ * each having to look the bill up.
+ */
+const billNumbers = new Map<string, string>();
+
+/** Remembers the running numbers of these bills. Cheap: bills without one are skipped. */
+export function rememberBillNumbers(orders: ReadonlyArray<{ id: string; billNo?: string }>): void {
+  for (const o of orders) if (o.billNo) billNumbers.set(o.id, o.billNo);
+}
+
+/**
+ * Bill number as staff see it on screen and on receipts: the running number given at the till
+ * ("T1-000123"), or for bills made before that, the last 8 characters of the id.
+ */
+export const billNumber = (id: string) => billNumbers.get(id) ?? id.slice(-8).toUpperCase();
 
 /** Exchanges/returns made against a bill that have not been cancelled, oldest first. */
 export function getActiveExchanges(originalOrderId: string, orders: Order[]): Order[] {

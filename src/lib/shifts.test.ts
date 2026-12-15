@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { summarizeShift } from './shifts';
+import { findOpenShift, isOrderInShift, summarizeShift } from './shifts';
 import type { CashMovement, CashShift, Order } from '@/types/pos';
 
 const shift: CashShift = {
@@ -117,5 +117,34 @@ describe('summarizeShift', () => {
     expect(s.cashIn).toBe(100);
     expect(s.cashOut).toBe(40);
     expect(s.expectedCash).toBe(1000 - 75 + 100 - 40);
+  });
+});
+
+describe('tills', () => {
+  const shift = (over: Partial<CashShift>): CashShift => ({
+    id: 's1',
+    userId: 'u1',
+    userName: 'A',
+    openedAt: '2026-05-01T08:00:00.000Z',
+    openingCash: 0,
+    ...over,
+  });
+
+  it('finds the open shift of this till only', () => {
+    const shifts = [shift({ id: 'a', tillId: 'till-A' }), shift({ id: 'b', tillId: 'till-B' })];
+    expect(findOpenShift(shifts, 'u1', 'till-A')?.id).toBe('a');
+    expect(findOpenShift(shifts, 'u1', 'till-C')).toBeUndefined();
+  });
+
+  it('lets a shift or bill from before tills match any till', () => {
+    expect(findOpenShift([shift({ id: 'old' })], 'u1', 'till-A')?.id).toBe('old');
+    const order = { cashierId: 'u1', createdAt: '2026-05-01T09:00:00.000Z' };
+    expect(isOrderInShift(order, shift({ tillId: 'till-A' }))).toBe(true);
+  });
+
+  it('keeps a bill out of another till\'s shift of the same cashier', () => {
+    const order = { cashierId: 'u1', createdAt: '2026-05-01T09:00:00.000Z', tillId: 'till-B' };
+    expect(isOrderInShift(order, shift({ tillId: 'till-A' }))).toBe(false);
+    expect(isOrderInShift(order, shift({ tillId: 'till-B' }))).toBe(true);
   });
 });

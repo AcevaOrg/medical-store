@@ -11,7 +11,20 @@ export interface ReceiptStoreSettings {
   address: string;
   phone: string;
   receiptFooterMessage: string;
+  /** The store logo (data URL), printed on the receipt when this PC is set to. */
+  logo?: string;
 }
+
+/** Extras for one receipt that depend on this PC's printer settings. */
+export interface ReceiptExtras {
+  /** Print bytes of the logo (see lib/escposLogo). */
+  logo?: Uint8Array;
+  /** Open the cash drawer connected to the printer. */
+  openDrawer?: boolean;
+}
+
+/** ESC p: pulse the drawer connector (pin 2, 50 ms on, 500 ms off). */
+export const DRAWER_KICK = [0x1b, 0x70, 0x00, 0x19, 0xfa];
 
 const ESC = 0x1b;
 const GS = 0x1d;
@@ -159,13 +172,16 @@ export function buildReceiptBytes(
   order: Order,
   items: OrderItem[],
   settings: ReceiptStoreSettings,
-  cols: PaperColumns = 48
+  cols: PaperColumns = 48,
+  extras: ReceiptExtras = {}
 ): Uint8Array {
   const b = new EscPosBuilder(cols);
   const breakdown = getOrderBreakdown(order, items);
   const created = new Date(order.createdAt);
 
   b.init();
+  if (extras.openDrawer) b.raw(...DRAWER_KICK);
+  if (extras.logo) b.align('center').raw(...extras.logo).line();
 
   // Header
   b.align('center').bold(true);
@@ -181,7 +197,7 @@ export function buildReceiptBytes(
     b.bold(true).line('EXCHANGE / RETURN').line(`#${billNumber(order.id)}`).bold(false);
     b.line(`Against bill #${billNumber(order.originalOrderId || '')}`);
   } else {
-    b.bold(true).line('INVOICE').line(`#${order.id.slice(-8).toUpperCase()}`).bold(false);
+    b.bold(true).line('INVOICE').line(`#${billNumber(order.id)}`).bold(false);
   }
   b.align('left').rule('-');
 

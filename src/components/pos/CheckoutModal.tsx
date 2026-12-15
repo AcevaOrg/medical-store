@@ -34,6 +34,7 @@ import { Banknote, CreditCard, ArrowLeftRight, UserCheck, Building2, Smartphone,
 import { toast } from 'sonner';
 import { useScanGuard } from '@/lib/scanGuard';
 import { formatPKR } from '@/lib/format';
+import { creditLimitProblem } from '@/lib/ledger';
 
 // cardFeePercent is now retrieved from settings in useStore hook
 
@@ -86,6 +87,20 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
       setTransactionId('');
       setSelectedCustomerId('');
     }
+  }, [open]);
+
+  // F1-F4 pick the payment method without the mouse: cash, card, transfer, credit.
+  useEffect(() => {
+    if (!open) return;
+    const methods: Record<string, PaymentMethod> = { F1: 'cash', F2: 'card', F3: 'transfer', F4: 'credit' };
+    const onKey = (e: KeyboardEvent) => {
+      const method = methods[e.key];
+      if (!method || e.ctrlKey || e.altKey || e.metaKey) return;
+      e.preventDefault();
+      setPaymentMethod(method);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, [open]);
 
   const onScanKey = useScanGuard(setAmountTendered);
@@ -149,6 +164,11 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
       const customer = getCustomerById(selectedCustomerId);
       if (!customer) {
         toast.error('Selected customer not found');
+        return;
+      }
+      const limitProblem = creditLimitProblem(customer, total);
+      if (limitProblem) {
+        toast.error(limitProblem);
         return;
       }
       finalClientName = customer.name;
@@ -250,19 +270,19 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
             >
               <ToggleGroupItem value="cash" className="flex-col h-auto py-3">
                 <Banknote className="w-5 h-5 mb-1" />
-                <span className="text-xs">Cash</span>
+                <span className="text-xs">Cash <kbd className="text-[10px] opacity-60">F1</kbd></span>
               </ToggleGroupItem>
               <ToggleGroupItem value="card" className="flex-col h-auto py-3">
                 <CreditCard className="w-5 h-5 mb-1" />
-                <span className="text-xs">Card</span>
+                <span className="text-xs">Card <kbd className="text-[10px] opacity-60">F2</kbd></span>
               </ToggleGroupItem>
               <ToggleGroupItem value="transfer" className="flex-col h-auto py-3">
                 <ArrowLeftRight className="w-5 h-5 mb-1" />
-                <span className="text-xs">Transfer</span>
+                <span className="text-xs">Transfer <kbd className="text-[10px] opacity-60">F3</kbd></span>
               </ToggleGroupItem>
               <ToggleGroupItem value="credit" className="flex-col h-auto py-3">
                 <UserCheck className="w-5 h-5 mb-1" />
-                <span className="text-xs">Credit</span>
+                <span className="text-xs">Credit <kbd className="text-[10px] opacity-60">F4</kbd></span>
               </ToggleGroupItem>
             </ToggleGroup>
           </div>
@@ -375,6 +395,12 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
                             <p><strong>Phone:</strong> {c.phone}</p>
                             <p><strong>Current Balance:</strong> <span className="text-red-500">Rs. {c.balance.toLocaleString()}</span></p>
                             <p><strong>After this sale:</strong> <span className="text-red-500 font-bold">Rs. {(c.balance + total).toLocaleString()}</span></p>
+                            {c.creditLimit ? (
+                              <p className={creditLimitProblem(c, total) ? 'text-destructive font-medium' : 'text-muted-foreground'}>
+                                Credit limit: Rs. {c.creditLimit.toLocaleString()}
+                                {creditLimitProblem(c, total) ? ' (over the limit)' : ''}
+                              </p>
+                            ) : null}
                           </div>
                         ) : null;
                       })()}

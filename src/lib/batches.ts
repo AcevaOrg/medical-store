@@ -302,3 +302,24 @@ export function applyMovesMany(
   }
   return { batches: next, created };
 }
+
+export type RemovalKind = 'writeoff' | 'supplier_return';
+
+export const WRITE_OFF_REASONS = ['Expired', 'Damaged', 'Lost or stolen', 'Other'] as const;
+export type WriteOffReason = (typeof WRITE_OFF_REASONS)[number];
+
+/**
+ * Takes units out of ONE batch (written off, or sent back to its supplier). Returns the stock move,
+ * or the reason it can't be done. Whole units only, and never more than the batch still holds.
+ */
+export function planBatchRemoval(
+  batch: Pick<StockBatch, 'id' | 'supplierId' | 'unitCost' | 'quantityRemaining'> | undefined,
+  quantity: number
+): { ok: boolean; error?: string; moves: StockMove[] } {
+  if (!batch) return { ok: false, error: 'That batch no longer exists.', moves: [] };
+  if (!Number.isInteger(quantity) || quantity <= 0) return { ok: false, error: 'Enter a whole number of units, 1 or more.', moves: [] };
+  if (quantity > batch.quantityRemaining) {
+    return { ok: false, error: `This batch has only ${batch.quantityRemaining} left.`, moves: [] };
+  }
+  return { ok: true, moves: [{ batchId: batch.id, supplierId: batch.supplierId, unitCost: batch.unitCost, delta: -quantity }] };
+}

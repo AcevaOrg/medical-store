@@ -8,14 +8,19 @@ export const ACTIVITY_LABELS: Record<ActivityAction, string> = {
   expired_stock_sold: 'Expired stock sold',
   customer_deleted: 'Customer deleted',
   ledger_edited: 'Customer ledger edited',
+  ledger_credit_added: 'Customer credit entry added',
   ledger_deleted: 'Customer ledger entry deleted',
   supplier_deleted: 'Supplier deleted',
   purchase_edited: 'Supplier entry edited',
   purchase_deleted: 'Supplier entry deleted',
   products_deleted: 'Products deleted',
+  products_imported: 'Products imported from a file',
+  customers_imported: 'Customers imported from a file',
   price_changed: 'Price / cost changed',
   stock_adjusted: 'Stock changed by hand',
   batch_edited: 'Batch edited',
+  stock_written_off: 'Stock written off',
+  stock_returned: 'Stock returned to supplier',
   settings_changed: 'Settings changed',
 };
 
@@ -33,6 +38,7 @@ export const activityRow = (e: ActivityEntry) => ({
   entity_id: e.entityId ?? null,
   summary: e.summary,
   details: e.details ?? null,
+  till_id: e.tillId ?? null,
 });
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- rows come back untyped from Supabase
@@ -47,6 +53,7 @@ export const mapActivityRow = (r: any): ActivityEntry => ({
   entityId: r.entity_id ?? undefined,
   summary: r.summary ?? '',
   details: r.details ?? undefined,
+  tillId: r.till_id ?? undefined,
 });
 
 export interface ActivityFilter {

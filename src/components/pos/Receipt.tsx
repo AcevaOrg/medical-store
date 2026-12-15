@@ -60,7 +60,7 @@ function printHtmlReceipt(order: Order, items: OrderItemType[], settings: Receip
   printWindow.document.write(`
     <html>
       <head>
-        <title>${isExchange ? 'Exchange' : 'Invoice'} #${order.id.slice(-8).toUpperCase()}</title>
+        <title>${isExchange ? 'Exchange' : 'Invoice'} #${billNumber(order.id)}</title>
         <style>
 
           * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -333,7 +333,7 @@ function printHtmlReceipt(order: Order, items: OrderItemType[], settings: Receip
         <!-- Invoice Title -->
         ${order.status === 'refunded' ? '<div class="invoice-title" style="background:#b00020">*** BILL CANCELLED ***</div>' : ''}
         ${isExchange ? exchangeTitleHtml(order) : `<div class="invoice-title">Invoice</div>
-        <div class="invoice-number">#${order.id.slice(-8).toUpperCase()}</div>`}
+        <div class="invoice-number">#${billNumber(order.id)}</div>`}
 
         <!-- Order Info -->
         <div class="order-info">
@@ -621,7 +621,7 @@ export function Receipt({ order, showActions = false }: ReceiptProps) {
       text += `\n\n${VENDOR_CREDIT_TEXT}`;
       return text;
     }
-    text += `Invoice: #${order.id.slice(-8).toUpperCase()}\n`;
+    text += `Invoice: #${billNumber(order.id)}\n`;
     if (order.clientName) {
       text += `Customer: ${order.clientName}\n`;
     }

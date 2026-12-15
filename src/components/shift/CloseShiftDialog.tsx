@@ -7,6 +7,9 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { useAuth } from '@/contexts/useAuth';
 import { useStore } from '@/contexts/useStore';
+import { useSales } from '@/contexts/storeSlices';
+import { getTill } from '@/lib/till';
+import { formatDistanceToNow } from 'date-fns';
 import { DENOMINATIONS, denominationTotal } from '@/lib/shifts';
 import { formatPKR } from '@/lib/format';
 import type { CashShift } from '@/types/pos';
@@ -75,6 +78,21 @@ export function CloseShiftDialog({ shift, open, onOpenChange }: CloseShiftDialog
   );
   const someoneElse = shown && user && shown.userId !== user.id;
 
+  // Closing a shift opened on another till: bills that till has not uploaded yet are not here, so
+  // they would be missing from the count. Say when its last bill reached this PC.
+  const { orders } = useSales();
+  const otherTill = !!shown && !closed && !!shown.tillId && shown.tillId !== getTill().id;
+  const lastFromThatTill = useMemo(() => {
+    if (!open || !otherTill || !shown) return null;
+    let latest: string | null = null;
+    for (const o of orders) {
+      if (o.tillId === shown.tillId && o.cashierId === shown.userId && o.createdAt >= shown.openedAt) {
+        if (!latest || o.createdAt > latest) latest = o.createdAt;
+      }
+    }
+    return latest;
+  }, [open, otherTill, shown, orders]);
+
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
@@ -91,6 +109,16 @@ export function CloseShiftDialog({ shift, open, onOpenChange }: CloseShiftDialog
                 : 'Count the cash in the drawer, note by note.'}
           </DialogDescription>
         </DialogHeader>
+
+        {otherTill && shown && (
+          <div className="rounded-md border border-warning/50 bg-warning/10 p-3 text-sm">
+            This shift was opened on <strong>{shown.tillName || 'another till'}</strong>.{' '}
+            {lastFromThatTill
+              ? `The last bill from it that reached this PC was ${formatDistanceToNow(new Date(lastFromThatTill), { addSuffix: true })}.`
+              : 'No bill from it has reached this PC yet.'}{' '}
+            Make sure that till is online and has synced first, or its latest bills will not be counted.
+          </div>
+        )}
 
         {!shown ? null : closed ? (
           <div className="space-y-4">

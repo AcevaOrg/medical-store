@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyCustomerLedger,
+  creditLimitProblem,
+  runningBalances,
   customerPaymentCharges,
   customerTxEffect,
   editedCustomerTransaction,
@@ -66,5 +68,42 @@ describe('supplier ledger', () => {
   it('positive entries are purchases, negative are payments', () => {
     expect(supplierEntryEffect({ amount: 500 })).toEqual({ purchased: 500, paid: 0 });
     expect(supplierEntryEffect({ amount: -200 })).toEqual({ purchased: 0, paid: 200 });
+  });
+});
+
+describe('running balance and credit limit', () => {
+  const e = (id: string, type: 'credit' | 'payment', amount: number, at: string, description = '') => ({
+    id,
+    type,
+    amount,
+    description,
+    createdAt: at,
+  });
+
+  it('works the balance out entry by entry, oldest first, whatever the order given', () => {
+    const entries = [
+      e('pay', 'payment', 300, '2025-01-03T10:00:00Z'),
+      e('c1', 'credit', 1000, '2025-01-01T10:00:00Z', 'Opening balance'),
+      e('c2', 'credit', 250.5, '2025-01-02T10:00:00Z'),
+      e('rev', 'payment', 250.5, '2025-01-04T10:00:00Z', 'Credit reversal for cancelled bill'),
+    ];
+    const b = runningBalances(entries);
+    expect(b.get('c1')).toBe(1000);
+    expect(b.get('c2')).toBe(1250.5);
+    expect(b.get('pay')).toBe(950.5);
+    expect(b.get('rev')).toBe(700);
+  });
+
+  it('can go below zero when paid in advance', () => {
+    const b = runningBalances([e('p', 'payment', 500, '2025-01-01T10:00:00Z')]);
+    expect(b.get('p')).toBe(-500);
+  });
+
+  it('refuses a credit sale only when it would pass the limit', () => {
+    const c = { name: 'Ali', balance: 4000, creditLimit: 5000 };
+    expect(creditLimitProblem(c, 1000)).toBeNull();
+    expect(creditLimitProblem(c, 1001)).toMatch(/over the credit limit of Rs 5,000/);
+    expect(creditLimitProblem({ ...c, creditLimit: undefined }, 999999)).toBeNull();
+    expect(creditLimitProblem({ ...c, creditLimit: 0 }, 999999)).toBeNull();
   });
 });

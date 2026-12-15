@@ -11,11 +11,13 @@ function contentSecurityPolicy(supabaseUrl: string | undefined): Plugin {
     name: "content-security-policy",
     apply: "build",
     transformIndexHtml(html) {
+      // The database address is only known at run time (the store code entered at first run), so
+      // any Supabase project is allowed, plus a custom address if one was built in.
       let connect = "https://*.supabase.co wss://*.supabase.co";
       try {
-        if (supabaseUrl) {
+        if (supabaseUrl && !/\.supabase\.co$/.test(new URL(supabaseUrl).hostname)) {
           const u = new URL(supabaseUrl);
-          connect = `${u.origin} ${u.protocol === "https:" ? "wss:" : "ws:"}//${u.host}`;
+          connect += ` ${u.origin} ${u.protocol === "https:" ? "wss:" : "ws:"}//${u.host}`;
         }
       } catch {
         /* keep the default */

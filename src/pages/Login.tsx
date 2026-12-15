@@ -7,6 +7,7 @@ import { AlertCircle, Eye, EyeOff, ArrowLeft, Mail, Lock, Loader2, ShieldCheck, 
 import { toast } from 'sonner';
 import appIcon from '@/assets/app-icon.svg';
 import { APP_NAME } from '@/lib/brand';
+import { clearConnection, hasLocalShopData, loadSavedConnection } from '@/lib/runtimeConfig';
 
 /* ──────────────────────────────────────────────────────────────
    Particles — tiny floating dots for the left hero panel
@@ -191,6 +192,13 @@ export default function Login() {
   const [showPassword, setShowPassword] = useState(false);
   const [isForgotPassword, setIsForgotPassword] = useState(false);
   const [mounted, setMounted] = useState(false);
+  // A store code typed by mistake can be replaced, but only on a PC that holds no shop data yet
+  // (its data would otherwise be sent to the wrong store).
+  const [canChangeStore, setCanChangeStore] = useState(false);
+  useEffect(() => {
+    if (!loadSavedConnection()) return;
+    void hasLocalShopData().then((has) => setCanChangeStore(!has));
+  }, []);
   const [focusedField, setFocusedField] = useState<string | null>(null);
   const { login, resetPassword } = useAuth();
   const { theme, toggle } = useTheme();
@@ -516,6 +524,19 @@ export default function Login() {
             <div className="lg-footer-line" />
             <span className="lg-footer-text">{storeName} — Point of Sale</span>
           </div>
+          {canChangeStore && (
+            <button
+              type="button"
+              className="lg-forgot-link"
+              style={{ marginTop: 12 }}
+              onClick={() => {
+                clearConnection();
+                window.location.reload();
+              }}
+            >
+              Wrong store? Enter a different store code
+            </button>
+          )}
         </div>
       </div>
     </div>

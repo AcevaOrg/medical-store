@@ -349,7 +349,7 @@ export default function Analytics() {
       window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
       return;
     }
-    text += `Invoice: #${order.id.slice(-8).toUpperCase()}\n`;
+    text += `Invoice: #${billNumber(order.id)}\n`;
     text += `Date: ${format(new Date(order.createdAt), 'dd/MM/yyyy HH:mm')}\n`;
     if (order.clientName) text += `Customer: ${order.clientName}\n`;
 text += `\n*Items:*\n`;
@@ -387,7 +387,7 @@ text += `\n*Items:*\n`;
         credit: formatPKR(stats.creditSales),
       },
       transactions: periodOrders.map((o) => ({
-        id: o.id.slice(-8).toUpperCase(),
+        id: billNumber(o.id),
         date: format(parseISO(o.createdAt), 'dd/MM/yyyy HH:mm'),
         cashier: o.cashierName,
         customer: o.clientName || '-',
@@ -395,7 +395,7 @@ text += `\n*Items:*\n`;
         status: o.status,
         total: formatPKR(o.totalAmount),
         type: isExchangeOrder(o) ? 'exchange' : 'sale',
-        againstBill: o.originalOrderId ? o.originalOrderId.slice(-8).toUpperCase() : undefined,
+        againstBill: o.originalOrderId ? billNumber(o.originalOrderId) : undefined,
       })),
     };
 
@@ -417,7 +417,7 @@ text += `\n*Items:*\n`;
     const rows = periodOrders.map((o) => {
       const { discount } = getOrderBreakdown(o, getOrderItems(o.id));
       return [
-        o.id.slice(-8).toUpperCase(),
+        billNumber(o.id),
         format(parseISO(o.createdAt), 'dd/MM/yyyy'),
         format(parseISO(o.createdAt), 'HH:mm'),
         o.cashierName,
@@ -428,7 +428,7 @@ text += `\n*Items:*\n`;
         discount,
         o.totalAmount,
         isExchangeOrder(o) ? 'Exchange' : 'Sale',
-        o.originalOrderId ? o.originalOrderId.slice(-8).toUpperCase() : '',
+        o.originalOrderId ? billNumber(o.originalOrderId) : '',
       ].map(cell).join(',');
     });
     const csv = [headers.map(cell).join(','), ...rows].join('\n') + '\n';
@@ -720,7 +720,7 @@ text += `\n*Items:*\n`;
                           onClick={() => handleViewBill(order)}
                         >
                           <TableCell className="font-mono text-xs font-medium">
-                            #{order.id.slice(-8).toUpperCase()}
+                            #{billNumber(order.id)}
                             {order.originalOrderId && (
                               <Badge variant="outline" className="ml-2 text-[10px] font-sans">
                                 Exchange for #{billNumber(order.originalOrderId)}
@@ -934,7 +934,7 @@ text += `\n*Items:*\n`;
             <DialogTitle className="flex items-center gap-2">
               <Receipt className="w-5 h-5" />
               {selectedOrder?.status === 'refunded' && <span className="text-destructive">Bill cancelled · </span>}
-              {selectedOrder?.originalOrderId ? 'Exchange' : 'Invoice'} #{selectedOrder?.id.slice(-8).toUpperCase()}
+              {selectedOrder?.originalOrderId ? 'Exchange' : 'Invoice'} #{billNumber(selectedOrder?.id ?? '')}
             </DialogTitle>
             <DialogDescription>
               {selectedOrder && format(parseISO(selectedOrder.createdAt), 'dd MMMM yyyy, HH:mm')}

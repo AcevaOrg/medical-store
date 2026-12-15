@@ -61,7 +61,7 @@ export function Sidebar() {
   const { user, logout, isAdmin } = useAuth();
   const settings = useSettings();
   const syncStatus = useSyncStatus();
-  const { manualSync, forceCloudRefresh } = useStoreActions();
+  const { manualSync, forceCloudRefresh, renameSkuOfFailedProduct } = useStoreActions();
   const { theme, toggle } = useTheme();
   const location = useLocation();
   const [isMobileOpen, setIsMobileOpen] = useState(false);
@@ -216,6 +216,7 @@ export function Sidebar() {
             isAdmin={isAdmin}
             onRetry={() => void manualSync()}
             onForce={() => forceCloudRefresh()}
+            onRenameSku={renameSkuOfFailedProduct}
           />
 
           <Button
@@ -322,6 +323,7 @@ function SyncProblemsDialog({
   isAdmin,
   onRetry,
   onForce,
+  onRenameSku,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -329,7 +331,9 @@ function SyncProblemsDialog({
   isAdmin: boolean;
   onRetry: () => void;
   onForce: () => Promise<void>;
+  onRenameSku: (changeId: string, sku: string) => boolean;
 }) {
+  const [newSkus, setNewSkus] = useState<Record<string, string>>({});
   const [typed, setTyped] = useState('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -357,6 +361,22 @@ function SyncProblemsDialog({
                   <span className="font-medium">{change.label}</span>
                   <span className="text-muted-foreground"> · {formatDistanceToNow(new Date(change.since), { addSuffix: true })}</span>
                   {change.error && <p className="text-xs text-destructive break-words">{friendlySyncError(change.error)}</p>}
+                  {change.renameSku && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <Input
+                        value={newSkus[change.id] ?? change.renameSku.sku}
+                        onChange={(e) => setNewSkus((prev) => ({ ...prev, [change.id]: e.target.value }))}
+                        className="h-8"
+                        aria-label={`New SKU for ${change.renameSku.productName}`}
+                      />
+                      <Button
+                        size="sm"
+                        onClick={() => onRenameSku(change.id, newSkus[change.id] ?? change.renameSku!.sku)}
+                      >
+                        Rename and retry
+                      </Button>
+                    </div>
+                  )}
                 </li>
               ))}
             </ul>

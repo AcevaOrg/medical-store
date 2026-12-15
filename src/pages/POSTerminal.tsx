@@ -167,6 +167,7 @@ export default function POSTerminal() {
       const total = Math.abs(order.totalAmount);
       const hit =
         order.id.slice(-8).toLowerCase().includes(q) ||
+        (order.billNo || '').toLowerCase().includes(q) ||
         (order.clientName || '').toLowerCase().includes(q) ||
         (order.clientPhone || '').toLowerCase().includes(q) ||
         (!!order.customerId && (customerNames.get(order.customerId) || '').includes(q)) ||
@@ -540,6 +541,8 @@ export default function POSTerminal() {
       }
 
       if (e.key === 'F2') {
+        // In the pay window F2 picks card (see CheckoutModal).
+        if (isCheckoutOpen) return;
         e.preventDefault();
         searchInputRef.current?.focus();
       } else if (e.key === 'F12') {
@@ -960,7 +963,7 @@ export default function POSTerminal() {
           <DialogHeader>
             <DialogTitle className="text-xl font-bold flex items-center gap-2">
               <Pencil className="w-5 h-5 text-primary" />
-              Edit Bill {selectedOrder?.id.slice(-8).toUpperCase()}
+              Edit Bill {billNumber(selectedOrder?.id ?? '')}
             </DialogTitle>
           </DialogHeader>
 
