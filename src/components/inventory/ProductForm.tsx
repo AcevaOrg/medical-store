@@ -3,7 +3,9 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { useStore } from '@/contexts/useStore';
-import { Product } from '@/types/pos';
+import { Product, ProductPack } from '@/types/pos';
+import { PackEditor } from '@/components/inventory/PackEditor';
+import { cleanPacks, packsProblem } from '@/lib/packs';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -57,6 +59,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
   const { categories, units, products, suppliers, addProduct, updateProduct } = useStore();
   const [supplierId, setSupplierId] = useState('none');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [packs, setPacks] = useState<ProductPack[]>(product?.packs ?? []);
   // Selling below cost is allowed, but only after the second press of Save.
   const [belowCostAsked, setBelowCostAsked] = useState(false);
 
@@ -130,6 +133,22 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
       return;
     }
 
+    // Packs: each needs a name, 2+ units and a price; their barcodes must not clash with any other code.
+    const taken = new Set<string>();
+    for (const p of products) {
+      if (p.id === product?.id) continue;
+      if (p.barcode?.trim()) taken.add(p.barcode.trim().toLowerCase());
+      for (const pk of p.packs ?? []) if (pk.barcode?.trim()) taken.add(pk.barcode.trim().toLowerCase());
+    }
+    if (barcode) taken.add(barcode);
+    const packProblem = packsProblem(packs, taken);
+    if (packProblem) {
+      toast.error(packProblem);
+      setIsSubmitting(false);
+      return;
+    }
+    const savedPacks = cleanPacks(packs);
+
     // The database rejects a product whose category or unit no longer exists.
     if (!categories.some((c) => c.id === data.categoryId)) return fail('categoryId', 'Choose a category');
     if (!units.some((u) => u.id === data.unitId)) return fail('unitId', 'Choose a unit');
@@ -140,7 +159,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
       const { stockQuantity, ...otherFields } = data;
       const saved = updateProduct(
         product.id,
-        form.formState.dirtyFields.stockQuantity ? { ...otherFields, stockQuantity } : otherFields
+        form.formState.dirtyFields.stockQuantity ? { ...otherFields, packs: savedPacks, stockQuantity } : { ...otherFields, packs: savedPacks }
       );
       if (!saved) {
         setIsSubmitting(false);
@@ -162,6 +181,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
         expiryDate: data.expiryDate || undefined,
         barcode: data.barcode || undefined,
         barcodeEnabled: data.barcodeEnabled || false,
+        packs: savedPacks.length > 0 ? savedPacks : undefined,
       }, supplierId === 'none' ? undefined : supplierId);
       if (!saved) {
         setIsSubmitting(false);
@@ -412,6 +432,8 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
             </FormItem>
           )}
         />
+
+        <PackEditor packs={packs} onChange={setPacks} unitPrice={Number(form.watch('sellingPrice')) || 0} />
 
         <div className="flex justify-end gap-2 pt-4">
           <Button type="submit" disabled={isSubmitting}>

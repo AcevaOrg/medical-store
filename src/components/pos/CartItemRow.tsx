@@ -1,3 +1,4 @@
+import { cartKey, cartUnitPrice, cartUnits } from '@/lib/packs';
 import { useCart, useCatalog, useSettings, useStoreActions } from '@/contexts/storeSlices';
 import { useAuth } from '@/contexts/useAuth';
 import { CartItem } from '@/types/pos';
@@ -33,15 +34,17 @@ function discountLabel(value: number, type: DiscountType): string {
 export function CartItemRow({ item }: CartItemRowProps) {
   const { units, products } = useCatalog();
   const settings = useSettings();
-  const { calculateItemDiscount } = useCart();
+  const { cart, calculateItemDiscount } = useCart();
   const { updateCartItem, removeFromCart, getExpiredStockIssue } = useStoreActions();
   const { isAdmin } = useAuth();
   const [discountOpen, setDiscountOpen] = useState(false);
   const [tempDiscount, setTempDiscount] = useState('');
   const [tempType, setTempType] = useState<DiscountType>(item.discountType);
 
-  const unitName = units.find(u => u.id === item.product.unitId)?.name || '';
-  const unitPrice = item.product.sellingPrice;
+  const unitName = item.pack ? item.pack.name : units.find(u => u.id === item.product.unitId)?.name || '';
+  const key = cartKey(item);
+  const perPack = item.pack?.unitsPerPack ?? 1;
+  const unitPrice = cartUnitPrice(item);
   const itemTotal = unitPrice * item.quantity;
   const discount = calculateItemDiscount(item);
   const finalTotal = itemTotal - discount;
@@ -54,25 +57,30 @@ export function CartItemRow({ item }: CartItemRowProps) {
   // Raising the quantity stops at what is in stock, unless the store allows selling below zero.
   const setQuantity = (quantity: number) => {
     const stock = products.find((p) => p.id === item.product.id)?.stockQuantity ?? item.product.stockQuantity;
-    if (quantity > item.quantity && quantity > stock && !settings.allowNegativeStock) {
-      toast.error(`Only ${stock} in stock`);
+    // Stock is in single units, and the same product may be in the cart on other lines (units, other packs).
+    const otherUnits = cart
+      .filter((i) => i.product.id === item.product.id && cartKey(i) !== key)
+      .reduce((sum, i) => sum + cartUnits(i), 0);
+    const wantedUnits = otherUnits + quantity * perPack;
+    if (quantity > item.quantity && wantedUnits > stock && !settings.allowNegativeStock) {
+      toast.error(`Only ${stock} units in stock`);
       return;
     }
     if (quantity > item.quantity) {
       // Expired stock is not sold by a cashier; an admin confirms it when paying.
-      const issue = getExpiredStockIssue(item.product.id, quantity);
+      const issue = getExpiredStockIssue(item.product.id, wantedUnits);
       if (issue && !isAdmin) {
         toast.error(`Only ${issue.sellableUnits} in date (${issue.expiredUnits} expired). Ask an admin.`);
         return;
       }
     }
-    updateCartItem(item.product.id, { quantity });
+    updateCartItem(key, { quantity });
   };
 
   const handleQuantityChange = (delta: number) => {
     const newQty = item.quantity + delta;
     if (newQty <= 0) {
-      removeFromCart(item.product.id);
+      removeFromCart(key);
     } else {
       setQuantity(newQty);
     }
@@ -92,7 +100,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
   const handleApplyDiscount = () => {
     // Store the value within its limit so the bill and what was typed agree.
     const amount = Math.max(0, Math.min(typed, tempType === 'percentage' ? 100 : unitPrice));
-    updateCartItem(item.product.id, {
+    updateCartItem(key, {
       discountAmount: amount,
       discountType: tempType,
     });
@@ -100,7 +108,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
   };
 
   const handleRemoveDiscount = () => {
-    updateCartItem(item.product.id, { discountAmount: 0 });
+    updateCartItem(key, { discountAmount: 0 });
     setDiscountOpen(false);
   };
 
@@ -108,7 +116,10 @@ export function CartItemRow({ item }: CartItemRowProps) {
     <div className="px-4 py-3">
       <div className="flex items-start gap-2">
         <div className="flex-1 min-w-0">
-          <p className="font-medium text-sm break-words">{item.product.name}</p>
+          <p className="font-medium text-sm break-words">
+            {item.product.name}
+            {item.pack && <span className="ml-1 rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-normal text-primary">{item.pack.name}</span>}
+          </p>
           <p className="text-xs text-muted-foreground font-mono">
             {item.product.sku}
           </p>
@@ -117,7 +128,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
           variant="ghost"
           size="icon"
           className="h-6 w-6 text-muted-foreground hover:text-destructive"
-          onClick={() => removeFromCart(item.product.id)}
+          onClick={() => removeFromCart(key)}
         >
           <X className="w-4 h-4" />
         </Button>
@@ -172,7 +183,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
 
       <div className="flex items-center gap-2 mt-2">
         <span className="text-xs text-muted-foreground">
-          @ {formatPKR(unitPrice)} each
+          @ {formatPKR(unitPrice)} {item.pack ? 'per pack' : 'each'}
         </span>
 
         <Popover open={discountOpen} onOpenChange={handleOpenChange}>

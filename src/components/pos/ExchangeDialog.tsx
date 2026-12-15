@@ -114,7 +114,7 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
   const stockShort = (() => {
     if (settings.allowNegativeStock) return [];
     const need = new Map<string, number>();
-    for (const r of returns) if (r.item.productId) need.set(r.item.productId, (need.get(r.item.productId) || 0) - r.quantity);
+    for (const r of returns) if (r.item.productId) need.set(r.item.productId, (need.get(r.item.productId) || 0) - r.quantity * (r.item.unitsPerPack ?? 1));
     for (const n of newLines) need.set(n.productId, (need.get(n.productId) || 0) + n.quantity);
     return products.filter((p) => (need.get(p.id) || 0) > 0 && p.stockQuantity < (need.get(p.id) || 0)).map((p) => p.name);
   })();

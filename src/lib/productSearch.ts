@@ -1,5 +1,6 @@
-import type { Product } from '@/types/pos';
+import type { Product, ProductPack } from '@/types/pos';
 import { productById } from '@/lib/indexes';
+import { packByBarcode } from '@/lib/packs';
 
 /*
  * Product search for the till. The text of every product is lowercased once, and again only when a
@@ -29,12 +30,14 @@ export interface ProductSearchIndex {
   /** First product with this barcode that has scanning enabled. */
   byBarcodeEnabled: CodeLookup;
   bySku: CodeLookup;
+  /** The product and pack a pack's barcode belongs to (a pack barcode scans in the pack, not a single unit). */
+  byPackBarcode: (code: string) => { product: Product; pack: ProductPack } | undefined;
   /** The list this index was last made current for. */
   products: Product[];
   /** Ids to look at again to decide if the index still fits a new list. */
   source: Product[];
   resolve: (id: string) => Product | undefined;
-  ids: { any: Map<string, string>; enabled: Map<string, string>; sku: Map<string, string> };
+  ids: { any: Map<string, string>; enabled: Map<string, string>; sku: Map<string, string>; pack: Map<string, string> };
 }
 
 function lookup(ids: Map<string, string>, resolve: (id: string) => Product | undefined): CodeLookup {
@@ -63,12 +66,18 @@ function withProducts(
     byBarcodeAny: lookup(ids.any, resolve),
     byBarcodeEnabled: lookup(ids.enabled, resolve),
     bySku: lookup(ids.sku, resolve),
+    byPackBarcode: (code) => {
+      const id = ids.pack.get(code);
+      const product = id === undefined ? undefined : resolve(id);
+      const pack = product ? packByBarcode(product, code) : undefined;
+      return product && pack ? { product, pack } : undefined;
+    },
   };
 }
 
 export function buildProductSearchIndex(products: Product[]): ProductSearchIndex {
   const entries: SearchEntry[] = [];
-  const ids: ProductSearchIndex['ids'] = { any: new Map(), enabled: new Map(), sku: new Map() };
+  const ids: ProductSearchIndex['ids'] = { any: new Map(), enabled: new Map(), sku: new Map(), pack: new Map() };
   for (const product of products) {
     const sku = product.sku.toLowerCase();
     const barcode = product.barcode ? product.barcode.toLowerCase() : '';
@@ -82,13 +91,19 @@ export function buildProductSearchIndex(products: Product[]): ProductSearchIndex
     if (barcode && !ids.any.has(barcode)) ids.any.set(barcode, product.id);
     if (barcode && product.barcodeEnabled && !ids.enabled.has(barcode)) ids.enabled.set(barcode, product.id);
     if (!ids.sku.has(sku)) ids.sku.set(sku, product.id);
+    for (const pack of product.packs ?? []) {
+      const code = pack.barcode?.trim().toLowerCase();
+      if (code && !ids.pack.has(code)) ids.pack.set(code, product.id);
+    }
   }
   return withProducts(entries, ids, products, products);
 }
 
+const packCodes = (p: Product) => (p.packs ?? []).map((x) => x.barcode ?? '').join('|');
+
 const sameSearchFields = (a: Product, b: Product) =>
   a === b ||
-  (a.id === b.id && a.name === b.name && a.sku === b.sku && a.barcode === b.barcode && a.barcodeEnabled === b.barcodeEnabled);
+  (a.id === b.id && packCodes(a) === packCodes(b) && a.name === b.name && a.sku === b.sku && a.barcode === b.barcode && a.barcodeEnabled === b.barcodeEnabled);
 
 /**
  * The index for a new product list: the old one carried over (pointing at the new products) when

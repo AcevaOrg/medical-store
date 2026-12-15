@@ -107,6 +107,11 @@ and/or on credit. Only the cash part goes in the drawer, the credit part goes on
 account, and each part shows in the shift summary and reports. A split bill cannot be edited (cancel
 and re-enter it); cancelling it gives back the paid parts and takes the credit part off the account.
 
+Version 11 adds **pack sizes** (`products.packs`, `order_items.pack_name/units_per_pack`): a product
+can also be sold by the strip or box at its own price (set under the product's **Pack sizes**). Stock
+stays counted in single units; selling a pack takes its units off the shelf, and a pack's own barcode
+adds that pack. A bill with pack lines can be cancelled or returned (by pack), but not edited.
+
 Each PC keeps the last 90 days of bills in memory and the rest in its local database (reports,
 Manage Bills search and per-product screens read older bills from there). Nothing is dropped from the
 local database when bills leave memory.

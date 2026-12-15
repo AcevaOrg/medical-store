@@ -19,6 +19,22 @@ export interface Unit {
   description?: string;
 }
 
+/**
+ * A way of selling a product in a bigger lot (a strip, a box) at its own price. Stock is always
+ * kept in single units; selling one pack takes `unitsPerPack` units.
+ */
+export interface ProductPack {
+  id: string;
+  /** What the cashier and the receipt call it, e.g. "Strip of 10". */
+  name: string;
+  /** Single units in one pack (a whole number, 2 or more). */
+  unitsPerPack: number;
+  /** Price of one pack. */
+  price: number;
+  /** Scanning this adds the pack instead of a single unit. */
+  barcode?: string;
+}
+
 export interface Product {
   id: string;
   sku: string;
@@ -33,6 +49,8 @@ export interface Product {
   expiryDate?: string; // ISO date string (YYYY-MM-DD)
   barcode?: string; // Optional barcode/EAN
   barcodeEnabled: boolean; // Whether barcode scanning is enabled for this product
+  /** Other ways to sell it (strip, box). Empty or missing: sold by the single unit only. */
+  packs?: ProductPack[];
 }
 
 /**
@@ -236,11 +254,20 @@ export interface OrderItem {
   id: string;
   orderId: string;
   productId: string;
+  /** For a pack line this already ends with the pack, e.g. "Panadol (Strip of 10)". */
   productName: string;
   productSku: string;
+  /** Units sold; on a pack line, packs sold (stock moves `quantity x unitsPerPack` units). */
   quantity: number;
+  /** Price of one unit, or of one pack on a pack line. */
   unitPriceAtSale: number;
-  /** Product cost price when the sale was made. Missing on sales recorded before this was tracked. */
+  /** Set on a pack line: the pack's name and how many single units it holds. */
+  packName?: string;
+  unitsPerPack?: number;
+  /**
+   * Cost of one unit sold from the batches (of one pack on a pack line), so that cost x quantity is
+   * always the cost of the line. Missing on sales recorded before this was tracked.
+   */
   unitCostAtSale?: number;
   /** Which batches the units came from. Missing on sales recorded before batches were tracked. */
   batchAllocations?: BatchAllocation[];
@@ -267,6 +294,8 @@ export interface UserCredentials {
 
 export interface CartItem {
   product: Product;
+  /** Set when the line sells a pack: quantity then counts packs. */
+  pack?: ProductPack;
   quantity: number;
   discountAmount: number;
   discountType: 'fixed' | 'percentage';

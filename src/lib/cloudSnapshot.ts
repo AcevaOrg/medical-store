@@ -118,6 +118,7 @@ export const mapProduct = (p: any): Product => ({
   expiryDate: p.expiry_date,
   barcode: p.barcode,
   barcodeEnabled: p.barcode_enabled ?? false,
+  packs: Array.isArray(p.packs) && p.packs.length > 0 ? p.packs : undefined,
 });
 
 export const mapOrder = (o: any): Order => ({
@@ -158,6 +159,8 @@ export const mapOrderItem = (i: any): OrderItem => ({
   quantity: i.quantity,
   unitPriceAtSale: i.unit_price_at_sale,
   unitCostAtSale: i.unit_cost_at_sale ?? undefined,
+  packName: i.pack_name ?? undefined,
+  unitsPerPack: i.units_per_pack ?? undefined,
   discountAmount: i.discount_amount,
   batchAllocations: i.batch_allocations ?? undefined,
 });

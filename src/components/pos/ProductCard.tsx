@@ -3,7 +3,7 @@ import { ShoppingCart } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import { formatPKR } from '@/lib/format';
-import type { Product } from '@/types/pos';
+import type { Product, ProductPack } from '@/types/pos';
 
 interface ProductCardProps {
   product: Product;
@@ -12,6 +12,8 @@ interface ProductCardProps {
   expiredUnits?: number;
   /** Must be the same function on every render, or the card redraws every time. */
   onPick: (product: Product) => void;
+  /** Sells one of the product's packs (strip, box). Also a function that never changes. */
+  onPickPack?: (product: Product, pack: ProductPack) => void;
 }
 
 /**
@@ -19,15 +21,18 @@ interface ProductCardProps {
  * sync changes nothing here, so only a card whose own product changed (e.g. its stock after a sale)
  * is drawn again.
  */
-export const ProductCard = memo(function ProductCard({ product, allowNegativeStock, expiredUnits = 0, onPick }: ProductCardProps) {
+export const ProductCard = memo(function ProductCard({ product, allowNegativeStock, expiredUnits = 0, onPick, onPickPack }: ProductCardProps) {
   const isLowStock = product.stockQuantity > 0 && product.stockQuantity < product.lowStockThreshold;
   const isOutOfStock = product.stockQuantity <= 0;
 
+  const packs = product.packs ?? [];
+
   return (
+    <div className="group relative glass-card rounded-xl hover:bg-primary/5 hover:border-primary/30 transition-all duration-300 flex flex-col overflow-hidden">
     <button
       onClick={() => onPick(product)}
       disabled={isOutOfStock && !allowNegativeStock}
-      className="group relative p-4 glass-card rounded-xl text-left hover:bg-primary/5 hover:border-primary/30 transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed flex flex-col overflow-hidden"
+      className="relative p-4 text-left disabled:opacity-50 disabled:cursor-not-allowed flex flex-col flex-1 w-full"
     >
       <div className="absolute inset-0 bg-gradient-to-br from-primary/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
 
@@ -75,5 +80,22 @@ export const ProductCard = memo(function ProductCard({ product, allowNegativeSto
         </div>
       </div>
     </button>
+    {packs.length > 0 && onPickPack && (
+      <div className="relative z-10 flex flex-wrap gap-1 px-3 pb-3">
+        {packs.map((pack) => (
+          <button
+            key={pack.id}
+            type="button"
+            onClick={() => onPickPack(product, pack)}
+            disabled={product.stockQuantity < pack.unitsPerPack && !allowNegativeStock}
+            className="rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-[11px] font-medium text-primary hover:bg-primary/20 disabled:opacity-40 disabled:cursor-not-allowed"
+            title={`${pack.unitsPerPack} units`}
+          >
+            {pack.name} · {formatPKR(pack.price)}
+          </button>
+        ))}
+      </div>
+    )}
+    </div>
   );
 });

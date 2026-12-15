@@ -1,3 +1,4 @@
+import { cartKey, unitsByProduct } from '@/lib/packs';
 import { paymentSummary } from '@/lib/payments';
 import { useEffect, useRef, useState, useCallback, useMemo, useDeferredValue } from 'react';
 import { CustomerPicker } from '@/components/pos/CustomerPicker';
@@ -52,7 +53,7 @@ import {
   ArrowLeftRight,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { Order, PaymentMethod, Product } from '@/types/pos';
+import { Order, PaymentMethod, Product, ProductPack } from '@/types/pos';
 import { format } from 'date-fns';
 import { computeEditedOrderTotals, exchangeShareLines } from '@/lib/orderMath';
 import { refreshProductSearchIndex, searchProducts, type ProductSearchIndex } from '@/lib/productSearch';
@@ -273,9 +274,16 @@ export default function POSTerminal() {
    * Adds a product unless that would use expired stock. A cashier is refused; an admin is warned
    * and asked to confirm when paying. Returns whether it was added.
    */
-  const addCheckedToCart = (product: Product): boolean => {
-    const inCart = cart.find((i) => i.product.id === product.id)?.quantity ?? 0;
-    const issue = getExpiredStockIssue(product.id, inCart + 1);
+  const addCheckedToCart = (product: Product, pack?: ProductPack): boolean => {
+    // Single units of the product already in the cart (as units and as packs), plus what is added now.
+    const addUnits = pack?.unitsPerPack ?? 1;
+    const wanted = (unitsByProduct(cart).get(product.id) ?? 0) + addUnits;
+    const stock = products.find((p) => p.id === product.id)?.stockQuantity ?? product.stockQuantity;
+    if (wanted > stock && !settings.allowNegativeStock) {
+      toast.error(pack ? `Only ${stock} units in stock, a ${pack.name} needs ${addUnits}.` : 'Out of stock');
+      return false;
+    }
+    const issue = getExpiredStockIssue(product.id, wanted);
     if (issue) {
       const detail = `${issue.expiredUnits} expired, ${issue.sellableUnits} in date`;
       if (!isAdmin) {
@@ -284,7 +292,7 @@ export default function POSTerminal() {
       }
       toast.warning(`${product.name} has expired stock (${detail}). You will be asked to confirm at payment.`);
     }
-    addToCart(product);
+    addToCart(product, 1, pack);
     return true;
   };
 
@@ -295,6 +303,13 @@ export default function POSTerminal() {
   const addFromSearchText = (text: string) => {
     const query = text.trim().toLowerCase();
     if (!query) return;
+    // A pack's own barcode adds that pack.
+    const packHit = searchIndex.byPackBarcode(query);
+    if (packHit) {
+      if (addCheckedToCart(packHit.product, packHit.pack)) toast.success(`Added ${packHit.product.name} (${packHit.pack.name})`);
+      setSearchQuery('');
+      return;
+    }
     const barcodeProductAny = searchIndex.byBarcodeAny.get(query);
 
     if (barcodeProductAny && !barcodeProductAny.barcodeEnabled) {
@@ -354,6 +369,13 @@ export default function POSTerminal() {
   const handleProductClickRef = useRef(handleProductClick);
   handleProductClickRef.current = handleProductClick;
   const pickProduct = useCallback((product: Product) => handleProductClickRef.current(product), []);
+  const handlePackClick = (product: Product, pack: ProductPack) => {
+    if (addCheckedToCart(product, pack)) toast.success(`Added ${product.name} (${pack.name})`);
+    searchInputRef.current?.focus();
+  };
+  const handlePackClickRef = useRef(handlePackClick);
+  handlePackClickRef.current = handlePackClick;
+  const pickPack = useCallback((product: Product, pack: ProductPack) => handlePackClickRef.current(product, pack), []);
 
   const handleCheckoutComplete = (order: Order) => {
     setLastOrder(order);
@@ -366,7 +388,7 @@ export default function POSTerminal() {
   };
 
   const openEditBillDialog = (order: Order) => {
-    const blocked = editBlockReason(order, orders);
+    const blocked = editBlockReason(order, orders, getOrderItems(order.id));
     if (blocked) {
       toast.error(blocked);
       return;
@@ -593,18 +615,20 @@ export default function POSTerminal() {
           const newQty = lastItem.quantity + 1;
           const liveStock =
             products.find((p) => p.id === lastItem.product.id)?.stockQuantity ?? lastItem.product.stockQuantity;
-          const expiredIssue = getExpiredStockIssue(lastItem.product.id, newQty);
-          if (liveStock < newQty && !settings.allowNegativeStock) {
+          // Single units across every cart line of the product.
+          const wantedUnits = (unitsByProduct(cart).get(lastItem.product.id) ?? 0) + (lastItem.pack?.unitsPerPack ?? 1);
+          const expiredIssue = getExpiredStockIssue(lastItem.product.id, wantedUnits);
+          if (liveStock < wantedUnits && !settings.allowNegativeStock) {
             toast.error('Cannot add more: Out of stock');
           } else if (expiredIssue && !isAdmin) {
             toast.error(`${lastItem.product.name}: only ${expiredIssue.sellableUnits} in date. Ask an admin.`);
           } else {
-            updateCartItem(lastItem.product.id, { quantity: newQty });
+            updateCartItem(cartKey(lastItem), { quantity: newQty });
           }
         } else if (lastItem.quantity > 1) {
-          updateCartItem(lastItem.product.id, { quantity: lastItem.quantity - 1 });
+          updateCartItem(cartKey(lastItem), { quantity: lastItem.quantity - 1 });
         } else {
-          removeFromCart(lastItem.product.id);
+          removeFromCart(cartKey(lastItem));
           toast.info('Item removed from cart');
         }
       }
@@ -702,6 +726,7 @@ export default function POSTerminal() {
               allowNegativeStock={settings.allowNegativeStock}
               expiredUnits={expiredByProduct.get(product.id) ?? 0}
               onPick={pickProduct}
+              onPickPack={pickPack}
             />
           ))}
         </div>

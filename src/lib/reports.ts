@@ -1,3 +1,4 @@
+import { orderItemUnits } from '@/lib/packs';
 import { amountPaidBy, paymentParts, paymentSummary } from '@/lib/payments';
 import type {
   Category,
@@ -289,7 +290,7 @@ export function buildSalesProfitReport(args: {
       let unitCost = item.unitCostAtSale;
       if (unitCost === undefined || unitCost === null) {
         if (product) {
-          unitCost = product.costPrice;
+          unitCost = product.costPrice * (item.unitsPerPack ?? 1); // of a whole pack on a pack line
           estimatedCostLines += 1;
         } else {
           unitCost = 0;
@@ -299,15 +300,17 @@ export function buildSalesProfitReport(args: {
       const lineCost = unitCost * item.quantity;
       const lineSales = lineNets[idx] * factor;
       orderCost += lineCost;
-      itemsSold += item.quantity;
+      // Reports count single units: a pack line is its packs times the units in each.
+      const units = orderItemUnits(item);
+      itemsSold += units;
       if (exchange && item.quantity < 0) {
-        returnedItems -= item.quantity;
+        returnedItems -= units;
         returnsNet -= lineSales;
       }
 
-      addTo(byProduct, item.productId || item.productName, item.productName, billId, item.quantity, lineSales, lineCost);
+      addTo(byProduct, item.productId || item.productName, product?.name ?? item.productName, billId, units, lineSales, lineCost);
       const catId = product?.categoryId || '';
-      addTo(byCategory, catId || 'none', categoryName.get(catId) || 'Uncategorised', billId, item.quantity, lineSales, lineCost);
+      addTo(byCategory, catId || 'none', categoryName.get(catId) || 'Uncategorised', billId, units, lineSales, lineCost);
 
       // A line's money is shared between suppliers by the units each one's batches gave.
       const allocations = item.quantity !== 0 ? item.batchAllocations || [] : [];
@@ -323,7 +326,7 @@ export function buildSalesProfitReport(args: {
       const productKey = item.productId || item.productName;
       for (const s of shares) {
         addTo(bySupplier, s.supplierKey, supplierLabel(s.supplierKey, suppliers), billId, s.quantity, s.sales, s.cost);
-        addTo(byProductSupplier, `${productKey}|${s.supplierKey}`, item.productName, billId, s.quantity, s.sales, s.cost);
+        addTo(byProductSupplier, `${productKey}|${s.supplierKey}`, product?.name ?? item.productName, billId, s.quantity, s.sales, s.cost);
       }
     });
 
@@ -793,7 +796,7 @@ export function buildStockReport(args: {
     const day = orderDay.get(item.orderId);
     if (!day) continue;
     if (item.quantity > 0 && day > (lastSold.get(item.productId) || '')) lastSold.set(item.productId, day);
-    if (daysBetween(day, today) < slowDays) recent.set(item.productId, (recent.get(item.productId) || 0) + item.quantity);
+    if (daysBetween(day, today) < slowDays) recent.set(item.productId, (recent.get(item.productId) || 0) + orderItemUnits(item));
   }
 
   let costValue = 0;

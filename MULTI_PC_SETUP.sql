@@ -13,7 +13,7 @@
 --
 -- Version 5 adds supplier batches (section 7), version 6 expiry exchanges (section 8), version 7
 -- locks every table to staff (section 0), version 8 adds one-call sales (section 13) and changes-only
--- syncing (section 14), version 9 tills (section 15), version 10 split payments (section 16). This app needs version 10: until this file has been run,
+-- syncing (section 14), version 9 tills (section 15), version 10 split payments (section 16), version 11 pack sizes (section 17). This app needs version 11: until this file has been run,
 -- changes are kept on the PC and upload afterwards. Install the new app on every PC FIRST, then run it.
 
 -- ---------------------------------------------------------------------------
@@ -569,12 +569,12 @@ begin
   -- Lines of a product deleted meanwhile keep their own name/SKU, just not the link.
   insert into public.order_items (
     id, order_id, product_id, product_name, product_sku, quantity, unit_price_at_sale,
-    unit_cost_at_sale, batch_allocations, discount_amount
+    unit_cost_at_sale, batch_allocations, discount_amount, pack_name, units_per_pack
   )
   select r.id, r.order_id,
          case when exists (select 1 from public.products pr where pr.id = r.product_id) then r.product_id end,
          r.product_name, r.product_sku, r.quantity, r.unit_price_at_sale, r.unit_cost_at_sale,
-         r.batch_allocations, coalesce(r.discount_amount, 0)
+         r.batch_allocations, coalesce(r.discount_amount, 0), r.pack_name, r.units_per_pack
   from jsonb_populate_recordset(null::public.order_items, coalesce(p->'items', '[]'::jsonb)) r
   on conflict (id) do nothing;
 
@@ -713,16 +713,27 @@ alter table public.customers add column if not exists credit_limit numeric;
 alter table public.orders add column if not exists payments jsonb;
 
 -- ---------------------------------------------------------------------------
+-- 17. Pack sizes (version 11)
+-- ---------------------------------------------------------------------------
+-- A product can also be sold by the strip or box: products.packs holds
+-- [{"id":"...","name":"Strip of 10","unitsPerPack":10,"price":90,"barcode":"..."}]. Stock stays in
+-- single units. A bill line for a pack records the pack and how many units it holds; its quantity
+-- counts packs.
+alter table public.products add column if not exists packs jsonb;
+alter table public.order_items add column if not exists pack_name text;
+alter table public.order_items add column if not exists units_per_pack integer;
+
+-- ---------------------------------------------------------------------------
 -- 9. Tells the app which features this database is ready for
 -- ---------------------------------------------------------------------------
 -- 2 = several PCs (sections 1-4), 3 = returns/exchanges and bill history (section 5),
 -- 4 = check-in/check-out shifts (section 6), 5 = supplier batches (section 7),
 -- 6 = expiry exchanges (section 8), 7 = staff-only access (section 0), 8 = one-call sales and
--- changes-only syncing (sections 13-14), 9 = tills (section 15), 10 = split payments (section 16).
+-- changes-only syncing (sections 13-14), 9 = tills (section 15), 10 = split payments (section 16), 11 = pack sizes (section 17).
 create or replace function public.pos_schema_version()
 returns integer
 language sql
 stable
-as $$ select 10 $$;
+as $$ select 11 $$;
 
 notify pgrst, 'reload schema';

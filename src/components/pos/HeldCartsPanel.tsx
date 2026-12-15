@@ -1,3 +1,4 @@
+import { cartUnitPrice } from '@/lib/packs';
 import { useCart, useStoreActions } from '@/contexts/storeSlices';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -31,7 +32,7 @@ export function HeldCartsPanel() {
               onClick={() => recallCart(held.id)}
             >
               {held.items.length} items • {formatPKR(
-                held.items.reduce((s, i) => s + i.product.sellingPrice * i.quantity, 0)
+                held.items.reduce((s, i) => s + cartUnitPrice(i) * i.quantity, 0)
               )}
               <span className="text-muted-foreground ml-1">
                 ({formatDistanceToNow(new Date(held.heldAt), { addSuffix: true })})

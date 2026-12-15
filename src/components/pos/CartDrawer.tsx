@@ -1,3 +1,4 @@
+import { cartKey, cartUnitPrice } from '@/lib/packs';
 import { useEffect, useRef } from 'react';
 import { useCart, useStoreActions } from '@/contexts/storeSlices';
 import { Button } from '@/components/ui/button';
@@ -36,7 +37,7 @@ export function CartPanel({ onCheckout, onHold }: CartPanelProps) {
   const { clearCart, holdCart } = useStoreActions();
 
   // Price before any discount, so the item and bill discounts show as their own lines.
-  const grossSubtotal = cart.reduce((sum, item) => sum + item.product.sellingPrice * item.quantity, 0);
+  const grossSubtotal = cart.reduce((sum, item) => sum + cartUnitPrice(item) * item.quantity, 0);
   const itemDiscounts = grossSubtotal - calculateSubtotal();
   const billDiscountAmount = calculateGlobalDiscountAmount();
 
@@ -71,7 +72,7 @@ export function CartPanel({ onCheckout, onHold }: CartPanelProps) {
         ) : (
           <div className="divide-y">
             {cart.map((item) => (
-              <CartItemRow key={item.product.id} item={item} />
+              <CartItemRow key={cartKey(item)} item={item} />
             ))}
           </div>
         )}

@@ -1,3 +1,4 @@
+import { unitsByProduct } from '@/lib/packs';
 import { useEffect, useRef, useState } from 'react';
 import { CustomerPicker } from '@/components/pos/CustomerPicker';
 import { useCart, useCatalog, useLedgers, useSettings, useStoreActions } from '@/contexts/storeSlices';
@@ -163,20 +164,22 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
       toast.error('The cart is empty.');
       return;
     }
+    // In single units per product: a product may be in the cart as units and as packs.
+    const wantedUnits = unitsByProduct(cart);
     for (const item of cart) {
       // Check against current stock: the cart's product copy may be older than a stock change.
       const liveStock = products.find((p) => p.id === item.product.id)?.stockQuantity ?? item.product.stockQuantity;
-      if (liveStock < item.quantity && !settings.allowNegativeStock) {
+      if (liveStock < (wantedUnits.get(item.product.id) ?? 0) && !settings.allowNegativeStock) {
         toast.error(`Insufficient stock for ${item.product.name}`);
         return;
       }
     }
 
     // Expired stock: a cashier is refused; an admin confirms for this bill only.
-    const expiredLines = cart.flatMap((item) => {
-      const issue = getExpiredStockIssue(item.product.id, item.quantity);
+    const expiredLines = [...wantedUnits].flatMap(([productId, units]) => {
+      const issue = getExpiredStockIssue(productId, units);
       return issue
-        ? [`${issue.productName}: ${item.quantity} wanted, ${issue.expiredUnits} expired, ${issue.sellableUnits} in date`]
+        ? [`${issue.productName}: ${units} wanted, ${issue.expiredUnits} expired, ${issue.sellableUnits} in date`]
         : [];
     });
     if (expiredLines.length > 0 && !allowExpired) {

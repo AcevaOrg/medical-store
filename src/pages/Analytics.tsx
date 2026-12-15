@@ -1,4 +1,5 @@
 import { amountPaidBy, paymentParts, paymentSummary } from '@/lib/payments';
+import { orderItemUnits } from '@/lib/packs';
 import { formatPKR } from '@/lib/format';
 import { creditRemainingByOrder } from '@/lib/reports';
 import { csvSafeText } from '@/lib/reportExport';
@@ -189,7 +190,7 @@ export default function Analytics() {
     // Cost as recorded on the sale (returned goods carry their original cost, so they take it back
     // off); lines from before cost tracking fall back to today's product cost.
     const totalCost = filteredItems.reduce((sum, item) => {
-      const unitCost = item.unitCostAtSale ?? productById.get(item.productId)?.costPrice ?? 0;
+      const unitCost = item.unitCostAtSale ?? (productById.get(item.productId)?.costPrice ?? 0) * (item.unitsPerPack ?? 1);
       return sum + unitCost * item.quantity;
     }, 0);
 
@@ -910,7 +911,7 @@ text += `\n*Items:*\n`;
                     <span className="font-medium">
                       {orderItems.filter(item => 
                         filteredOrders.some(o => o.id === item.orderId)
-                      ).reduce((sum, item) => sum + item.quantity, 0)}
+                      ).reduce((sum, item) => sum + orderItemUnits(item), 0)}
                     </span>
                   </div>
                   <div className="flex justify-between">

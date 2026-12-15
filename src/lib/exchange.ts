@@ -46,9 +46,10 @@ export function exchangeBlockReason(order: Order): string | null {
 }
 
 /** Why a bill cannot be edited, or null when it can. */
-export function editBlockReason(order: Order, orders: Order[]): string | null {
+export function editBlockReason(order: Order, orders: Order[], items?: Array<Pick<OrderItem, 'unitsPerPack'>>): string | null {
   if (order.status === 'refunded') return 'This bill was cancelled.';
   if (order.originalOrderId) return 'An exchange cannot be edited. Cancel it and make a new exchange instead.';
+  if (items?.some((i) => i.unitsPerPack)) return 'A bill with pack lines cannot be edited. Cancel it and make a new bill, or use Return / Exchange.';
   if (order.paymentMethod === 'split') return 'A bill paid in several ways cannot be edited. Cancel it and make a new bill instead.';
   if (getActiveExchanges(order.id, orders).length > 0) {
     return 'Items on this bill were returned or exchanged. Cancel the exchange first.';
@@ -86,11 +87,13 @@ export function getReturnableLines(original: Order, orders: Order[], orderItems:
   for (const exchange of getActiveExchanges(original.id, orders)) {
     for (const back of orderItems) {
       if (back.orderId !== exchange.id || back.quantity >= 0) continue;
-      const byProduct = back.productId ? lines.filter((l) => l.item.productId === back.productId) : [];
+      // A pack line is only matched with returns of the same pack size (units and packs differ).
+      const sameSize = (l: ReturnableLine) => (l.item.unitsPerPack ?? 1) === (back.unitsPerPack ?? 1);
+      const byProduct = back.productId ? lines.filter((l) => l.item.productId === back.productId && sameSize(l)) : [];
       const candidates =
         byProduct.length > 0
           ? byProduct
-          : lines.filter((l) => l.item.productSku === back.productSku && l.item.productName === back.productName);
+          : lines.filter((l) => l.item.productSku === back.productSku && l.item.productName === back.productName && sameSize(l));
       let left = -back.quantity;
       for (const line of candidates) {
         const take = Math.min(left, line.sold - line.returned);
@@ -214,7 +217,10 @@ export function computeExchange(args: {
       productSku: r.item.productSku,
       quantity: -r.quantity,
       unitPriceAtSale: r.item.unitPriceAtSale,
-      unitCostAtSale: (r.allocations && averageCost(r.allocations)) ?? r.item.unitCostAtSale,
+      packName: r.item.packName,
+      unitsPerPack: r.item.unitsPerPack,
+      // Per line unit, which is a whole pack on a pack line.
+      unitCostAtSale: r.allocations && averageCost(r.allocations) !== undefined ? averageCost(r.allocations)! * (r.item.unitsPerPack ?? 1) : r.item.unitCostAtSale,
       batchAllocations: r.allocations?.map((a) => ({ ...a, quantity: -a.quantity })),
       discountAmount: -discount,
     });

@@ -30,6 +30,7 @@ import {
   ActivityAction,
   ActivityEntry,
   Product,
+  ProductPack,
   StockBatch,
   SupplierExchange,
   ExpiryExchangeItem,
@@ -150,6 +151,7 @@ import { activityRow, rs } from '@/lib/activityLog';
 import { describeRefusal, findSuspiciousTables, GUARDED_TABLES, type GuardedTable } from '@/lib/snapshotGuard';
 import { billDiscount, computeEditedOrderTotals, computeSaleTotals, lineDiscount, type SaleTotals } from '@/lib/orderMath';
 import { amountPaidBy, cardFeeInside, splitProblem } from '@/lib/payments';
+import { cartKey, cartUnitPrice, cartUnits, orderItemUnits, packLineName, unitsByProduct } from '@/lib/packs';
 import {
   billNumber,
   cancelBlockReason,
@@ -384,9 +386,11 @@ export interface StoreContextType {
 
   // Cart
   cart: CartItem[];
-  addToCart: (product: Product, quantity?: number) => void;
-  updateCartItem: (productId: string, updates: Partial<CartItem>) => void;
-  removeFromCart: (productId: string) => void;
+  /** `pack`: sell that pack of the product (quantity then counts packs). */
+  addToCart: (product: Product, quantity?: number, pack?: ProductPack) => void;
+  /** `key` is the line's cartKey (lib/packs): the product id, plus the pack id on a pack line. */
+  updateCartItem: (key: string, updates: Partial<CartItem>) => void;
+  removeFromCart: (key: string) => void;
   clearCart: () => void;
   globalDiscount: number;
   globalDiscountType: 'fixed' | 'percentage';
@@ -718,6 +722,8 @@ const orderItemRow = (item: OrderItem) => ({
   quantity: item.quantity,
   unit_price_at_sale: item.unitPriceAtSale,
   unit_cost_at_sale: item.unitCostAtSale ?? null,
+  pack_name: item.packName ?? null,
+  units_per_pack: item.unitsPerPack ?? null,
   batch_allocations: item.batchAllocations ?? null,
   discount_amount: item.discountAmount,
 });
@@ -1030,7 +1036,7 @@ const DELTA_RETRY_MS = 60 * 60000;
 const IDLE_BEFORE_REFRESH_MS = 30000;
 const REFRESH_OVERDUE_FACTOR = 3;
 // The database version this app needs (see MULTI_PC_SETUP.sql); uploads wait until it is there.
-const REQUIRED_SCHEMA_VERSION = 10;
+const REQUIRED_SCHEMA_VERSION = 11;
 // Check-in/check-out shifts need version 4, but it is optional: until the database has it, shifts
 // stay on this PC (and upload once it is there) while everything else uploads as usual.
 const SHIFTS_SCHEMA_VERSION = 4;
@@ -1069,7 +1075,7 @@ function generateId(): string {
 
 const CART_DRAFT_KEY = 'pos:cartDraft';
 interface CartDraft {
-  lines: { id: string; quantity: number; discountAmount: number; discountType: 'fixed' | 'percentage' }[];
+  lines: { id: string; packId?: string; quantity: number; discountAmount: number; discountType: 'fixed' | 'percentage' }[];
   globalDiscount: number;
   globalDiscountType: 'fixed' | 'percentage';
   cartTaxOverride: number | null;
@@ -1294,6 +1300,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             expiry_date: p.expiryDate || null,
             barcode: p.barcode || null,
             barcode_enabled: p.barcodeEnabled || false,
+            packs: p.packs && p.packs.length > 0 ? p.packs : null,
           },
           { onConflict: 'id' }
         );
@@ -2982,6 +2989,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (updates.expiryDate !== undefined) dbUpdates.expiry_date = updates.expiryDate || null;
       if (updates.barcode !== undefined) dbUpdates.barcode = updates.barcode || null;
       if (updates.barcodeEnabled !== undefined) dbUpdates.barcode_enabled = updates.barcodeEnabled;
+      if (updates.packs !== undefined) dbUpdates.packs = updates.packs.length > 0 ? updates.packs : null;
 
       // Avoid a DB call with an empty update payload (can cause a 400 in PostgREST).
       if (Object.keys(dbUpdates).length > 0) {
@@ -3219,7 +3227,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   // Cart calculations
   const calculateItemDiscount = (item: CartItem): number =>
-    lineDiscount(item.product.sellingPrice, item.quantity, item.discountAmount, item.discountType);
+    lineDiscount(cartUnitPrice(item), item.quantity, item.discountAmount, item.discountType);
 
   const cartTaxRate = cartTaxOverride ?? settings.taxRate;
 
@@ -3228,7 +3236,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const getCartTotals = (cardFeeRate = 0, cardFeeAmount?: number): SaleTotals =>
     computeSaleTotals({
       lines: cart.map((item) => ({
-        unitPrice: item.product.sellingPrice,
+        unitPrice: cartUnitPrice(item),
         quantity: item.quantity,
         discountAmount: item.discountAmount,
         discountType: item.discountType,
@@ -3252,30 +3260,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const calculateRounding = (): number => getCartTotals().roundingAmount;
 
   // Cart functions
-  const addToCart = (product: Product, quantity = 1) => {
+  const addToCart = (product: Product, quantity = 1, pack?: ProductPack) => {
+    const key = cartKey({ product, pack });
     setCart((prev) => {
-      const existing = prev.find((item) => item.product.id === product.id);
+      const existing = prev.find((item) => cartKey(item) === key);
       if (existing) {
         return prev.map((item) =>
-          item.product.id === product.id
+          cartKey(item) === key
             ? { ...item, quantity: item.quantity + quantity }
             : item
         );
       }
-      return [...prev, { product, quantity, discountAmount: 0, discountType: 'fixed' }];
+      return [...prev, { product, pack, quantity, discountAmount: 0, discountType: 'fixed' }];
     });
   };
 
-  const updateCartItem = (productId: string, updates: Partial<CartItem>) => {
+  // Cart lines are told apart by cartKey: a product's single units and each of its packs are separate lines.
+  const updateCartItem = (key: string, updates: Partial<CartItem>) => {
     setCart((prev) =>
       prev.map((item) =>
-        item.product.id === productId ? { ...item, ...updates } : item
+        cartKey(item) === key ? { ...item, ...updates } : item
       )
     );
   };
 
-  const removeFromCart = (productId: string) => {
-    setCart((prev) => prev.filter((item) => item.product.id !== productId));
+  const removeFromCart = (key: string) => {
+    setCart((prev) => prev.filter((item) => cartKey(item) !== key));
   };
 
   const clearCart = () => {
@@ -3315,7 +3325,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const changes: string[] = [];
     const next = items.map((item) => {
       const live = productsRef.current.find((p) => p.id === item.product.id);
-      if (!live || live.sellingPrice === item.product.sellingPrice) return item;
+      if (!live) return item;
+      if (item.pack) {
+        const livePack = live.packs?.find((x) => x.id === item.pack!.id);
+        // A pack removed meanwhile keeps the price the cashier saw.
+        if (!livePack || livePack.price === item.pack.price) return item;
+        changes.push(`${live.name} (${livePack.name}): ${item.pack.price} -> ${livePack.price}`);
+        return { ...item, product: live, pack: livePack };
+      }
+      if (live.sellingPrice === item.product.sellingPrice) return item;
       changes.push(`${live.name}: ${item.product.sellingPrice} -> ${live.sellingPrice}`);
       return { ...item, product: live };
     });
@@ -3374,8 +3392,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const items: CartItem[] = [];
       for (const l of draft.lines ?? []) {
         const product = byId.get(l.id);
-        if (product && l.quantity > 0) {
-          items.push({ product, quantity: l.quantity, discountAmount: l.discountAmount, discountType: l.discountType });
+        const pack = l.packId ? product?.packs?.find((x) => x.id === l.packId) : undefined;
+        // A pack that was removed meanwhile can't come back.
+        if (product && l.quantity > 0 && (!l.packId || pack)) {
+          items.push({ product, pack, quantity: l.quantity, discountAmount: l.discountAmount, discountType: l.discountType });
         }
       }
       if (items.length === 0) return;
@@ -3399,6 +3419,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const draft: CartDraft = {
         lines: cart.map((i) => ({
           id: i.product.id,
+          packId: i.pack?.id,
           quantity: i.quantity,
           discountAmount: i.discountAmount,
           discountType: i.discountType,
@@ -3666,10 +3687,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const items = withLivePrices(cartItems).items;
     // Expired stock is never sold by accident. An admin can allow it for one bill.
     const expiredSold: string[] = [];
-    for (const item of items) {
-      const issue = getExpiredStockIssue(item.product.id, item.quantity);
+    // Per product, in single units: a product may be on the bill as units and as packs.
+    for (const [productId, soldUnits] of unitsByProduct(items)) {
+      const issue = getExpiredStockIssue(productId, soldUnits);
       if (!issue) continue;
-      expiredSold.push(`${issue.productName} (${issue.expiredUnits} expired of ${item.quantity} sold)`);
+      expiredSold.push(`${issue.productName} (${issue.expiredUnits} expired of ${soldUnits} sold)`);
       if (!options.allowExpired || user?.role !== 'admin') {
         throw new Error(
           `${issue.productName}: ${issue.expiredUnits} unit${issue.expiredUnits === 1 ? ' is' : 's are'} expired, only ${issue.sellableUnits} in date. ${
@@ -3690,7 +3712,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // The same figures the cart and the pay window showed, worked out by the same function.
     const sale = computeSaleTotals({
       lines: items.map((item) => ({
-        unitPrice: item.product.sellingPrice,
+        unitPrice: cartUnitPrice(item),
         quantity: item.quantity,
         discountAmount: item.discountAmount,
         discountType: item.discountType,
@@ -3756,12 +3778,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const saleMoves: Array<{ productId: string; moves: StockMove[]; reason: string }> = [];
     // What the cloud needs for this sale is gathered here and uploaded as one call (see 'sale').
     const upload = CLOUD_URL ? { movements: [] as StockMovement[], ledger: [] as CustomerTransaction[] } : null;
-    const lineByLine = new Set(items.map((i) => i.product.id)).size !== items.length;
+    const lineByLine = new Set(items.map((i) => i.product.id)).size !== items.length; // e.g. units and a pack of one product
     const newOrderItems: OrderItem[] = items.map((item, index) => {
       const product = productById(productsRef.current, item.product.id);
       const allocations = product
-        ? pickBatches(stockBatchesRef.current, product.id, item.quantity, product.costPrice, todayLocal(), !!options.allowExpired)
+        ? pickBatches(stockBatchesRef.current, product.id, cartUnits(item), product.costPrice, todayLocal(), !!options.allowExpired)
         : undefined;
+      const perPack = item.pack?.unitsPerPack ?? 1;
       if (product && allocations) {
         const entry = { productId: product.id, moves: allocationMoves(allocations, -1), reason: 'Sale' };
         if (lineByLine) moveStockMany([entry], order.id, upload?.movements);
@@ -3771,11 +3794,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         id: generateId(),
         orderId: order.id,
         productId: item.product.id,
-        productName: item.product.name,
+        productName: item.pack ? packLineName(item.product, item.pack) : item.product.name,
         productSku: item.product.sku,
         quantity: item.quantity,
-        unitPriceAtSale: item.product.sellingPrice,
-        unitCostAtSale: (allocations && averageCost(allocations)) ?? item.product.costPrice,
+        unitPriceAtSale: cartUnitPrice(item),
+        packName: item.pack?.name,
+        unitsPerPack: item.pack?.unitsPerPack,
+        // Cost of what was sold per line unit: of a whole pack on a pack line.
+        unitCostAtSale: perPack * ((allocations && averageCost(allocations)) ?? item.product.costPrice),
         batchAllocations: allocations,
         discountAmount: itemDiscounts[index],
       };
@@ -3950,7 +3976,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       id
     );
     for (const item of relatedItems) {
-      if (!item.batchAllocations) await adjustProductStock(item.productId, item.quantity, cancelReason, id);
+      if (!item.batchAllocations) await adjustProductStock(item.productId, orderItemUnits(item), cancelReason, id);
     }
 
     await updateOrder(id, { status: 'refunded' });
@@ -3986,7 +4012,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return false;
     }
     // Cancelled bills, exchanges, and bills with exchanges against them can't be changed.
-    const blocked = editBlockReason(existingOrder, orders);
+    const blocked = editBlockReason(existingOrder, orders, orderItems.filter((item) => item.orderId === id));
     if (blocked) {
       toast.error(blocked);
       return false;
@@ -4249,10 +4275,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (line.item.batchAllocations) {
         const exchangeIds = new Set(getActiveExchanges(original.id, orders).map((o) => o.id));
         const returnedBefore = orderItems
-          .filter((i) => exchangeIds.has(i.orderId) && i.quantity < 0 && i.productId === line.item.productId)
+          .filter(
+            (i) =>
+              exchangeIds.has(i.orderId) &&
+              i.quantity < 0 &&
+              i.productId === line.item.productId &&
+              (i.unitsPerPack ?? 1) === (line.item.unitsPerPack ?? 1)
+          )
           .flatMap((i) => i.batchAllocations ?? []);
-        const { released } = releaseAllocations(remainingAllocations(line.item.batchAllocations, returnedBefore), quantity);
-        if (released.reduce((sum, a) => sum + a.quantity, 0) === quantity) allocations = released;
+        // Batches count single units: a pack line gives back `quantity` packs of its size.
+        const unitsBack = quantity * (line.item.unitsPerPack ?? 1);
+        const { released } = releaseAllocations(remainingAllocations(line.item.batchAllocations, returnedBefore), unitsBack);
+        if (released.reduce((sum, a) => sum + a.quantity, 0) === unitsBack) allocations = released;
       }
       returnInputs.push({ item: line.item, alreadyReturned: line.returned, quantity, allocations });
     }
@@ -4282,7 +4316,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!settings.allowNegativeStock) {
       const deltas = new Map<string, number>();
       for (const r of returnInputs) {
-        if (r.item.productId) deltas.set(r.item.productId, (deltas.get(r.item.productId) || 0) + r.quantity);
+        if (r.item.productId) deltas.set(r.item.productId, (deltas.get(r.item.productId) || 0) + r.quantity * (r.item.unitsPerPack ?? 1));
       }
       for (const n of newInputs) deltas.set(n.productId, (deltas.get(n.productId) || 0) - n.quantity);
       for (const [productId, delta] of deltas) {
@@ -4380,7 +4414,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       id
     );
     for (const item of exchangeItems) {
-      if (!item.batchAllocations) await adjustProductStock(item.productId, -item.quantity, item.quantity < 0 ? 'Exchange return' : 'Exchange', id);
+      if (!item.batchAllocations) await adjustProductStock(item.productId, -orderItemUnits(item), item.quantity < 0 ? 'Exchange return' : 'Exchange', id);
     }
 
     // Settled on the customer's account: what they owe goes up, or a refund takes it down.
