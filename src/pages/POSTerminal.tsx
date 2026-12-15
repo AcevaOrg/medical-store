@@ -1,6 +1,6 @@
 import { cartKey, unitsByProduct } from '@/lib/packs';
 import { paymentSummary } from '@/lib/payments';
-import { roundQty } from '@/lib/quantity';
+import { roundQty, stepWithinStock } from '@/lib/quantity';
 import { useEffect, useRef, useState, useCallback, useMemo, useDeferredValue } from 'react';
 import { CustomerPicker } from '@/components/pos/CustomerPicker';
 import { useCart, useCatalog, useLedgers, useSales, useSettings, useShift, useStoreActions } from '@/contexts/storeSlices';
@@ -277,10 +277,14 @@ export default function POSTerminal() {
    */
   const addCheckedToCart = (product: Product, pack?: ProductPack): boolean => {
     // Single units of the product already in the cart (as units and as packs), plus what is added now.
-    const addUnits = pack?.unitsPerPack ?? 1;
-    const wanted = roundQty((unitsByProduct(cart).get(product.id) ?? 0) + addUnits);
-    const stock = products.find((p) => p.id === product.id)?.stockQuantity ?? product.stockQuantity;
-    if (wanted > stock && !settings.allowNegativeStock) {
+    const live = products.find((p) => p.id === product.id);
+    const stock = live?.stockQuantity ?? product.stockQuantity;
+    const inCart = unitsByProduct(cart).get(product.id) ?? 0;
+    // Goods sold by weight: when less than 1 is left, the last fraction is added instead of refusing.
+    const byWeight = !!(live?.allowDecimal ?? product.allowDecimal) && !pack;
+    const addUnits = byWeight ? stepWithinStock(1, inCart, stock, true) : pack?.unitsPerPack ?? 1;
+    const wanted = roundQty(inCart + addUnits);
+    if ((byWeight ? addUnits <= 0 : wanted > stock) && !settings.allowNegativeStock) {
       toast.error(pack ? `Only ${stock} units in stock, a ${pack.name} needs ${addUnits}.` : 'Out of stock');
       return false;
     }
@@ -293,7 +297,7 @@ export default function POSTerminal() {
       }
       toast.warning(`${product.name} has expired stock (${detail}). You will be asked to confirm at payment.`);
     }
-    addToCart(product, 1, pack);
+    addToCart(product, byWeight ? addUnits : 1, pack);
     return true;
   };
 
@@ -613,13 +617,16 @@ export default function POSTerminal() {
         e.preventDefault();
         const lastItem = cart[cart.length - 1];
         if (e.key === '+' || e.key === 'Add') {
-          const newQty = roundQty(lastItem.quantity + 1);
-          const liveStock =
-            products.find((p) => p.id === lastItem.product.id)?.stockQuantity ?? lastItem.product.stockQuantity;
+          const liveProduct = products.find((p) => p.id === lastItem.product.id);
+          const liveStock = liveProduct?.stockQuantity ?? lastItem.product.stockQuantity;
           // Single units across every cart line of the product.
-          const wantedUnits = roundQty((unitsByProduct(cart).get(lastItem.product.id) ?? 0) + (lastItem.pack?.unitsPerPack ?? 1));
+          const inCart = unitsByProduct(cart).get(lastItem.product.id) ?? 0;
+          const byWeight = !!(liveProduct?.allowDecimal ?? lastItem.product.allowDecimal) && !lastItem.pack;
+          const step = byWeight ? stepWithinStock(1, inCart, liveStock, true) : 1;
+          const newQty = roundQty(lastItem.quantity + step);
+          const wantedUnits = roundQty(inCart + (byWeight ? step : lastItem.pack?.unitsPerPack ?? 1));
           const expiredIssue = getExpiredStockIssue(lastItem.product.id, wantedUnits);
-          if (liveStock < wantedUnits && !settings.allowNegativeStock) {
+          if ((byWeight ? step <= 0 : liveStock < wantedUnits) && !settings.allowNegativeStock) {
             toast.error('Cannot add more: Out of stock');
           } else if (expiredIssue && !isAdmin) {
             toast.error(`${lastItem.product.name}: only ${expiredIssue.sellableUnits} in date. Ask an admin.`);

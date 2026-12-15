@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hasValidPrecision, parseQuantity, quantityProblem, roundQty, sumQty } from './quantity';
+import { hasValidPrecision, parseQuantity, quantityProblem, roundQty, stepWithinStock, sumQty } from './quantity';
 
 describe('quantities', () => {
   it('rounds to 3 decimals so sums do not drift', () => {
@@ -30,5 +30,17 @@ describe('quantities', () => {
     expect(parseQuantity('-1', true)).toBeNull();
     expect(parseQuantity('', true)).toBeNull();
     expect(parseQuantity('1.2345', true)).toBeNull();
+  });
+});
+
+describe('stepWithinStock', () => {
+  it('lets the last fraction of a weight product be added', () => {
+    expect(stepWithinStock(1, 0, 0.5, true)).toBe(0.5);
+    expect(stepWithinStock(1, 0.5, 2, true)).toBe(1);
+    expect(stepWithinStock(1, 2, 2, true)).toBe(0);
+    expect(stepWithinStock(1, 0.1 + 0.2, 1, true)).toBe(0.7);
+  });
+  it('leaves whole-unit products to the normal stock check', () => {
+    expect(stepWithinStock(1, 0, 0.5, false)).toBe(1);
   });
 });

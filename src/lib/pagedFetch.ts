@@ -38,8 +38,9 @@ export async function fetchAllById<T extends { id: string }>(
     if (rows.length === 0) break;
     for (const row of rows) byId.set(row.id, row);
     const lastId = rows[rows.length - 1].id;
-    // Ids must move forward, or this would never end.
-    if (afterId !== null && lastId <= afterId) break;
+    // The cursor must move, or this would never end. Only "same id again" is checked: the server
+    // orders ids by the database's rules, which can differ from JavaScript's string order.
+    if (afterId !== null && lastId === afterId) break;
     afterId = lastId;
   }
   return [...byId.values()];

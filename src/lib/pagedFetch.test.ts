@@ -42,6 +42,17 @@ describe('fetchAllById', () => {
     for (const { id } of ids(2000)) expect(seen.has(id)).toBe(true);
   });
 
+  it('keeps going when the server orders ids differently from JavaScript', async () => {
+    // A database collation that ignores hyphens sorts "ab" before "a-z"; JavaScript sorts "a-z" first.
+    const order = ['aa', 'ab', 'a-z', 'ac'];
+    const fetchPage = async ({ afterId, limit }: PageRequest) => {
+      const start = afterId === null ? 0 : order.indexOf(afterId) + 1;
+      return { rows: order.slice(start, start + limit).map((id) => ({ id })) };
+    };
+    const result = await fetchAllById(fetchPage, 2);
+    expect(result.map((r) => r.id)).toEqual(order);
+  });
+
   it('returns an empty list for an empty table with one request', async () => {
     const table = fakeTable([]);
     expect(await fetchAllById(table.fetchPage, 1000)).toEqual([]);

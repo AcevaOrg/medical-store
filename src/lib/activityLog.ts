@@ -22,6 +22,7 @@ export const ACTIVITY_LABELS: Record<ActivityAction, string> = {
   stock_written_off: 'Stock written off',
   stock_returned: 'Stock returned to supplier',
   settings_changed: 'Settings changed',
+  sync_change_discarded: 'Unsent change discarded',
 };
 
 export const ACTIVITY_ACTIONS = Object.keys(ACTIVITY_LABELS) as ActivityAction[];

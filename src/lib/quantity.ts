@@ -38,3 +38,14 @@ export function parseQuantity(text: string, allowDecimal: boolean): number | nul
   const n = Number(t);
   return quantityProblem(n, allowDecimal) === null ? n : null;
 }
+
+/**
+ * How much one click of "add" / "+" may add. Whole-unit products add the full step (the stock check
+ * refuses it when there isn't enough). A product sold by weight adds what is left when less than a
+ * full step remains, so the last 0.5 kg can still be sold; 0 means nothing is left to add.
+ */
+export function stepWithinStock(step: number, unitsInCart: number, stock: number, allowDecimal: boolean): number {
+  if (!allowDecimal) return step;
+  const room = roundQty(stock - unitsInCart);
+  return room >= step ? step : Math.max(0, room);
+}

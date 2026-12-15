@@ -208,6 +208,13 @@ export interface ReplaceHistoryOptions {
   isProtected?: (table: 'orders' | 'orderItems', id: string) => boolean;
   /** Whether the cloud copy has bill history (false: the table is missing, leave it alone). */
   logs?: boolean;
+  /**
+   * Bills made at or after this time (ISO) are never removed: they were saved here while the cloud
+   * copy was being fetched or written, so the copy can't know them. Items go with their bill.
+   */
+  protectNewerThan?: string;
+  /** Rows not to overwrite with the cloud's version (changed here since the copy was fetched). */
+  skipWrite?: (table: 'orders' | 'orderItems', id: string) => boolean;
 }
 
 /**
@@ -217,27 +224,54 @@ export interface ReplaceHistoryOptions {
  * till stays usable meanwhile.
  */
 export async function replaceHistory(cloud: HistoryBundle, options: ReplaceHistoryOptions = {}): Promise<void> {
-  const { isProtected, logs = true } = options;
+  const { isProtected, logs = true, protectNewerThan, skipWrite } = options;
   const keepOf = (rows: Array<{ id: string }>) => new Set<string>(rows.map((r) => r.id));
   const sweep = async (table: 'orders' | 'orderItems', rows: Array<{ id: string }>) => {
     const dbTable = table === 'orders' ? db.orders : db.orderItems;
     const keep = keepOf(rows);
-    const stale = ((await dbTable.toCollection().primaryKeys()) as string[]).filter(
+    let stale = ((await dbTable.toCollection().primaryKeys()) as string[]).filter(
       (id) => !keep.has(id) && !isProtected?.(table, id)
     );
+    if (protectNewerThan && stale.length > 0) {
+      // Looked up right here, after the slow part: a bill saved a moment ago must survive.
+      const recent = new Set((await db.orders.where('createdAt').aboveOrEqual(protectNewerThan).primaryKeys()) as string[]);
+      if (table === 'orders') {
+        stale = stale.filter((id) => !recent.has(id));
+      } else {
+        const kept: string[] = [];
+        for (let i = 0; i < stale.length; i += CHUNK) {
+          const ids = stale.slice(i, i + CHUNK);
+          const lines = await db.orderItems.bulkGet(ids);
+          ids.forEach((id, n) => {
+            const line = lines[n];
+            if (!line || !recent.has(line.orderId)) kept.push(id);
+          });
+        }
+        stale = kept;
+      }
+    }
     for (let i = 0; i < stale.length; i += CHUNK) await dbTable.bulkDelete(stale.slice(i, i + CHUNK));
   };
-  const write = async <R extends { id: string }>(put: (rows: R[]) => Promise<unknown>, rows: R[]) => {
+  const write = async <R extends { id: string }>(
+    table: 'orders' | 'orderItems',
+    put: (rows: R[]) => Promise<unknown>,
+    rows: R[]
+  ) => {
     for (let i = 0; i < rows.length; i += CHUNK) {
-      await put(rows.slice(i, i + CHUNK));
+      await put(rows.slice(i, i + CHUNK).filter((r) => !skipWrite?.(table, r.id)));
       await yieldToUi();
     }
   };
   await sweep('orders', cloud.orders);
-  await write((r) => db.orders.bulkPut(r), cloud.orders);
+  await write('orders', (r) => db.orders.bulkPut(r), cloud.orders);
   await sweep('orderItems', cloud.orderItems);
-  await write((r) => db.orderItems.bulkPut(r), cloud.orderItems);
-  if (logs) await write((r) => db.orderEditLogs.bulkPut(r), cloud.orderEditLogs);
+  await write('orderItems', (r) => db.orderItems.bulkPut(r), cloud.orderItems);
+  if (logs) {
+    for (let i = 0; i < cloud.orderEditLogs.length; i += CHUNK) {
+      await db.orderEditLogs.bulkPut(cloud.orderEditLogs.slice(i, i + CHUNK));
+      await yieldToUi();
+    }
+  }
 }
 
 /** Orders newer than the cut-off, or ones memory already holds (so an open bill keeps updating). */

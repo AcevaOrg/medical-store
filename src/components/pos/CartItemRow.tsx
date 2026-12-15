@@ -18,7 +18,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { formatPKR } from '@/lib/format';
 import { lineDiscount, type DiscountType } from '@/lib/orderMath';
 import { useScanGuard } from '@/lib/scanGuard';
-import { parseQuantity, roundQty } from '@/lib/quantity';
+import { parseQuantity, roundQty, stepWithinStock } from '@/lib/quantity';
 
 interface CartItemRowProps {
   item: CartItem;
@@ -82,7 +82,18 @@ export function CartItemRow({ item }: CartItemRowProps) {
   };
 
   const handleQuantityChange = (delta: number) => {
-    const newQty = roundQty(item.quantity + delta);
+    let step = delta;
+    if (delta > 0 && decimalOk && !settings.allowNegativeStock) {
+      // Goods sold by weight: add what is left when less than a full step remains.
+      const stock = products.find((p) => p.id === item.product.id)?.stockQuantity ?? item.product.stockQuantity;
+      const inCart = cart.filter((i) => i.product.id === item.product.id).reduce((sum, i) => sum + cartUnits(i), 0);
+      step = stepWithinStock(delta, inCart, stock, true);
+      if (step <= 0) {
+        toast.error(`Only ${stock} units in stock`);
+        return;
+      }
+    }
+    const newQty = roundQty(item.quantity + step);
     if (newQty <= 0) {
       removeFromCart(key);
     } else {

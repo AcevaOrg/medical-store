@@ -61,7 +61,7 @@ export function Sidebar() {
   const { user, logout, isAdmin } = useAuth();
   const settings = useSettings();
   const syncStatus = useSyncStatus();
-  const { manualSync, forceCloudRefresh, renameSkuOfFailedProduct } = useStoreActions();
+  const { manualSync, forceCloudRefresh, renameSkuOfFailedProduct, discardFailedChange } = useStoreActions();
   const { theme, toggle } = useTheme();
   const location = useLocation();
   const [isMobileOpen, setIsMobileOpen] = useState(false);
@@ -217,6 +217,7 @@ export function Sidebar() {
             onRetry={() => void manualSync()}
             onForce={() => forceCloudRefresh()}
             onRenameSku={renameSkuOfFailedProduct}
+            onDiscard={discardFailedChange}
           />
 
           <Button
@@ -324,6 +325,7 @@ function SyncProblemsDialog({
   onRetry,
   onForce,
   onRenameSku,
+  onDiscard,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -332,6 +334,7 @@ function SyncProblemsDialog({
   onRetry: () => void;
   onForce: () => Promise<void>;
   onRenameSku: (changeId: string, sku: string) => boolean;
+  onDiscard: (changeId: string) => boolean;
 }) {
   const [newSkus, setNewSkus] = useState<Record<string, string>>({});
   const [typed, setTyped] = useState('');
@@ -377,12 +380,30 @@ function SyncProblemsDialog({
                       </Button>
                     </div>
                   )}
+                  {isAdmin && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="mt-1 h-7 px-2 text-xs text-destructive hover:text-destructive"
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            `Give up uploading this change (${change.label})?\n\nIt stays on this PC only, so other PCs will never get it. Do this only if it cannot be fixed.`
+                          )
+                        ) {
+                          onDiscard(change.id);
+                        }
+                      }}
+                    >
+                      Discard this change
+                    </Button>
+                  )}
                 </li>
               ))}
             </ul>
             <p className="text-xs text-muted-foreground">
-              Until these upload, this PC will not replace its data with the cloud copy. If the same
-              error keeps coming back, send this list to your support contact.
+              Until these upload or are discarded, this PC will not take other PCs' changes from the
+              cloud. If the same error keeps coming back, send this list to your support contact.
             </p>
           </div>
         )}

@@ -461,6 +461,11 @@ export interface StoreContextType {
   importCustomers: (rows: ImportCustomerRow[]) => number;
   /** Gives a product that another PC's SKU blocked a new SKU, then uploads it again. */
   renameSkuOfFailedProduct: (changeId: string, sku: string) => boolean;
+  /**
+   * Admin: gives up on a change the database keeps rejecting, so it no longer blocks this PC from
+   * receiving other PCs' changes. The change stays on this PC only, until a repair from the cloud.
+   */
+  discardFailedChange: (changeId: string) => boolean;
   /** Loads bills (and their lines and history) that may be older than memory holds. */
   ensureBillsLoaded: (ids: string[]) => Promise<void>;
   syncStatus: SyncStatus;
@@ -1950,7 +1955,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
    * every local change is uploaded, no upload is running or started meanwhile, and nothing was
    * changed on this device while it was being fetched.
    */
-  const isSafeToApplyCloudCopy = useCallback((startedAt: number, before: typeof dataRef.current) => {
+  const isSafeToApplyCloudCopy = useCallback((startedAt: number, before: typeof dataRef.current, ignoreParked = false) => {
     const { writesInFlight, lastWriteStartedAt } = getCloudWriteActivity();
     const now = dataRef.current;
     return (
@@ -1958,7 +1963,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       // Shifts held for the database update don't count: the cloud copy is merged with them.
       // Changes the database rejected DO count: the cloud doesn't have them, so replacing local
       // data with the cloud copy would erase them for good.
-      pendingSyncOpsRef.current.every((op) => !op.parked && isOnHold(op)) &&
+      // (An admin's backed-up "replace with the cloud copy" is the one case that gives them up.)
+      pendingSyncOpsRef.current.every((op) => (ignoreParked && op.parked) || (!op.parked && isOnHold(op))) &&
       !processingRef.current &&
       writesInFlight === 0 &&
       lastWriteStartedAt < startedAt &&
@@ -2073,17 +2079,38 @@ export function StoreProvider({ children }: { children: ReactNode }) {
    * recent ones), and rows deleted in the cloud are deleted there. Done before the final safety
    * check: it only touches bills memory does not hold, so it can't clash with anything being edited.
    */
-  const saveOlderBills = useCallback(async (copy: CloudCopy) => {
+  const saveOlderBills = useCallback(async (copy: CloudCopy, startedAt: number) => {
     if (copy.kind === 'full') {
       const snap = copy.snapshot;
+      // What memory held when writing began, by object: a row that is new or a different object
+      // later was saved or edited on this PC meanwhile, and must not be removed or overwritten.
       const held = {
-        orders: new Set(dataRef.current.orders.map((o) => o.id)),
-        orderItems: new Set(dataRef.current.orderItems.map((i) => i.id)),
+        orders: new Map(dataRef.current.orders.map((o) => [o.id, o] as const)),
+        orderItems: new Map(dataRef.current.orderItems.map((i) => [i.id, i] as const)),
+      };
+      // Rebuilt only when memory's list changes, so checking each of many rows stays cheap.
+      const cache: Record<'orders' | 'orderItems', { list: unknown; map: Map<string, unknown> }> = {
+        orders: { list: null, map: new Map() },
+        orderItems: { list: null, map: new Map() },
+      };
+      const liveOf = (table: 'orders' | 'orderItems') => {
+        const list = table === 'orders' ? dataRef.current.orders : dataRef.current.orderItems;
+        if (cache[table].list !== list) cache[table] = { list, map: new Map<string, unknown>(list.map((r) => [r.id, r] as const)) };
+        return cache[table].map;
       };
       await replaceHistory(
         { orders: snap.orders, orderItems: snap.orderItems, orderEditLogs: snap.orderEditLogs ?? [] },
-        // Rows saved on this PC while the copy was being written are not stale.
-        { isProtected: (table, id) => (table === 'orders' ? held.orders.has(id) : held.orderItems.has(id)), logs: snap.orderEditLogs !== null }
+        {
+          // Looked up when each sweep runs, not when this started: a sale made meanwhile is in memory by then.
+          isProtected: (table, id) => held[table].has(id) || liveOf(table).has(id),
+          skipWrite: (table, id) => {
+            const now = liveOf(table).get(id);
+            return now !== undefined && now !== held[table].get(id);
+          },
+          // The fetch began at startedAt: any bill saved here since is unknown to the copy.
+          protectNewerThan: new Date(startedAt).toISOString(),
+          logs: snap.orderEditLogs !== null,
+        }
       );
       return;
     }
@@ -2109,14 +2136,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     before: typeof dataRef.current,
     force = false
   ): Promise<'applied' | 'unsafe' | 'refused'> => {
-    if (!signedInRef.current || !isSafeToApplyCloudCopy(startedAt, before)) return 'unsafe';
+    if (!signedInRef.current || !isSafeToApplyCloudCopy(startedAt, before, force)) return 'unsafe';
     if (copy.kind === 'full') {
       const stored = { orders: await db.orders.count(), orderItems: await db.orderItems.count() };
       if (!acceptCloudCopy(copy.snapshot, force, stored)) return 'refused';
     }
-    await saveOlderBills(copy);
+    // Counting took a moment: check again right before anything is written or removed.
+    if (!signedInRef.current || !isSafeToApplyCloudCopy(startedAt, before, force)) return 'unsafe';
+    await saveOlderBills(copy, startedAt);
     // Writing took a while: make sure nothing was changed here meanwhile.
-    if (!signedInRef.current || !isSafeToApplyCloudCopy(startedAt, before)) return 'unsafe';
+    if (!signedInRef.current || !isSafeToApplyCloudCopy(startedAt, before, force)) return 'unsafe';
     if (copy.kind === 'full') {
       applyCloudSnapshot(copy.snapshot);
       rememberMarker(copy.serverTime);
@@ -2136,7 +2165,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
     const startedAt = Date.now();
     const before = dataRef.current;
-    if (!isSafeToApplyCloudCopy(startedAt - 1, before)) return false;
+    if (!isSafeToApplyCloudCopy(startedAt - 1, before, !!options?.force)) return false;
     cloudLoadInProgressRef.current = true;
     try {
       await loadMarker();
@@ -5637,6 +5666,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return true;
   };
 
+  const discardFailedChange = (changeId: string): boolean => {
+    if (user?.role !== 'admin') {
+      toast.error('Only an admin can discard an unsent change.');
+      return false;
+    }
+    const op = pendingSyncOpsRef.current.find((o) => o.id === changeId && o.parked);
+    if (!op) {
+      toast.error('That change is no longer waiting.');
+      return false;
+    }
+    logActivity('sync_change_discarded', 'sync', changeId, `Gave up uploading: ${describeSyncOp(op.type)} (${op.lastError ?? 'rejected by the database'})`, {
+      type: op.type,
+      error: op.lastError ?? null,
+      since: op.createdAt,
+    });
+    updateQueue((ops) => ops.filter((o) => o.id !== changeId));
+    toast.success('Change discarded. It stays on this PC only; a repair from the cloud will remove it.');
+    return true;
+  };
+
   const forceCloudRefresh = useCallback(async () => {
     if (!user) return;
     await processPendingSyncQueue();
@@ -5650,9 +5699,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
     }
     const applied = await refreshFromCloudRef.current({ force: true });
-    if (applied) toast.success('This PC now matches the cloud copy.');
+    if (applied) {
+      // The replaced data no longer contains what these were about (it is in the backup just made).
+      if (pendingSyncOpsRef.current.some((op) => op.parked)) updateQueue((ops) => ops.filter((op) => !op.parked));
+      toast.success('This PC now matches the cloud copy.');
+    }
     else toast.error('Could not replace this PC\'s data with the cloud copy. Check the connection and that nothing is waiting to upload, then try again.');
-  }, [user, processPendingSyncQueue]);
+  }, [user, processPendingSyncQueue, updateQueue]);
 
   // `shiftsDb` is read so the counts below follow the database becoming ready for shifts.
   const shiftsWaiting = shiftsDb === 'ready' ? 0 : pendingSyncOps.filter((op) => !op.parked && isShiftOp(op)).length;
@@ -5789,6 +5842,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         forceCloudRefresh,
         ensureBillsLoaded,
         renameSkuOfFailedProduct,
+        discardFailedChange,
         removeBatchStock,
         importProducts,
         importCustomers,

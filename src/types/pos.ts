@@ -418,7 +418,8 @@ export type ActivityAction =
   | 'batch_edited'
   | 'stock_written_off'
   | 'stock_returned'
-  | 'settings_changed';
+  | 'settings_changed'
+  | 'sync_change_discarded';
 
 export interface ActivityEntry {
   id: string;
