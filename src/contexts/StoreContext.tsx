@@ -73,6 +73,7 @@ import {
 import { db, loadArrayFromDexie, saveSettingsToDexie, loadSettingsFromDexie } from '@/db/db';
 import { createTableWriter, dexieRowStore, type TableWriter } from '@/lib/localPersist';
 import { nextSeq, restoreQueue } from '@/lib/syncQueue';
+import { mergeRows } from '@/lib/mergeRows';
 import { billDiscount, computeEditedOrderTotals, lineDiscount } from '@/lib/orderMath';
 import {
   billNumber,
@@ -750,8 +751,16 @@ async function loadTable<K extends keyof typeof writers>(name: K): Promise<Write
   return rows;
 }
 
+// How often the background check runs (it uploads anything waiting, or decides on a full reload).
 const BACKGROUND_REFRESH_MS = 60000;
-const FULL_REFRESH_WHEN_LIVE_MS = 10 * 60000;
+// A full reload of every table from the cloud. While the live connection is up, other PCs' changes
+// arrive on their own and this is only a safety net; without it, it is the only way changes arrive.
+const FULL_REFRESH_WHEN_LIVE_MS = 60 * 60000;
+const FULL_REFRESH_WHEN_NOT_LIVE_MS = 3 * 60000;
+// A reload waits for a quiet till: an empty cart and no change of this PC for this long. It is not
+// put off for ever though: after this many times the interval it happens regardless.
+const IDLE_BEFORE_REFRESH_MS = 30000;
+const REFRESH_OVERDUE_FACTOR = 3;
 // The database version this app needs (see MULTI_PC_SETUP.sql); uploads wait until it is there.
 const REQUIRED_SCHEMA_VERSION = 5;
 // Check-in/check-out shifts need version 4, but it is optional: until the database has it, shifts
@@ -800,6 +809,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [orderItems, setOrderItems] = useState<OrderItem[]>([]);
   const [settings, setSettings] = useState<StoreSettings>(DEFAULT_SETTINGS);
   const [cart, setCart] = useState<CartItem[]>([]);
+  const cartRef = useRef(cart);
+  cartRef.current = cart;
   const [globalDiscount, setGlobalDiscountState] = useState(0);
   const [globalDiscountType, setGlobalDiscountType] = useState<'fixed' | 'percentage'>('fixed');
   // Tax % typed for the open sale; null = use the store's tax rate (settings.taxRate).
@@ -905,6 +916,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const liveBufferRef = useRef<LiveChange[]>([]);
   const flushLiveBufferRef = useRef<() => void>(() => {});
   const lastFullRefreshRef = useRef(0);
+  // When this PC last saved a change, so a background reload can wait for a quiet moment.
+  const lastLocalChangeRef = useRef(0);
 
   const scheduleSync = useCallback((delayMs: number) => {
     if (pendingSyncTimer.current !== null) window.clearTimeout(pendingSyncTimer.current);
@@ -919,6 +932,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // the internet is down. (Writing directly could let an older queued change land after a newer one.)
   const enqueuePendingSync = useCallback(
     (type: PendingSyncOperationType, payload: any) => {
+      lastLocalChangeRef.current = Date.now();
       updateQueue((ops) => [
         ...ops,
         { id: generateId(), type, payload, createdAt: new Date().toISOString(), retryCount: 0, seq: nextSeq() },
@@ -1545,50 +1559,50 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Bill history entries found only on this PC that were queued for upload this session.
   const editLogsQueuedRef = useRef(new Set<string>());
 
-  /** Replaces local data with the cloud copy, table by table, skipping tables that did not change. */
+  /**
+   * Brings the cloud copy in, table by table. Each table is merged row by row (see lib/mergeRows):
+   * a row whose data is the same keeps this device's object and a table with no differences is
+   * left alone, so screens and the local database only deal with what really changed. (Comparing
+   * whole tables as text, and replacing every row, used to freeze the till for longer every year.)
+   */
   const applyCloudSnapshot = useCallback((snap: CloudSnapshot) => {
     const current = dataRef.current;
-    const changed = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b);
-    if (changed(current.categories, snap.categories)) setCategories(snap.categories);
+    setCategories((prev) => mergeRows(prev, snap.categories));
     // Missing optional tables keep the local copy.
-    if (snap.units && changed(current.units, snap.units)) setUnits(snap.units);
-    if (changed(current.products, snap.products)) setProducts(snap.products);
-    if (changed(current.orders, snap.orders)) setOrders(snap.orders);
-    if (changed(current.orderItems, snap.orderItems)) setOrderItems(snap.orderItems);
+    if (snap.units) setUnits((prev) => mergeRows(prev, snap.units!));
+    setProducts((prev) => mergeRows(prev, snap.products));
+    setOrders((prev) => mergeRows(prev, snap.orders));
+    setOrderItems((prev) => mergeRows(prev, snap.orderItems));
     if (snap.settings) {
       const next = { ...snap.settings, cardFeePercent: snap.settings.cardFeePercent ?? DEFAULT_SETTINGS.cardFeePercent };
-      if (changed(current.settings, next)) setSettings(next);
+      if (JSON.stringify(current.settings) !== JSON.stringify(next)) setSettings(next);
     }
-    if (changed(current.customers, snap.customers)) setCustomers(snap.customers);
-    if (changed(current.customerTransactions, snap.customerTransactions)) setCustomerTransactions(snap.customerTransactions);
-    if (snap.customerReminders && changed(current.customerReminders, snap.customerReminders)) setCustomerReminders(snap.customerReminders);
-    if (snap.suppliers && changed(current.suppliers, snap.suppliers)) setSuppliers(snap.suppliers);
-    if (snap.supplierPurchases && changed(current.supplierPurchases, snap.supplierPurchases)) setSupplierPurchases(snap.supplierPurchases);
-    if (snap.supplierPaymentSchedules && changed(current.supplierPaymentSchedules, snap.supplierPaymentSchedules)) {
-      setSupplierPaymentSchedules(snap.supplierPaymentSchedules);
+    setCustomers((prev) => mergeRows(prev, snap.customers));
+    setCustomerTransactions((prev) => mergeRows(prev, snap.customerTransactions));
+    if (snap.customerReminders) setCustomerReminders((prev) => mergeRows(prev, snap.customerReminders!));
+    if (snap.suppliers) setSuppliers((prev) => mergeRows(prev, snap.suppliers!));
+    if (snap.supplierPurchases) setSupplierPurchases((prev) => mergeRows(prev, snap.supplierPurchases!));
+    if (snap.supplierPaymentSchedules) {
+      setSupplierPaymentSchedules((prev) => mergeRows(prev, snap.supplierPaymentSchedules!));
     }
     // Merged: shifts not uploaded yet (e.g. held until the database has the shift tables) stay.
-    if (snap.cashShifts) {
-      const next = mergeCloudShifts(snap.cashShifts, current.cashShifts);
-      if (changed(current.cashShifts, next)) setCashShifts(next);
-    }
-    if (snap.stockBatches && changed(current.stockBatches, snap.stockBatches)) setStockBatches(snap.stockBatches);
-    if (snap.cashMovements) {
-      const next = mergeCloudMovements(snap.cashMovements, current.cashMovements);
-      if (changed(current.cashMovements, next)) setCashMovements(next);
-    }
+    if (snap.cashShifts) setCashShifts((prev) => mergeRows(prev, mergeCloudShifts(snap.cashShifts!, prev)));
+    if (snap.stockBatches) setStockBatches((prev) => mergeRows(prev, snap.stockBatches!));
+    if (snap.cashMovements) setCashMovements((prev) => mergeRows(prev, mergeCloudMovements(snap.cashMovements!, prev)));
     // Bill history is only ever added to, so entries kept only on this PC (saved before the cloud
     // kept them, or still waiting to upload) are merged in rather than dropped, and uploaded once.
     if (snap.orderEditLogs) {
       const cloudLogs = snap.orderEditLogs;
       const cloudIds = new Set(cloudLogs.map((l) => l.id));
       const localOnly = current.orderEditLogs.filter((l) => !cloudIds.has(l.id));
-      setOrderEditLogs((prev) => {
-        const merged = [...cloudLogs, ...prev.filter((l) => !cloudIds.has(l.id))].sort(
-          (a, b) => Date.parse(a.editedAt) - Date.parse(b.editedAt)
-        );
-        return changed(prev, merged) ? merged : prev;
-      });
+      setOrderEditLogs((prev) =>
+        mergeRows(
+          prev,
+          [...cloudLogs, ...prev.filter((l) => !cloudIds.has(l.id))].sort(
+            (a, b) => Date.parse(a.editedAt) - Date.parse(b.editedAt)
+          )
+        )
+      );
       const toUpload = localOnly.filter((l) => !editLogsQueuedRef.current.has(l.id));
       if (toUpload.length > 0) {
         toUpload.forEach((l) => editLogsQueuedRef.current.add(l.id));
@@ -1903,7 +1917,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (pendingSyncOpsRef.current.some((op) => !isOnHold(op))) {
         void processQueueRef.current();
       } else {
-        if (!isLiveRef.current || Date.now() - lastFullRefreshRef.current > FULL_REFRESH_WHEN_LIVE_MS) {
+        const every = isLiveRef.current ? FULL_REFRESH_WHEN_LIVE_MS : FULL_REFRESH_WHEN_NOT_LIVE_MS;
+        const waited = Date.now() - lastFullRefreshRef.current;
+        const quiet = cartRef.current.length === 0 && Date.now() - lastLocalChangeRef.current > IDLE_BEFORE_REFRESH_MS;
+        if (waited > every && (quiet || waited > every * REFRESH_OVERDUE_FACTOR)) {
           void refreshFromCloudRef.current();
         }
         // Shifts held for the database update upload as soon as it has been run.
