@@ -49,3 +49,16 @@ export function stepWithinStock(step: number, unitsInCart: number, stock: number
   const room = roundQty(stock - unitsInCart);
   return room >= step ? step : Math.max(0, room);
 }
+
+/**
+ * The number shown as "Cart (n items)". Whole-unit lines count their quantity (3 strips = 3);
+ * a line sold by weight counts as one item however much of it there is (0.75 kg = 1), so the
+ * count is never a fraction.
+ */
+export function cartItemCount(
+  cart: Array<{ quantity: number; pack?: unknown; product: { allowDecimal?: boolean } }>
+): number {
+  let total = 0;
+  for (const line of cart) total += line.product.allowDecimal && !line.pack ? 1 : line.quantity;
+  return roundQty(total);
+}

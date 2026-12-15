@@ -65,6 +65,7 @@ import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { parseLocalDate, todayLocal } from '@/lib/dates';
 import { formatPKR } from '@/lib/format';
+import { stockLevel } from '@/lib/stockStatus';
 import { ImportDialog } from '@/components/ImportDialog';
 
 export default function Inventory() {
@@ -123,9 +124,8 @@ export default function Inventory() {
   );
 
   const getStockStatus = (product: Product) => {
-    if (product.stockQuantity <= 0) return 'critical';
-    if (product.stockQuantity < product.lowStockThreshold) return 'low';
-    return 'ok';
+    const level = stockLevel(product.stockQuantity, product.lowStockThreshold);
+    return level === 'out' ? 'critical' : level;
   };
 
   const getExpiryStatus = (expiryDate?: string) => {

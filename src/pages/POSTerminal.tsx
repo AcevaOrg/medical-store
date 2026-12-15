@@ -1,6 +1,6 @@
 import { cartKey, unitsByProduct } from '@/lib/packs';
 import { paymentSummary } from '@/lib/payments';
-import { roundQty, stepWithinStock } from '@/lib/quantity';
+import { cartItemCount, roundQty, stepWithinStock } from '@/lib/quantity';
 import { useEffect, useRef, useState, useCallback, useMemo, useDeferredValue } from 'react';
 import { CustomerPicker } from '@/components/pos/CustomerPicker';
 import { useCart, useCatalog, useLedgers, useSales, useSettings, useShift, useStoreActions } from '@/contexts/storeSlices';
@@ -37,7 +37,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { formatPKR } from '@/lib/format';
+import { formatPKR, formatPKRExact } from '@/lib/format';
 import {
   Search,
   ShoppingCart,
@@ -301,7 +301,7 @@ export default function POSTerminal() {
     return true;
   };
 
-  const cartItemsCount = roundQty(cart.reduce((sum, item) => sum + item.quantity, 0));
+  const cartItemsCount = cartItemCount(cart);
 
   // What Enter does in the search box, also used for a barcode scanned into some other box on the
   // till (see lib/scanGuard): a barcode or SKU adds that product; a single match adds it too.
@@ -1106,7 +1106,7 @@ export default function POSTerminal() {
                         className="h-7 text-xs text-right [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                       />
                       <span className="text-xs font-medium text-right">
-                        {formatPKR(item.unitPrice * item.quantity - item.discountAmount)}
+                        {formatPKRExact(item.unitPrice * item.quantity - item.discountAmount)}
                       </span>
                       <button
                         title="Remove Item"
@@ -1146,7 +1146,7 @@ export default function POSTerminal() {
                         <span className="font-medium">{product.name}</span>
                         <span className="text-muted-foreground ml-2 text-xs">({product.sku})</span>
                       </div>
-                      <span className="text-xs font-mono">{formatPKR(product.sellingPrice)}</span>
+                      <span className="text-xs font-mono">{formatPKRExact(product.sellingPrice)}</span>
                     </button>
                   ))}
                 </div>
@@ -1226,23 +1226,23 @@ export default function POSTerminal() {
             <div className="bg-muted/30 rounded-lg p-3 border border-border/50">
               <div className="grid grid-cols-2 gap-1 text-sm">
                 <span className="text-muted-foreground">Subtotal</span>
-                <span className="text-right font-medium">{formatPKR(editSubtotal)}</span>
+                <span className="text-right font-medium">{formatPKRExact(editSubtotal)}</span>
                 {editGlobalDiscount > 0 && (
                   <>
                     <span className="text-muted-foreground">Cart discount</span>
-                    <span className="text-right font-medium text-success">-{formatPKR(editGlobalDiscount)}</span>
+                    <span className="text-right font-medium text-success">-{formatPKRExact(editGlobalDiscount)}</span>
                   </>
                 )}
                 {editTaxRate > 0 && (
                   <>
                     <span className="text-muted-foreground">Tax ({editTaxRate}%)</span>
-                    <span className="text-right font-medium">{formatPKR(editTax)}</span>
+                    <span className="text-right font-medium">{formatPKRExact(editTax)}</span>
                   </>
                 )}
                 {editCardFee > 0 && (
                   <>
                     <span className="text-muted-foreground">Card Fee ({editCardFeeRate}%)</span>
-                    <span className="text-right font-medium">{formatPKR(editCardFee)}</span>
+                    <span className="text-right font-medium">{formatPKRExact(editCardFee)}</span>
                   </>
                 )}
                 <Separator className="col-span-2 my-1" />

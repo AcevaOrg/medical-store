@@ -3,7 +3,8 @@ import { VENDOR_CREDIT, VENDOR_CREDIT_TEXT } from '@/lib/brand';
 import { useSales, useSettings, useStoreActions } from '@/contexts/storeSlices';
 import { Order, OrderItem as OrderItemType } from '@/types/pos';
 import { format } from 'date-fns';
-import { formatPKR } from '@/lib/format';
+// A receipt shows paisa where there are any (33.33 is not 33); the total is a whole rupee anyway.
+import { formatPKRExact as formatPKR } from '@/lib/format';
 import {
   exchangeShareLines,
   getExchangeBreakdown,

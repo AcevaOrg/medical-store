@@ -36,7 +36,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { Banknote, CreditCard, ArrowLeftRight, UserCheck, Building2, Smartphone, User, Layers } from 'lucide-react';
 import { toast } from 'sonner';
 import { useScanGuard } from '@/lib/scanGuard';
-import { formatPKR } from '@/lib/format';
+import { formatPKR, formatPKRExact } from '@/lib/format';
 import { creditLimitProblem } from '@/lib/ledger';
 
 // cardFeePercent is now retrieved from settings in useStore hook
@@ -300,7 +300,7 @@ export function CheckoutModal({ open, onOpenChange, onComplete }: CheckoutModalP
                   <p className="text-sm text-muted-foreground">Total Amount</p>
                   <p className="text-3xl font-bold">{formatPKR(finalTotal)}</p>
                   {(paymentMethod === 'card' || isSplitMode) && cardFee > 0 && (
-                    <p className="text-xs text-muted-foreground mt-1">Includes card fee {cardFeeRate}% ({formatPKR(cardFee)})</p>
+                    <p className="text-xs text-muted-foreground mt-1">Includes card fee {cardFeeRate}% ({formatPKRExact(cardFee)})</p>
                   )}
                 </div>
 

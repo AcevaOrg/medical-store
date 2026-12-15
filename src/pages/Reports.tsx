@@ -810,10 +810,11 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
     [data.products, data.categories, history.orders, history.orderItems, data.suppliers, data.stockBatches, slowDays, expiryDays] // eslint-disable-line react-hooks/exhaustive-deps
   );
 
-  const rows = report.rows.filter((r) => {
+  const filtered = report.rows.filter((r) => {
     switch (filter) {
+      // The list to reorder from: what is running low and what has already run out.
       case 'low':
-        return r.status === 'low';
+        return r.status === 'low' || r.status === 'out';
       case 'out':
         return r.status === 'out';
       case 'expiring':
@@ -826,6 +827,9 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
         return true;
     }
   });
+
+  // The reorder list starts with what is emptiest.
+  const rows = filter === 'low' ? [...filtered].sort((a, b) => a.stock - b.stock || a.name.localeCompare(b.name)) : filtered;
 
   const statusBadge = (r: StockRow) => (
     <div className="flex flex-wrap gap-1">
@@ -853,8 +857,9 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
     { header: 'SKU', value: (r) => r.sku },
     { header: 'Category', value: (r) => r.category },
     { header: 'Stock', value: (r) => r.stock, format: 'number' },
-    { header: 'Cost price', value: (r) => r.costPrice, format: 'money' },
-    { header: 'Sale price', value: (r) => r.sellingPrice, format: 'money' },
+    { header: 'Alert at', value: (r) => r.lowStockThreshold, format: 'number' },
+    { header: 'Cost price', value: (r) => r.costPrice, format: 'price' },
+    { header: 'Sale price', value: (r) => r.sellingPrice, format: 'price' },
     { header: 'Stock value (cost)', value: (r) => r.costValue, format: 'money' },
     { header: 'Stock value (sale)', value: (r) => r.retailValue, format: 'money' },
     { header: `Sold (${slowDays}d)`, value: (r) => r.soldRecently, format: 'number' },
@@ -865,7 +870,7 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
 
   const filterLabels: Record<StockFilter, string> = {
     all: `All products (${report.rows.length})`,
-    low: `Low stock (${report.lowCount})`,
+    low: `Low and out of stock (${report.lowCount + report.outCount})`,
     out: `Out of stock (${report.outCount})`,
     expiring: `Expiring soon (${report.expiringCount})`,
     expired: `Expired (${report.expiredCount})`,
@@ -938,7 +943,7 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
         columns={columns}
         rows={rows}
         rowKey={(r) => r.id}
-        footer={['Total', '', '', sum(rows, (r) => r.stock), '', '', costValue, retailValue, '', '', '', '']}
+        footer={['Total', '', '', sum(rows, (r) => r.stock), '', '', '', costValue, retailValue, '', '', '', '']}
         summary={[
           ['Products', String(rows.length)],
           ['Value at cost', money(costValue)],

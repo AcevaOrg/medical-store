@@ -4,7 +4,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { cn } from '@/lib/utils';
-import { formatPKR } from '@/lib/format';
+import { formatPKRExact } from '@/lib/format';
 import type { DiscountType } from '@/lib/orderMath';
 import { useScanGuard } from '@/lib/scanGuard';
 
@@ -80,7 +80,7 @@ export function GlobalDiscountInput() {
         <p className="text-xs text-warning">
           {globalDiscountType === 'percentage'
             ? 'Max is 100%. 100% will be applied.'
-            : `Max is the bill amount, ${formatPKR(subtotal)}. That will be applied.`}
+            : `Max is the bill amount, ${formatPKRExact(subtotal)}. That will be applied.`}
         </p>
       )}
     </div>

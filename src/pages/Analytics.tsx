@@ -1,7 +1,7 @@
 import { roundQty } from '@/lib/quantity';
 import { amountPaidBy, paymentParts, paymentSummary } from '@/lib/payments';
 import { orderItemUnits } from '@/lib/packs';
-import { formatPKR } from '@/lib/format';
+import { formatPKR, formatPKRExact } from '@/lib/format';
 import { creditRemainingByOrder } from '@/lib/reports';
 import { csvSafeText } from '@/lib/reportExport';
 import { useMemo, useState } from 'react';
@@ -1025,9 +1025,9 @@ text += `\n*Items:*\n`;
                               </div>
                             </TableCell>
                             <TableCell className="text-center">{item.quantity}</TableCell>
-                            <TableCell className="text-right">{formatPKR(item.unitPriceAtSale)}</TableCell>
+                            <TableCell className="text-right">{formatPKRExact(item.unitPriceAtSale)}</TableCell>
                             <TableCell className="text-right font-medium">
-                              {formatPKR(item.unitPriceAtSale * item.quantity)}
+                              {formatPKRExact(item.unitPriceAtSale * item.quantity)}
                             </TableCell>
                           </TableRow>
                         ))}
@@ -1155,7 +1155,7 @@ function ExchangeBillDetails({ order, items }: { order: Order; items: OrderItem[
               </div>
             </TableCell>
             <TableCell className="text-center">{l.quantity}</TableCell>
-            <TableCell className="text-right">{formatPKR(l.item.unitPriceAtSale)}</TableCell>
+            <TableCell className="text-right">{formatPKRExact(l.item.unitPriceAtSale)}</TableCell>
             <TableCell className={`text-right font-medium ${returned ? 'text-destructive' : ''}`}>
               {returned ? '-' : ''}
               {formatPKR(l.net)}
