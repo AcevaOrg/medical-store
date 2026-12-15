@@ -170,7 +170,9 @@ async function runRawPrint(printerName, data) {
     const timer = setTimeout(() => {
       state.pending.delete(id);
       reject(new Error('Printing timed out'));
-      // A stuck helper is replaced by a fresh one for the next receipt.
+      // A stuck helper is replaced by a fresh one for the next receipt. It is let go right now,
+      // not when its process finally closes, or a receipt sent straight away would be written to it.
+      if (helper === state) helper = null;
       try {
         state.child.kill();
       } catch {

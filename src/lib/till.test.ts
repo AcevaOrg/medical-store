@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { billSeqOf, catchUpBillSeq, cleanTillCode, getTill, nextBillNo, saveTill, type TillStorage } from '@/lib/till';
+import { billSeqOf, catchUpBillSeq, cleanTillCode, defaultCode, getTill, nextBillNo, saveTill, type TillStorage } from '@/lib/till';
 import { billNumber, rememberBillNumbers } from '@/lib/exchange';
 
 const memory = (): TillStorage & { data: Map<string, string> } => {
@@ -13,8 +13,14 @@ describe('till', () => {
     const first = getTill(storage);
     expect(first.id).toMatch(/^till-/);
     expect(first.name).toBe('Till 1');
-    expect(first.code).toBe('T1');
+    expect(first.code).toMatch(/^T[0-9A-F]{3}$/);
+    expect(first.code).toBe(defaultCode(first.id));
     expect(getTill(storage).id).toBe(first.id);
+  });
+
+  it('gives two fresh installs different bill codes', () => {
+    const codes = new Set(Array.from({ length: 20 }, () => getTill(memory()).code));
+    expect(codes.size).toBeGreaterThan(15);
   });
 
   it('renames without changing the id, and cleans the code', () => {
@@ -37,6 +43,7 @@ describe('till', () => {
 describe('running bill numbers', () => {
   it('counts up per till with its code', () => {
     const storage = memory();
+    saveTill({ name: 'Front', code: 'T1' }, storage);
     expect(nextBillNo(storage)).toBe('T1-000001');
     expect(nextBillNo(storage)).toBe('T1-000002');
     saveTill({ name: 'Back', code: 'b2' }, storage);
@@ -45,7 +52,7 @@ describe('running bill numbers', () => {
 
   it('never repeats a number already used, even if the counter was lost', () => {
     const storage = memory();
-    getTill(storage);
+    saveTill({ name: 'Front', code: 'T1' }, storage);
     catchUpBillSeq(['T1-000041', undefined, 'T2-000900', 'abc'], storage);
     expect(nextBillNo(storage)).toBe('T1-000042');
     // A lower number does not move the counter back.

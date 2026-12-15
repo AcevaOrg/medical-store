@@ -21,6 +21,15 @@ const KEY = 'pos:till';
 const DEFAULT_NAME = 'Till 1';
 const DEFAULT_CODE = 'T1';
 
+/**
+ * A new install's bill code comes from its id ("T4F2"), so two PCs that are never renamed still
+ * print different bill numbers. Staff can set a friendlier code in Settings.
+ */
+export const defaultCode = (id: string): string => {
+  const hex = id.replace(/^till-/, '').replace(/[^a-z0-9]/gi, '').toUpperCase();
+  return `T${hex.slice(0, 3)}`.padEnd(4, '0');
+};
+
 const newId = () =>
   typeof crypto !== 'undefined' && 'randomUUID' in crypto ? `till-${crypto.randomUUID()}` : `till-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 
@@ -57,7 +66,8 @@ export function getTill(storage: TillStorage | null = browserStorage()): TillInf
     info = null;
   }
   if (!info) {
-    info = { id: newId(), name: DEFAULT_NAME, code: DEFAULT_CODE };
+    const id = newId();
+    info = { id, name: DEFAULT_NAME, code: defaultCode(id) };
     try {
       storage?.setItem(KEY, JSON.stringify(info));
     } catch {

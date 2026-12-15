@@ -734,6 +734,27 @@ alter table public.products alter column low_stock_threshold type numeric using 
 alter table public.order_items alter column quantity type numeric using quantity::numeric;
 
 -- ---------------------------------------------------------------------------
+-- 19. The activity log records who really uploaded each line
+-- ---------------------------------------------------------------------------
+-- A line names the user who did the action (written on the PC, possibly offline). Any staff login
+-- can insert lines, so the database also stamps the login that actually sent each one: it cannot
+-- be set by the app or by anyone calling the API. Where the two differ, the line is not trusted.
+alter table public.activity_log add column if not exists inserted_by uuid;
+create or replace function public.activity_log_stamp()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  new.inserted_by := auth.uid();
+  return new;
+end;
+$$;
+drop trigger if exists activity_log_stamp on public.activity_log;
+create trigger activity_log_stamp before insert on public.activity_log
+  for each row execute function public.activity_log_stamp();
+
+-- ---------------------------------------------------------------------------
 -- 9. Tells the app which features this database is ready for
 -- ---------------------------------------------------------------------------
 -- 2 = several PCs (sections 1-4), 3 = returns/exchanges and bill history (section 5),
