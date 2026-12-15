@@ -1,8 +1,9 @@
 import { todayLocal } from '@/lib/dates';
 import { useMemo, useState } from 'react';
 import { useStore } from '@/contexts/useStore';
-import { stockBySupplier } from '@/lib/batches';
+import { isRepeatedInvoice, isSensibleExpiry, stockBySupplier } from '@/lib/batches';
 import { NO_SUPPLIER_KEY, supplierLabel } from '@/lib/reports';
+import { ProductPicker } from '@/components/inventory/ProductPicker';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -13,8 +14,9 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { toast } from 'sonner';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import { Plus, Trash2 } from 'lucide-react';
+import { quantityProblem } from '@/lib/quantity';
 
 interface ReceiveSupplierStockModalProps {
   open: boolean;
@@ -25,7 +27,7 @@ export function ReceiveSupplierStockModal({
   open,
   onOpenChange,
 }: ReceiveSupplierStockModalProps) {
-  const { products, suppliers, stockBatches, receiveSupplierStockBatch } = useStore();
+  const { products, suppliers, stockBatches, supplierPurchases, receiveSupplierStockBatch } = useStore();
 
   /** e.g. "In stock 50: Getz 30 · Ali Traders 20" */
   const currentStock = (productId: string) => {
@@ -45,18 +47,25 @@ export function ReceiveSupplierStockModal({
   const [invoiceNumber, setInvoiceNumber] = useState('');
   const [purchaseDate, setPurchaseDate] = useState(todayLocal());
   const [note, setNote] = useState('');
+  // The same invoice number was typed twice for one supplier: the second Save confirms it.
+  const [repeatConfirmed, setRepeatConfirmed] = useState(false);
 
   const selectedSupplier = useMemo(
     () => suppliers.find((s) => s.id === selectedSupplierId),
     [suppliers, selectedSupplierId]
   );
 
-  const purchaseAmount = items.reduce((total, item) => {
-    const qty = Number(item.quantity || 0);
-    const unitCost = Number(item.unitCost || 0);
-    if (!Number.isFinite(qty) || !Number.isFinite(unitCost)) return total;
-    return total + qty * unitCost;
-  }, 0);
+  // Each row is rounded to paisa the way the store saves it, so "paid in full" is never a hair over.
+  const purchaseAmount = Number(
+    items
+      .reduce((total, item) => {
+        const qty = Number(item.quantity || 0);
+        const unitCost = Number(item.unitCost || 0);
+        if (!Number.isFinite(qty) || !Number.isFinite(unitCost)) return total;
+        return total + Number((qty * unitCost).toFixed(2));
+      }, 0)
+      .toFixed(2)
+  );
 
   const parsedPaid = Number(paidAmount || 0);
   const supplierBalanceAfter = selectedSupplier
@@ -71,6 +80,7 @@ export function ReceiveSupplierStockModal({
     setInvoiceNumber('');
     setPurchaseDate(todayLocal());
     setNote('');
+    setRepeatConfirmed(false);
   };
 
   const addItemByProductId = (productId: string) => {
@@ -169,13 +179,19 @@ export function ReceiveSupplierStockModal({
       const unitCost =
         item.unitCost.trim() === '' ? product.costPrice : Number(item.unitCost || 0);
 
-      if (!Number.isInteger(qty) || qty <= 0) {
-        toast.error('Each row must have a whole-number quantity of at least 1');
+      const qtyIssue = quantityProblem(qty, !!product.allowDecimal);
+      if (qtyIssue) {
+        toast.error(`${product.name}: ${qtyIssue}`);
         return;
       }
 
       if (!Number.isFinite(unitCost) || unitCost < 0) {
         toast.error('Each row must have a valid non-negative unit cost');
+        return;
+      }
+
+      if (item.expiryDate.trim() && !isSensibleExpiry(item.expiryDate.trim())) {
+        toast.error(`${product.name}: the expiry date looks wrong. Check the year.`);
         return;
       }
 
@@ -192,8 +208,14 @@ export function ReceiveSupplierStockModal({
       return;
     }
 
-    if (parsedPaid > purchaseAmount) {
+    if (Number(parsedPaid.toFixed(2)) > purchaseAmount) {
       toast.error('Paid amount cannot be greater than total purchase amount');
+      return;
+    }
+
+    if (!repeatConfirmed && isRepeatedInvoice(supplierPurchases, selectedSupplier.id, invoiceNumber)) {
+      setRepeatConfirmed(true);
+      toast.warning(`Invoice ${invoiceNumber.trim()} was already entered for ${selectedSupplier.name}. Press Save again if this is a different delivery.`);
       return;
     }
 
@@ -260,7 +282,10 @@ export function ReceiveSupplierStockModal({
               aria-label="Supplier"
               title="Supplier"
               value={selectedSupplierId}
-              onChange={(e) => setSelectedSupplierId(e.target.value)}
+              onChange={(e) => {
+                setSelectedSupplierId(e.target.value);
+                setRepeatConfirmed(false);
+              }}
               className="w-full h-10 rounded-md border border-input bg-background px-3 text-sm"
             >
               <option value="">Select supplier</option>
@@ -291,26 +316,19 @@ export function ReceiveSupplierStockModal({
                   <div key={`${item.productId}-${index}`} className="grid grid-cols-12 gap-2 items-end border rounded-md p-2">
                     <div className="col-span-4 space-y-1">
                       <Label className="text-xs">Product</Label>
-                      <select
+                      <ProductPicker
+                        products={products}
                         value={item.productId}
-                        onChange={(e) => updateItem(index, 'productId', e.target.value)}
-                        className="w-full h-9 rounded-md border border-input bg-background px-2 text-sm"
-                        aria-label={`Product row ${index + 1}`}
-                        title={`Product row ${index + 1}`}
-                      >
-                        <option value="">Select product</option>
-                        {products.map((product) => (
-                          <option key={product.id} value={product.id}>
-                            {product.sku} - {product.name}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={(id) => updateItem(index, 'productId', id)}
+                        label={`Product row ${index + 1}`}
+                      />
                     </div>
                     <div className="col-span-2 space-y-1">
                       <Label className="text-xs">Qty</Label>
                       <Input
                         type="number"
-                        min="1"
+                        min="0"
+                        step="any"
                         value={item.quantity}
                         onChange={(e) => updateItem(index, 'quantity', e.target.value)}
                       />
@@ -329,6 +347,8 @@ export function ReceiveSupplierStockModal({
                       <Label className="text-xs">Expiry</Label>
                       <Input
                         type="date"
+                        min="2000-01-01"
+                        max="2100-12-31"
                         value={item.expiryDate}
                         onChange={(e) => updateItem(index, 'expiryDate', e.target.value)}
                       />
@@ -374,7 +394,10 @@ export function ReceiveSupplierStockModal({
               <Label>Invoice Number</Label>
               <Input
                 value={invoiceNumber}
-                onChange={(e) => setInvoiceNumber(e.target.value)}
+                onChange={(e) => {
+                  setInvoiceNumber(e.target.value);
+                  setRepeatConfirmed(false);
+                }}
                 placeholder="Leave blank to auto-generate"
               />
             </div>

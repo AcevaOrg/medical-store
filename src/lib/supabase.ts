@@ -1,10 +1,17 @@
 import { createClient } from '@supabase/supabase-js';
+import { getCloudConfig } from '@/lib/runtimeConfig';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+// The store code entered at first run, else the address built into this build (see runtimeConfig).
+const cloudConfig = getCloudConfig();
+const supabaseUrl = cloudConfig?.url;
+const supabaseAnonKey = cloudConfig?.anonKey;
+
+/** The cloud database address, or undefined in demo mode (development only). */
+export const CLOUD_URL: string | undefined = supabaseUrl;
+export const CLOUD_ANON_KEY: string | undefined = supabaseAnonKey;
 
 if (!supabaseUrl || !supabaseAnonKey) {
-  console.warn('Missing Supabase environment variables. Database features will not work.');
+  console.warn('No store connection: running in demo mode.');
 }
 
 // With Wi-Fi connected but no internet, a request can hang for minutes. Give up after this long so

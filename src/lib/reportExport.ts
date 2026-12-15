@@ -36,8 +36,19 @@ export function formatCell(fmt: CellFormat | undefined, value: string | number |
 
 export const isNumericFormat = (fmt?: CellFormat) => fmt === 'money' || fmt === 'number' || fmt === 'percent';
 
-function csvField(value: string | number | null | undefined): string {
-  const s = value === null || value === undefined ? '' : String(value);
+/**
+ * Text that starts with = + - @ is run as a formula by Excel (a customer named "=HYPERLINK(...)"
+ * could do harm), and a phone number like +92300... would be turned into a number. A leading quote
+ * keeps it as plain text. Real numbers (not text) are left alone.
+ */
+export function csvSafeText(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') return String(value);
+  return /^[=+\-@\t\r]/.test(value) && !/^-?\d+(\.\d+)?$/.test(value) ? `'${value}` : value;
+}
+
+export function csvField(value: string | number | null | undefined): string {
+  const s = csvSafeText(value);
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 

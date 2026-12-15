@@ -3,6 +3,7 @@ import { Printer, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
+import { Switch } from '@/components/ui/switch';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import type { PaperColumns } from '@/lib/escposReceipt';
@@ -10,6 +11,7 @@ import {
   getThermalPrinterConfig,
   isThermalPrinterAvailable,
   listInstalledPrinters,
+  openCashDrawer,
   printTestPage,
   saveThermalPrinterConfig,
   type InstalledPrinter,
@@ -117,10 +119,38 @@ export function ThermalPrinterSettings({ storeName }: { storeName: string }) {
             </p>
           </div>
 
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <Label htmlFor="open-drawer">Open the cash drawer on cash bills</Label>
+              <p className="text-xs text-muted-foreground">
+                For a drawer plugged into the printer. It opens when a cash bill is printed, not for reprints of old bills.
+              </p>
+            </div>
+            <Switch id="open-drawer" checked={config.openDrawer} onCheckedChange={(v) => update({ ...config, openDrawer: v })} />
+          </div>
+
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <Label htmlFor="print-logo">Print the store logo on receipts</Label>
+              <p className="text-xs text-muted-foreground">Uses the logo saved in the store details above. It adds a second or so to each receipt.</p>
+            </div>
+            <Switch id="print-logo" checked={config.printLogo} onCheckedChange={(v) => update({ ...config, printLogo: v })} />
+          </div>
+
+          <div className="flex flex-wrap gap-2">
           <Button type="button" variant="outline" onClick={handleTest} disabled={busy || !config.printerName}>
             <Printer className="w-4 h-4 mr-2" />
             {busy ? 'Printing...' : 'Print test page'}
           </Button>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy || !config.printerName}
+            onClick={() => openCashDrawer(config).catch((err) => toast.error(`Could not open the drawer: ${err?.message || 'unknown error'}`))}
+          >
+            Open drawer
+          </Button>
+          </div>
         </CardContent>
       )}
     </Card>

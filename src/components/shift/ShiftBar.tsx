@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ArrowLeftRight, LogIn, LogOut } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { useStore } from '@/contexts/useStore';
+import { useShift } from '@/contexts/storeSlices';
 import { todayLocal, toLocalISODate } from '@/lib/dates';
 import { cn } from '@/lib/utils';
 import { CashMovementDialog } from './CashMovementDialog';
@@ -14,7 +14,7 @@ interface ShiftBarProps {
 
 /** The signed-in user's shift on the POS screen: check in, cash in/out, check out. */
 export function ShiftBar({ onCheckIn }: ShiftBarProps) {
-  const { currentShift } = useStore();
+  const { currentShift } = useShift();
   const [cashOpen, setCashOpen] = useState(false);
   const [closeOpen, setCloseOpen] = useState(false);
 

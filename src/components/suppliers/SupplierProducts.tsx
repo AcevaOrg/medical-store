@@ -1,16 +1,19 @@
 import { useMemo, useState } from 'react';
 import { useStore } from '@/contexts/useStore';
+import { useAllHistory } from '@/contexts/useHistory';
 import { useAuth } from '@/contexts/useAuth';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { buildSupplierProductStats } from '@/lib/supplierStock';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 
 /** What each supplier has delivered, and what it has earned. */
 export function SupplierProducts() {
-  const { products, categories, suppliers, stockBatches, orders, orderItems } = useStore();
+  const { products, categories, suppliers, stockBatches } = useStore();
+  // Sold figures cover every bill ever, so this reads the whole saved history.
+  const { orders, orderItems } = useAllHistory();
   const { isAdmin } = useAuth();
   const [supplierId, setSupplierId] = useState('');
   const [search, setSearch] = useState('');

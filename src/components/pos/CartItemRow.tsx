@@ -1,4 +1,6 @@
-import { useStore } from '@/contexts/useStore';
+import { cartKey, cartUnitPrice, cartUnits } from '@/lib/packs';
+import { useCart, useCatalog, useSettings, useStoreActions } from '@/contexts/storeSlices';
+import { useAuth } from '@/contexts/useAuth';
 import { CartItem } from '@/types/pos';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -13,8 +15,10 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import { Label } from '@/components/ui/label';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import { lineDiscount, type DiscountType } from '@/lib/orderMath';
+import { useScanGuard } from '@/lib/scanGuard';
+import { parseQuantity, roundQty, stepWithinStock } from '@/lib/quantity';
 
 interface CartItemRowProps {
   item: CartItem;
@@ -29,14 +33,23 @@ function discountLabel(value: number, type: DiscountType): string {
 }
 
 export function CartItemRow({ item }: CartItemRowProps) {
-  const { units, products, settings, updateCartItem, removeFromCart, calculateItemDiscount } = useStore();
+  const { units, products } = useCatalog();
+  const settings = useSettings();
+  const { cart, calculateItemDiscount } = useCart();
+  const { updateCartItem, removeFromCart, getExpiredStockIssue } = useStoreActions();
+  const { isAdmin } = useAuth();
   const [discountOpen, setDiscountOpen] = useState(false);
   const [tempDiscount, setTempDiscount] = useState('');
   const [tempType, setTempType] = useState<DiscountType>(item.discountType);
+  // What is being typed in the quantity box; null = show the line's quantity. Lets "0." be typed on the way to 0.5.
+  const [qtyText, setQtyText] = useState<string | null>(null);
 
-  const unitName = units.find(u => u.id === item.product.unitId)?.name || '';
-  const unitPrice = item.product.sellingPrice;
-  const itemTotal = unitPrice * item.quantity;
+  const unitName = item.pack ? item.pack.name : units.find(u => u.id === item.product.unitId)?.name || '';
+  const key = cartKey(item);
+  const perPack = item.pack?.unitsPerPack ?? 1;
+  const unitPrice = cartUnitPrice(item);
+  const decimalOk = !!item.product.allowDecimal && !item.pack;
+  const itemTotal = Math.round(unitPrice * item.quantity * 100) / 100;
   const discount = calculateItemDiscount(item);
   const finalTotal = itemTotal - discount;
 
@@ -48,21 +61,47 @@ export function CartItemRow({ item }: CartItemRowProps) {
   // Raising the quantity stops at what is in stock, unless the store allows selling below zero.
   const setQuantity = (quantity: number) => {
     const stock = products.find((p) => p.id === item.product.id)?.stockQuantity ?? item.product.stockQuantity;
-    if (quantity > item.quantity && quantity > stock && !settings.allowNegativeStock) {
-      toast.error(`Only ${stock} in stock`);
+    // Stock is in single units, and the same product may be in the cart on other lines (units, other packs).
+    const otherUnits = cart
+      .filter((i) => i.product.id === item.product.id && cartKey(i) !== key)
+      .reduce((sum, i) => sum + cartUnits(i), 0);
+    const wantedUnits = roundQty(otherUnits + quantity * perPack);
+    if (quantity > item.quantity && wantedUnits > stock && !settings.allowNegativeStock) {
+      toast.error(`Only ${stock} units in stock`);
       return;
     }
-    updateCartItem(item.product.id, { quantity });
+    if (quantity > item.quantity) {
+      // Expired stock is not sold by a cashier; an admin confirms it when paying.
+      const issue = getExpiredStockIssue(item.product.id, wantedUnits);
+      if (issue && !isAdmin) {
+        toast.error(`Only ${issue.sellableUnits} in date (${issue.expiredUnits} expired). Ask an admin.`);
+        return;
+      }
+    }
+    updateCartItem(key, { quantity });
   };
 
   const handleQuantityChange = (delta: number) => {
-    const newQty = item.quantity + delta;
+    let step = delta;
+    if (delta > 0 && decimalOk && !settings.allowNegativeStock) {
+      // Goods sold by weight: add what is left when less than a full step remains.
+      const stock = products.find((p) => p.id === item.product.id)?.stockQuantity ?? item.product.stockQuantity;
+      const inCart = cart.filter((i) => i.product.id === item.product.id).reduce((sum, i) => sum + cartUnits(i), 0);
+      step = stepWithinStock(delta, inCart, stock, true);
+      if (step <= 0) {
+        toast.error(`Only ${stock} units in stock`);
+        return;
+      }
+    }
+    const newQty = roundQty(item.quantity + step);
     if (newQty <= 0) {
-      removeFromCart(item.product.id);
+      removeFromCart(key);
     } else {
       setQuantity(newQty);
     }
   };
+
+  const onScanKey = useScanGuard(setTempDiscount);
 
   const handleOpenChange = (open: boolean) => {
     if (open) {
@@ -76,7 +115,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
   const handleApplyDiscount = () => {
     // Store the value within its limit so the bill and what was typed agree.
     const amount = Math.max(0, Math.min(typed, tempType === 'percentage' ? 100 : unitPrice));
-    updateCartItem(item.product.id, {
+    updateCartItem(key, {
       discountAmount: amount,
       discountType: tempType,
     });
@@ -84,7 +123,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
   };
 
   const handleRemoveDiscount = () => {
-    updateCartItem(item.product.id, { discountAmount: 0 });
+    updateCartItem(key, { discountAmount: 0 });
     setDiscountOpen(false);
   };
 
@@ -92,7 +131,10 @@ export function CartItemRow({ item }: CartItemRowProps) {
     <div className="px-4 py-3">
       <div className="flex items-start gap-2">
         <div className="flex-1 min-w-0">
-          <p className="font-medium text-sm break-words">{item.product.name}</p>
+          <p className="font-medium text-sm break-words">
+            {item.product.name}
+            {item.pack && <span className="ml-1 rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-normal text-primary">{item.pack.name}</span>}
+          </p>
           <p className="text-xs text-muted-foreground font-mono">
             {item.product.sku}
           </p>
@@ -101,7 +143,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
           variant="ghost"
           size="icon"
           className="h-6 w-6 text-muted-foreground hover:text-destructive"
-          onClick={() => removeFromCart(item.product.id)}
+          onClick={() => removeFromCart(key)}
         >
           <X className="w-4 h-4" />
         </Button>
@@ -118,14 +160,16 @@ export function CartItemRow({ item }: CartItemRowProps) {
             <Minus className="w-3 h-3" />
           </Button>
           <Input
-            value={item.quantity}
+            value={qtyText ?? item.quantity}
+            inputMode={decimalOk ? 'decimal' : 'numeric'}
             onChange={(e) => {
-              const val = parseInt(e.target.value, 10);
-              if (!isNaN(val) && val > 0) {
-                setQuantity(val);
-              }
+              const text = e.target.value;
+              setQtyText(text);
+              const val = parseQuantity(text, decimalOk);
+              if (val !== null) setQuantity(val);
             }}
             onFocus={(e) => e.target.select()}
+            onBlur={() => setQtyText(null)}
             // Enter leaves the box, so the next barcode scan isn't typed into the quantity.
             onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
             aria-label={`Quantity of ${item.product.name}`}
@@ -156,7 +200,7 @@ export function CartItemRow({ item }: CartItemRowProps) {
 
       <div className="flex items-center gap-2 mt-2">
         <span className="text-xs text-muted-foreground">
-          @ {formatPKR(unitPrice)} each
+          @ {formatPKR(unitPrice)} {item.pack ? 'per pack' : 'each'}
         </span>
 
         <Popover open={discountOpen} onOpenChange={handleOpenChange}>
@@ -206,6 +250,9 @@ export function CartItemRow({ item }: CartItemRowProps) {
                   value={tempDiscount}
                   onChange={(e) => setTempDiscount(e.target.value)}
                   onKeyDown={(e) => {
+                    onScanKey(e);
+                    // A scanned barcode was taken out of the box above; it is not "apply".
+                    if (e.defaultPrevented) return;
                     if (e.key === 'Enter') {
                       e.preventDefault();
                       handleApplyDiscount();

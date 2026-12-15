@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { LogOut } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -7,8 +7,11 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { useAuth } from '@/contexts/useAuth';
 import { useStore } from '@/contexts/useStore';
+import { useSales } from '@/contexts/storeSlices';
+import { getTill } from '@/lib/till';
+import { formatDistanceToNow } from 'date-fns';
 import { DENOMINATIONS, denominationTotal } from '@/lib/shifts';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import type { CashShift } from '@/types/pos';
 import { DifferenceBadge, ShiftShareButtons, ShiftSummaryView } from './ShiftSummaryView';
 
@@ -66,7 +69,29 @@ export function CloseShiftDialog({ shift, open, onOpenChange }: CloseShiftDialog
   };
 
   const shown = closed ?? shift;
+  // The drawer figure is worked out from every bill and payment of the shift, so only while the
+  // admin has the dialog open (not on every till redraw), and once per render.
+  const liveSummary = useMemo(
+    () => (open && isAdmin && shown && !closed ? getShiftSummary(shown) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- getShiftSummary changes every render
+    [open, isAdmin, shown, closed]
+  );
   const someoneElse = shown && user && shown.userId !== user.id;
+
+  // Closing a shift opened on another till: bills that till has not uploaded yet are not here, so
+  // they would be missing from the count. Say when its last bill reached this PC.
+  const { orders } = useSales();
+  const otherTill = !!shown && !closed && !!shown.tillId && shown.tillId !== getTill().id;
+  const lastFromThatTill = useMemo(() => {
+    if (!open || !otherTill || !shown) return null;
+    let latest: string | null = null;
+    for (const o of orders) {
+      if (o.tillId === shown.tillId && o.cashierId === shown.userId && o.createdAt >= shown.openedAt) {
+        if (!latest || o.createdAt > latest) latest = o.createdAt;
+      }
+    }
+    return latest;
+  }, [open, otherTill, shown, orders]);
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
@@ -84,6 +109,16 @@ export function CloseShiftDialog({ shift, open, onOpenChange }: CloseShiftDialog
                 : 'Count the cash in the drawer, note by note.'}
           </DialogDescription>
         </DialogHeader>
+
+        {otherTill && shown && (
+          <div className="rounded-md border border-warning/50 bg-warning/10 p-3 text-sm">
+            This shift was opened on <strong>{shown.tillName || 'another till'}</strong>.{' '}
+            {lastFromThatTill
+              ? `The last bill from it that reached this PC was ${formatDistanceToNow(new Date(lastFromThatTill), { addSuffix: true })}.`
+              : 'No bill from it has reached this PC yet.'}{' '}
+            Make sure that till is online and has synced first, or its latest bills will not be counted.
+          </div>
+        )}
 
         {!shown ? null : closed ? (
           <div className="space-y-4">
@@ -149,8 +184,8 @@ export function CloseShiftDialog({ shift, open, onOpenChange }: CloseShiftDialog
               <div className="rounded-md bg-muted/40 p-3 text-sm space-y-1">
                 <p className="text-xs text-muted-foreground">Admin view (the cashier does not see this before counting)</p>
                 <div className="flex items-center justify-between">
-                  <span>Should be in drawer: {formatPKR(getShiftSummary(shown).expectedCash)}</span>
-                  <DifferenceBadge difference={total - getShiftSummary(shown).expectedCash} />
+                  <span>Should be in drawer: {formatPKR(liveSummary?.expectedCash ?? 0)}</span>
+                  <DifferenceBadge difference={total - (liveSummary?.expectedCash ?? 0)} />
                 </div>
               </div>
             )}

@@ -2,6 +2,9 @@ import { useMemo, useState } from 'react';
 import { format, startOfMonth, endOfMonth, subMonths, startOfYear, subDays } from 'date-fns';
 import { AlertTriangle, FileBarChart } from 'lucide-react';
 import { useStore } from '@/contexts/useStore';
+import { useAuth } from '@/contexts/useAuth';
+import { useAllHistory, useHistoryRange } from '@/contexts/useHistory';
+import { ActivityReport } from '@/components/reports/ActivityReport';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -9,6 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ReportTable, StatCard } from '@/components/reports/ReportTable';
 import { ShiftsReport } from '@/components/reports/ShiftsReport';
+import { CashMovementsTab, DaySummaryTab, ExpiryByBatchTab, PurchasesByItemTab } from '@/components/reports/MoreReports';
 import { formatCell, formatMoney as money, type ReportColumn } from '@/lib/reportExport';
 import { parseLocalDate, toLocalISODate, todayLocal } from '@/lib/dates';
 import {
@@ -66,8 +70,8 @@ const profitCell = (v: number) => (
 );
 
 export default function Reports() {
-  const { orders, orderItems, products, categories, customers, customerTransactions, suppliers, supplierPurchases, stockBatches } =
-    useStore();
+  const { products, categories, customers, customerTransactions, suppliers, supplierPurchases, stockBatches } = useStore();
+  const { isAdmin } = useAuth();
 
   const [preset, setPreset] = useState<Preset>('thisMonth');
   const [custom, setCustom] = useState<DateRange>(() => presetRange('thisMonth'));
@@ -168,13 +172,18 @@ export default function Reports() {
             <TabsTrigger value="suppliers">Supplier Payables</TabsTrigger>
             <TabsTrigger value="supplier-ledger">Supplier Ledger</TabsTrigger>
             <TabsTrigger value="stock">Stock</TabsTrigger>
+            <TabsTrigger value="expiry">Expiry by Batch</TabsTrigger>
+            <TabsTrigger value="day-summary">Day Summary</TabsTrigger>
+            <TabsTrigger value="cash-moves">Cash In/Out</TabsTrigger>
+            <TabsTrigger value="purchases">Purchases</TabsTrigger>
+            {isAdmin && <TabsTrigger value="activity">Activity</TabsTrigger>}
           </TabsList>
 
           <TabsContent value="sales">
             <SalesProfitTab
               range={range}
               period={period}
-              data={{ orders, orderItems, products, categories, customerTransactions, suppliers, stockBatches }}
+              data={{ products, categories, customerTransactions, suppliers, stockBatches }}
             />
           </TabsContent>
 
@@ -232,8 +241,30 @@ export default function Reports() {
           </TabsContent>
 
           <TabsContent value="stock">
-            <StockTab asOf={asOfToday} data={{ products, categories, orders, orderItems, suppliers, stockBatches }} />
+            <StockTab asOf={asOfToday} data={{ products, categories, suppliers, stockBatches }} />
           </TabsContent>
+
+          <TabsContent value="expiry">
+            <ExpiryByBatchTab asOf={asOfToday} />
+          </TabsContent>
+
+          <TabsContent value="day-summary">
+            <DaySummaryTab range={range} period={period} />
+          </TabsContent>
+
+          <TabsContent value="cash-moves">
+            <CashMovementsTab range={range} period={period} />
+          </TabsContent>
+
+          <TabsContent value="purchases">
+            <PurchasesByItemTab range={range} period={period} />
+          </TabsContent>
+
+          {isAdmin && (
+            <TabsContent value="activity">
+              <ActivityReport />
+            </TabsContent>
+          )}
         </Tabs>
       )}
     </div>
@@ -251,10 +282,17 @@ function SalesProfitTab({
 }: {
   range: DateRange;
   period: string;
-  data: Omit<Parameters<typeof buildSalesProfitReport>[0], 'range'>;
+  data: Omit<Parameters<typeof buildSalesProfitReport>[0], 'range' | 'orders' | 'orderItems' | 'orderEditLogs'>;
 }) {
   const [view, setView] = useState<SalesView>('day');
-  const report = useMemo(() => buildSalesProfitReport({ range, ...data }), [range.from, range.to, data.orders, data.orderItems, data.products, data.categories, data.customerTransactions, data.suppliers, data.stockBatches]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Bills of the chosen days: from memory when recent, otherwise read from this PC's saved history.
+  const fromIso = range.from ? parseLocalDate(range.from).toISOString() : null;
+  const toIso = range.to ? new Date(parseLocalDate(range.to).getTime() + 24 * 60 * 60 * 1000 - 1).toISOString() : null;
+  const history = useHistoryRange(fromIso, toIso);
+  const report = useMemo(
+    () => buildSalesProfitReport({ range, ...data, orders: history.orders, orderItems: history.orderItems, orderEditLogs: history.orderEditLogs }),
+    [range.from, range.to, history.orders, history.orderItems, history.orderEditLogs, data.products, data.categories, data.customerTransactions, data.suppliers, data.stockBatches] // eslint-disable-line react-hooks/exhaustive-deps
+  );
 
   const labelHeader: Record<Exclude<SalesView, 'payment'>, string> = {
     day: 'Date',
@@ -761,13 +799,15 @@ function LedgerTab({
 
 type StockFilter = 'all' | 'low' | 'out' | 'expiring' | 'expired' | 'slow';
 
-function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof buildStockReport>[0], 'slowDays' | 'expiryDays'> }) {
+function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof buildStockReport>[0], 'slowDays' | 'expiryDays' | 'orders' | 'orderItems'> }) {
   const [filter, setFilter] = useState<StockFilter>('all');
   const [slowDays, setSlowDays] = useState(30);
   const [expiryDays, setExpiryDays] = useState(30);
+  // "Last sold" looks at every bill ever, so this tab reads the whole saved history.
+  const history = useAllHistory();
   const report = useMemo(
-    () => buildStockReport({ ...data, slowDays, expiryDays }),
-    [data.products, data.categories, data.orders, data.orderItems, data.suppliers, data.stockBatches, slowDays, expiryDays] // eslint-disable-line react-hooks/exhaustive-deps
+    () => buildStockReport({ ...data, orders: history.orders, orderItems: history.orderItems, slowDays, expiryDays }),
+    [data.products, data.categories, history.orders, history.orderItems, data.suppliers, data.stockBatches, slowDays, expiryDays] // eslint-disable-line react-hooks/exhaustive-deps
   );
 
   const rows = report.rows.filter((r) => {

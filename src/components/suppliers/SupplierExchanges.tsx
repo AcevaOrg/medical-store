@@ -2,6 +2,7 @@ import { Fragment, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Printer, RefreshCw, Undo2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useStore } from '@/contexts/useStore';
+import { useAllHistory } from '@/contexts/useHistory';
 import { useAuth } from '@/contexts/useAuth';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -21,7 +22,7 @@ import { ExpiryExchangeModal } from '@/components/inventory/ExpiryExchangeModal'
 import { parseLocalDate } from '@/lib/dates';
 import { undoBlockReason } from '@/lib/expiryExchange';
 import { escapeHtml } from '@/lib/orderMath';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import type { SupplierExchange } from '@/types/pos';
 
 const fmt = (value?: string) =>
@@ -31,7 +32,9 @@ const exchangeValue = (e: SupplierExchange) => e.items.reduce((sum, i) => sum + 
 
 /** Exchange invoices: near-expiry stock swapped for fresh stock. Never part of any ledger. */
 export function SupplierExchanges() {
-  const { suppliers, supplierExchanges, stockBatches, orderItems, settings, undoExpiryExchange } = useStore();
+  const { suppliers, supplierExchanges, stockBatches, settings, undoExpiryExchange } = useStore();
+  // Whether replacement stock was sold since can involve bills of any age.
+  const { orderItems } = useAllHistory();
   const { isAdmin } = useAuth();
   const [supplierFilter, setSupplierFilter] = useState('all');
   const [open, setOpen] = useState<string | null>(null);
@@ -78,8 +81,10 @@ export function SupplierExchanges() {
       <tbody>${lines}</tbody></table>
       <p class="r"><strong>Total value: ${escapeHtml(formatPKR(exchangeValue(e)))}</strong></p>
       <p class="muted">Stock exchange only: this is not a purchase and is not added to the supplier balance.</p>
-      <script>window.onload=function(){window.print();}</script></body></html>`);
+      </body></html>`);
     win.document.close();
+    win.focus();
+    win.print();
   };
 
   return (

@@ -7,6 +7,7 @@ import { AlertCircle, Eye, EyeOff, ArrowLeft, Mail, Lock, Loader2, ShieldCheck, 
 import { toast } from 'sonner';
 import appIcon from '@/assets/app-icon.svg';
 import { APP_NAME } from '@/lib/brand';
+import { clearConnection, hasLocalShopData, loadSavedConnection } from '@/lib/runtimeConfig';
 
 /* ──────────────────────────────────────────────────────────────
    Particles — tiny floating dots for the left hero panel
@@ -191,6 +192,13 @@ export default function Login() {
   const [showPassword, setShowPassword] = useState(false);
   const [isForgotPassword, setIsForgotPassword] = useState(false);
   const [mounted, setMounted] = useState(false);
+  // A store code typed by mistake can be replaced, but only on a PC that holds no shop data yet
+  // (its data would otherwise be sent to the wrong store).
+  const [canChangeStore, setCanChangeStore] = useState(false);
+  useEffect(() => {
+    if (!loadSavedConnection()) return;
+    void hasLocalShopData().then((has) => setCanChangeStore(!has));
+  }, []);
   const [focusedField, setFocusedField] = useState<string | null>(null);
   const { login, resetPassword } = useAuth();
   const { theme, toggle } = useTheme();
@@ -453,13 +461,18 @@ export default function Login() {
               <div className="lg-field">
                 <div className="lg-label-row">
                   <label className="lg-label" htmlFor="password">Password</label>
-                  <button
-                    type="button"
-                    className="lg-forgot-link"
-                    onClick={() => { setIsForgotPassword(true); setError(''); }}
-                  >
-                    Forgot password?
-                  </button>
+                  {window.posBackup ? (
+                    // The desktop app has no email link: an admin sets a new password in Settings.
+                    <span className="lg-forgot-link" style={{ cursor: 'default' }}>Forgot it? Ask your admin</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="lg-forgot-link"
+                      onClick={() => { setIsForgotPassword(true); setError(''); }}
+                    >
+                      Forgot password?
+                    </button>
+                  )}
                 </div>
                 <div className={`lg-input-group ${focusedField === 'password' ? 'lg-input-group--focused' : ''}`}>
                   <Lock className="lg-input-pre-icon" />
@@ -511,6 +524,19 @@ export default function Login() {
             <div className="lg-footer-line" />
             <span className="lg-footer-text">{storeName} — Point of Sale</span>
           </div>
+          {canChangeStore && (
+            <button
+              type="button"
+              className="lg-forgot-link"
+              style={{ marginTop: 12 }}
+              onClick={() => {
+                clearConnection();
+                window.location.reload();
+              }}
+            >
+              Wrong store? Enter a different store code
+            </button>
+          )}
         </div>
       </div>
     </div>

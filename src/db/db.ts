@@ -18,6 +18,7 @@ import {
   CashShift,
   CashMovement,
   StockBatch,
+  ActivityEntry,
 } from '@/types/pos';
 
 export class POSDatabase extends Dexie {
@@ -39,6 +40,9 @@ export class POSDatabase extends Dexie {
   cashMovements!: Table<CashMovement, string>;
   stockBatches!: Table<StockBatch, string>;
   supplierExchanges!: Table<SupplierExchange, string>;
+  activityLog!: Table<ActivityEntry, string>;
+  /** Small key/value notes about syncing, e.g. when the cloud was last read. */
+  syncMeta!: Table<{ key: string; value: string }, string>;
 
   syncQueue!: Table<{
     id: string;
@@ -52,7 +56,9 @@ export class POSDatabase extends Dexie {
   }, string>;
 
   constructor() {
-    super('MedicalStorePOS');
+    // 'strict': a write is on disk before it counts as done, so a power cut right after a sale
+    // can't lose it. (Writes happen in the background, never while the cashier waits.)
+    super('MedicalStorePOS', { chromeTransactionDurability: 'strict' });
 
     this.version(2).stores({
       products: 'id, sku, categoryId, unitId',
@@ -86,6 +92,19 @@ export class POSDatabase extends Dexie {
     // Expiry exchanges with suppliers.
     this.version(5).stores({
       supplierExchanges: 'id, supplierId',
+    });
+
+    // Activity log: who cancelled, edited or deleted what.
+    this.version(6).stores({
+      activityLog: 'id, at, userId, action',
+    });
+
+    // Old bills live only here (memory holds the recent ones): look them up by date, customer and
+    // the bill they were exchanged against. syncMeta remembers when the cloud was last read.
+    this.version(7).stores({
+      orders: 'id, createdAt, customerId, status, originalOrderId',
+      orderEditLogs: 'id, orderId, editedAt',
+      syncMeta: 'key',
     });
   }
 }

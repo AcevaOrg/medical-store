@@ -1,6 +1,8 @@
 import { NavLink, useLocation } from 'react-router-dom';
 import { useAuth } from '@/contexts/useAuth';
-import { useStore } from '@/contexts/useStore';
+import { friendlySyncError } from '@/lib/syncErrors';
+import type { SyncStatus } from '@/contexts/StoreContext';
+import { useSettings, useStoreActions, useSyncStatus } from '@/contexts/storeSlices';
 import { cn } from '@/lib/utils';
 import { useState, useEffect } from 'react';
 import {
@@ -24,6 +26,15 @@ import {
   FileBarChart,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { useTheme } from '@/contexts/ThemeContext';
 import appIcon from '@/assets/app-icon.svg';
 import { APP_NAME } from '@/lib/brand';
@@ -48,10 +59,13 @@ const cashierNavItems = [
 
 export function Sidebar() {
   const { user, logout, isAdmin } = useAuth();
-  const { settings, manualSync, syncStatus } = useStore();
+  const settings = useSettings();
+  const syncStatus = useSyncStatus();
+  const { manualSync, forceCloudRefresh, renameSkuOfFailedProduct, discardFailedChange } = useStoreActions();
   const { theme, toggle } = useTheme();
   const location = useLocation();
   const [isMobileOpen, setIsMobileOpen] = useState(false);
+  const [problemsOpen, setProblemsOpen] = useState(false);
 
   const navItems = isAdmin ? adminNavItems : cashierNavItems;
 
@@ -187,7 +201,24 @@ export function Sidebar() {
           </div>
         </div>
         <div className="space-y-2">
-          <SyncStatusButton status={syncStatus} onSync={() => void manualSync()} />
+          <SyncStatusButton
+            status={syncStatus}
+            onSync={() => {
+              // With a problem to explain, open the details instead of just retrying.
+              if (syncStatus.failed > 0 || syncStatus.cloudCopyRefused) setProblemsOpen(true);
+              else void manualSync();
+            }}
+          />
+          <SyncProblemsDialog
+            open={problemsOpen}
+            onOpenChange={setProblemsOpen}
+            status={syncStatus}
+            isAdmin={isAdmin}
+            onRetry={() => void manualSync()}
+            onForce={() => forceCloudRefresh()}
+            onRenameSku={renameSkuOfFailedProduct}
+            onDiscard={discardFailedChange}
+          />
 
           <Button
             variant="ghost"
@@ -221,7 +252,7 @@ function SyncStatusButton({
   status,
   onSync,
 }: {
-  status: ReturnType<typeof useStore>['syncStatus'];
+  status: SyncStatus;
   onSync: () => void;
 }) {
   const n = (count: number) => `${count} change${count === 1 ? '' : 's'}`;
@@ -237,6 +268,16 @@ function SyncStatusButton({
     icon = <AlertTriangle className="w-4 h-4 text-warning" />;
     title = 'Database update needed';
     detail = status.pending > 0 ? `${n(status.pending)} saved here, waiting` : 'Run MULTI_PC_SETUP.sql';
+  } else if (status.cloudCopyRefused) {
+    // Stays red until it is sorted out: this PC is not receiving the cloud copy.
+    icon = <AlertTriangle className="w-4 h-4 text-destructive" />;
+    title = 'Cloud copy not applied';
+    detail = 'Click for details';
+  } else if (status.failed > 0) {
+    // Stays red (even while a retry runs) so a change the database refuses can't go unnoticed.
+    icon = <AlertTriangle className="w-4 h-4 text-destructive" />;
+    title = `${n(status.failed)} not uploaded`;
+    detail = status.lastError ? status.lastError : 'Click for details';
   } else if (status.syncing) {
     icon = <RefreshCw className="w-4 h-4 animate-spin text-primary" />;
     title = 'Syncing...';
@@ -245,10 +286,6 @@ function SyncStatusButton({
     icon = <CloudOff className="w-4 h-4 text-warning" />;
     title = 'Offline';
     detail = status.pending > 0 ? `${n(status.pending)} saved here, will upload` : 'Changes are saved on this device';
-  } else if (status.failed > 0) {
-    icon = <AlertTriangle className="w-4 h-4 text-destructive" />;
-    title = `${n(status.failed)} not uploaded`;
-    detail = 'Click to retry';
   } else if (status.pending > 0) {
     icon = <CloudUpload className="w-4 h-4 text-warning" />;
     title = `${n(status.pending)} waiting to upload`;
@@ -274,5 +311,153 @@ Click to sync now` : 'Click to sync now'}
         <span className="text-xs text-sidebar-foreground/50 truncate font-normal">{detail}</span>
       </span>
     </Button>
+  );
+}
+
+// Explains a sync problem: which changes the database refused, and why, or why the cloud copy was
+// not applied. Retrying is always safe; replacing this PC's data with the cloud copy is admin only
+// and needs the word typed, because it throws away what this PC holds that the cloud does not.
+function SyncProblemsDialog({
+  open,
+  onOpenChange,
+  status,
+  isAdmin,
+  onRetry,
+  onForce,
+  onRenameSku,
+  onDiscard,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  status: SyncStatus;
+  isAdmin: boolean;
+  onRetry: () => void;
+  onForce: () => Promise<void>;
+  onRenameSku: (changeId: string, sku: string) => boolean;
+  onDiscard: (changeId: string) => boolean;
+}) {
+  const [newSkus, setNewSkus] = useState<Record<string, string>>({});
+  const [typed, setTyped] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!open) setTyped('');
+  }, [open]);
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Sync problems</DialogTitle>
+          <DialogDescription>
+            Everything you entered is safe on this PC. These items are not in the cloud copy yet.
+          </DialogDescription>
+        </DialogHeader>
+
+        {status.failed > 0 && (
+          <div className="space-y-2">
+            <p className="text-sm font-medium">
+              {status.failed} change{status.failed === 1 ? '' : 's'} the database rejected
+            </p>
+            <ul className="max-h-48 overflow-auto rounded-md border divide-y text-sm">
+              {status.failedChanges.map((change) => (
+                <li key={change.id} className="px-3 py-2">
+                  <span className="font-medium">{change.label}</span>
+                  <span className="text-muted-foreground"> · {formatDistanceToNow(new Date(change.since), { addSuffix: true })}</span>
+                  {change.error && <p className="text-xs text-destructive break-words">{friendlySyncError(change.error)}</p>}
+                  {change.renameSku && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <Input
+                        value={newSkus[change.id] ?? change.renameSku.sku}
+                        onChange={(e) => setNewSkus((prev) => ({ ...prev, [change.id]: e.target.value }))}
+                        className="h-8"
+                        aria-label={`New SKU for ${change.renameSku.productName}`}
+                      />
+                      <Button
+                        size="sm"
+                        onClick={() => onRenameSku(change.id, newSkus[change.id] ?? change.renameSku!.sku)}
+                      >
+                        Rename and retry
+                      </Button>
+                    </div>
+                  )}
+                  {isAdmin && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="mt-1 h-7 px-2 text-xs text-destructive hover:text-destructive"
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            `Give up uploading this change (${change.label})?\n\nIt stays on this PC only, so other PCs will never get it. Do this only if it cannot be fixed.`
+                          )
+                        ) {
+                          onDiscard(change.id);
+                        }
+                      }}
+                    >
+                      Discard this change
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+            <p className="text-xs text-muted-foreground">
+              Until these upload or are discarded, this PC will not take other PCs' changes from the
+              cloud. If the same error keeps coming back, send this list to your support contact.
+            </p>
+          </div>
+        )}
+
+        {status.cloudCopyRefused && (
+          <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm">
+            <p className="font-medium">The cloud copy was not applied</p>
+            <p>{status.cloudCopyRefused}</p>
+            <p className="text-xs text-muted-foreground">
+              Nothing on this PC was changed. This usually means the app is connected to the wrong
+              database, or the cloud tables were emptied. Check with your support contact first.
+            </p>
+            {isAdmin && (
+              <div className="space-y-2 pt-1">
+                <p className="text-xs">
+                  Only if you are sure the cloud copy is right: type <b>REPLACE</b> to make this PC
+                  match it. Anything on this PC that is not in the cloud will be lost.
+                </p>
+                <Input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="REPLACE" />
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={typed.trim() !== 'REPLACE' || busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      await onForce();
+                      onOpenChange(false);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  Replace this PC's data with the cloud copy
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            Close
+          </Button>
+          <Button
+            onClick={() => {
+              onRetry();
+              onOpenChange(false);
+            }}
+          >
+            Retry now
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

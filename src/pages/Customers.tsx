@@ -1,7 +1,8 @@
 import { todayLocal, toLocalISODate } from '@/lib/dates';
-import { applyCustomerLedger, customerPaymentCharges, parseAmount } from '@/lib/ledger';
+import { billNumber } from '@/lib/exchange';
+import { applyCustomerLedger, customerPaymentCharges, parseAmount, runningBalances } from '@/lib/ledger';
 import { escapeHtml } from '@/lib/orderMath';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useStore } from '@/contexts/useStore';
 import { Customer, CustomerReminder, CustomerTransaction, ReminderFrequency } from '@/types/pos';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -63,8 +64,10 @@ import {
   CalendarDays,
   Printer,
   Pencil,
+  Upload,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { ImportDialog } from '@/components/ImportDialog';
 
 export default function Customers() {
   const {
@@ -76,6 +79,7 @@ export default function Customers() {
     deleteCustomer,
     getCustomerTransactions,
     addCustomerPayment,
+    addCustomerCredit,
     updateCustomerTransaction,
     deleteCustomerTransaction,
     addCustomerReminder,
@@ -93,6 +97,7 @@ export default function Customers() {
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [showLedgerModal, setShowLedgerModal] = useState(false);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
+  const [showImport, setShowImport] = useState(false);
   const [showReminderModal, setShowReminderModal] = useState(false);
   const [showDateRangeDialog, setShowDateRangeDialog] = useState(false);
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
@@ -107,7 +112,14 @@ export default function Customers() {
     phone: '',
     address: '',
     nic: '',
+    creditLimit: '',
+    openingBalance: '',
   });
+
+  // Manual credit entry (opening balance / goods given outside the till)
+  const [showCreditModal, setShowCreditModal] = useState(false);
+  const [creditAmount, setCreditAmount] = useState('');
+  const [creditDescription, setCreditDescription] = useState('Opening balance');
 
   // Payment form state
   const [paymentAmount, setPaymentAmount] = useState('');
@@ -136,8 +148,13 @@ export default function Customers() {
     ? customers.find((c) => c.id === selectedCustomer.id) || selectedCustomer
     : null;
 
+  // Balance after each entry, for the ledger window (the printed statement works it out on its own).
+  const ledgerBalances = useMemo(
+    () => (selectedCustomer ? runningBalances(customerTransactions.filter((t) => t.customerId === selectedCustomer.id)) : new Map<string, number>()),
+    [selectedCustomer, customerTransactions]
+  );
+
   const formatRs = (amount: number) => `Rs. ${amount.toLocaleString()}`;
-  const billNumber = (orderId: string) => orderId.slice(-8).toUpperCase();
 
   const filteredCustomers = customers.filter(
     (customer) =>
@@ -147,7 +164,7 @@ export default function Customers() {
   );
 
   const resetForm = () => {
-    setFormData({ name: '', phone: '', address: '', nic: '' });
+    setFormData({ name: '', phone: '', address: '', nic: '', creditLimit: '', openingBalance: '' });
   };
 
   const handleAddCustomer = () => {
@@ -164,12 +181,25 @@ export default function Customers() {
       return;
     }
 
-    addCustomer({
+    const limit = formData.creditLimit.trim() ? parseAmount(formData.creditLimit) : undefined;
+    if (limit === null) {
+      toast.error('Credit limit must be an amount above 0 (or leave it empty for no limit)');
+      return;
+    }
+    const opening = formData.openingBalance.trim() ? parseAmount(formData.openingBalance) : undefined;
+    if (opening === null) {
+      toast.error('Opening balance must be an amount above 0 (or leave it empty)');
+      return;
+    }
+
+    const newId = addCustomer({
       name: formData.name.trim(),
       phone: formData.phone.trim(),
       address: formData.address.trim(),
       nic: formData.nic.trim() || undefined,
+      creditLimit: limit,
     });
+    if (opening) addCustomerCredit(newId, opening, 'Opening balance');
 
     toast.success('Customer added successfully');
     setShowAddModal(false);
@@ -191,11 +221,18 @@ export default function Customers() {
       return;
     }
 
+    const limit = formData.creditLimit.trim() ? parseAmount(formData.creditLimit) : undefined;
+    if (limit === null) {
+      toast.error('Credit limit must be an amount above 0 (or leave it empty for no limit)');
+      return;
+    }
+
     updateCustomer(selectedCustomer.id, {
       name: formData.name.trim(),
       phone: formData.phone.trim(),
       address: formData.address.trim(),
       nic: formData.nic.trim() || undefined,
+      creditLimit: limit,
     });
 
     toast.success('Customer updated successfully');
@@ -206,7 +243,8 @@ export default function Customers() {
 
   const handleDeleteCustomer = () => {
     if (!selectedCustomer) return;
-    deleteCustomer(selectedCustomer.id);
+    // Refused (with a message) while the customer still has a balance.
+    if (!deleteCustomer(selectedCustomer.id)) return;
     toast.success('Customer deleted successfully');
     setShowDeleteDialog(false);
     setSelectedCustomer(null);
@@ -241,6 +279,8 @@ export default function Customers() {
       phone: customer.phone,
       address: customer.address,
       nic: customer.nic || '',
+      creditLimit: customer.creditLimit ? String(customer.creditLimit) : '',
+      openingBalance: '',
     });
     setShowEditModal(true);
   };
@@ -248,6 +288,25 @@ export default function Customers() {
   const openLedgerModal = (customer: Customer) => {
     setSelectedCustomer(customer);
     setShowLedgerModal(true);
+  };
+
+  const openCreditModal = (customer: Customer) => {
+    setSelectedCustomer(customer);
+    setCreditAmount('');
+    setCreditDescription('Opening balance');
+    setShowCreditModal(true);
+  };
+
+  const handleAddCredit = () => {
+    if (!selectedCustomer) return;
+    const amount = parseAmount(creditAmount);
+    if (amount === null) {
+      toast.error('Enter an amount above 0 with at most 2 decimals');
+      return;
+    }
+    if (!addCustomerCredit(selectedCustomer.id, amount, creditDescription)) return;
+    toast.success('Credit entry added');
+    setShowCreditModal(false);
   };
 
   const openPaymentModal = (customer: Customer) => {
@@ -387,6 +446,8 @@ export default function Customers() {
   const handlePrintCustomerLedger = (customer: Customer) => {
     const allTransactions = getCustomerTransactions(customer.id)
       .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+    // The balance after every entry over the whole history, so a printed period still shows the true running balance.
+    const balances = runningBalances(allTransactions);
 
     // Filter by date range
     const transactions = allTransactions.filter((t) => {
@@ -411,7 +472,6 @@ export default function Customers() {
           <head>
             <title>Customer Ledger - ${escapeHtml(customer.name)}</title>
             <style>
-              @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
               * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -690,6 +750,7 @@ export default function Customers() {
                     <div class="txn-desc">${escapeHtml(transaction.description)}</div>
                     <div class="txn-meta">
                       <span>${date} ${time}</span>
+                      <span>Bal: Rs. ${(balances.get(transaction.id) ?? 0).toLocaleString()}</span>
                       ${transaction.type === 'payment' && transaction.paymentMethod ? `<span>${transaction.paymentMethod.toUpperCase()}${transaction.paymentMethod === 'card' && transaction.cardFeeAmount ? ` | Fee: Rs. ${transaction.cardFeeAmount.toLocaleString()}` : ''}</span>` : ''}
                     </div>
                   </div>
@@ -716,7 +777,7 @@ export default function Customers() {
 
             <!-- Footer -->
             <div class="receipt-footer">
-              <div class="footer-message">${settings.receiptFooterMessage}</div>
+              <div class="footer-message">${escapeHtml(settings.receiptFooterMessage)}</div>
               <div class="divider-dots">• • • • • • • • • • •</div>
               <div class="footer-generated">Generated: ${new Date().toLocaleString()}</div>
             </div>
@@ -747,11 +808,18 @@ export default function Customers() {
           <h1 className="text-2xl font-semibold">Customers (Digi Khata)</h1>
           <p className="text-sm text-muted-foreground">Manage your customers and track credit/payments</p>
         </div>
-        <Button onClick={() => setShowAddModal(true)} className="gap-2">
-          <Plus className="h-4 w-4" />
-          Add Customer
-        </Button>
+        <div className="flex gap-2">
+          <Button variant="outline" onClick={() => setShowImport(true)} className="gap-2">
+            <Upload className="h-4 w-4" />
+            Import from file
+          </Button>
+          <Button onClick={() => setShowAddModal(true)} className="gap-2">
+            <Plus className="h-4 w-4" />
+            Add Customer
+          </Button>
+        </div>
       </div>
+      <ImportDialog kind="customers" open={showImport} onOpenChange={setShowImport} />
 
       {/* Tabs */}
       <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
@@ -1086,6 +1154,26 @@ export default function Customers() {
                 />
               </div>
             </div>
+            <div className="space-y-2">
+              <Label className="text-foreground">Credit limit (Optional)</Label>
+              <Input
+                inputMode="decimal"
+                value={formData.creditLimit}
+                onChange={(e) => setFormData({ ...formData, creditLimit: e.target.value })}
+                placeholder="Most this customer may owe. Empty = no limit"
+                className="bg-muted/20 border-border/50"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label className="text-foreground">Opening balance (Optional)</Label>
+              <Input
+                inputMode="decimal"
+                value={formData.openingBalance}
+                onChange={(e) => setFormData({ ...formData, openingBalance: e.target.value })}
+                placeholder="Amount already owed from the old register"
+                className="bg-muted/20 border-border/50"
+              />
+            </div>
           </div>
           <DialogFooter>
             <Button
@@ -1157,6 +1245,16 @@ export default function Customers() {
                   className="pl-10 bg-muted/40 border-border/50"
                 />
               </div>
+            </div>
+            <div className="space-y-2">
+              <Label className="text-foreground">Credit limit (Optional)</Label>
+              <Input
+                inputMode="decimal"
+                value={formData.creditLimit}
+                onChange={(e) => setFormData({ ...formData, creditLimit: e.target.value })}
+                placeholder="Most this customer may owe. Empty = no limit"
+                className="bg-muted/20 border-border/50"
+              />
             </div>
           </div>
           <DialogFooter>
@@ -1245,6 +1343,11 @@ export default function Customers() {
                   <p className="text-lg font-bold text-red-600 dark:text-red-400">
                     Rs. {liveSelectedCustomer.balance.toLocaleString()}
                   </p>
+                  {liveSelectedCustomer.creditLimit ? (
+                    <p className="text-[11px] text-muted-foreground">Limit {formatRs(liveSelectedCustomer.creditLimit)}</p>
+                  ) : liveSelectedCustomer.balance < 0 ? (
+                    <p className="text-[11px] text-muted-foreground">Paid in advance</p>
+                  ) : null}
                 </div>
               </div>
             )}
@@ -1309,16 +1412,21 @@ export default function Customers() {
                               )}
                             </div>
                           </div>
-                          <span
-                            className={`font-bold ${
-                              transaction.type === 'credit'
-                                ? 'text-red-400'
-                                : 'text-green-400'
-                            }`}
-                          >
-                            {transaction.type === 'credit' ? '+' : '-'} Rs.{' '}
-                            {transaction.amount.toLocaleString()}
-                          </span>
+                          <div className="text-right">
+                            <span
+                              className={`font-bold ${
+                                transaction.type === 'credit'
+                                  ? 'text-red-400'
+                                  : 'text-green-400'
+                              }`}
+                            >
+                              {transaction.type === 'credit' ? '+' : '-'} Rs.{' '}
+                              {transaction.amount.toLocaleString()}
+                            </span>
+                            <p className="text-[11px] text-muted-foreground">
+                              Balance {formatRs(ledgerBalances.get(transaction.id) ?? 0)}
+                            </p>
+                          </div>
                           <div className="flex items-center gap-1 ml-2">
                             <Button
                               variant="ghost"
@@ -1361,6 +1469,12 @@ export default function Customers() {
               <Printer className="h-4 w-4" />
               Print Ledger
             </Button>
+            {liveSelectedCustomer && (
+              <Button variant="outline" onClick={() => openCreditModal(liveSelectedCustomer)} className="gap-2">
+                <ArrowUpCircle className="h-4 w-4" />
+                Add Credit
+              </Button>
+            )}
             {liveSelectedCustomer && liveSelectedCustomer.balance > 0 && (
               <Button
                 onClick={() => {
@@ -1376,6 +1490,41 @@ export default function Customers() {
             <Button variant="outline" onClick={() => setShowLedgerModal(false)}>
               Close
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Credit entry (opening balance / goods given outside the till) */}
+      <Dialog open={showCreditModal} onOpenChange={setShowCreditModal}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Add Credit - {selectedCustomer?.name}</DialogTitle>
+            <DialogDescription>
+              Adds to what this customer owes: an old balance from the paper register, or goods given outside the till.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-2">
+            <div className="space-y-2">
+              <Label>Amount (Rs.)</Label>
+              <Input
+                autoFocus
+                inputMode="decimal"
+                value={creditAmount}
+                onChange={(e) => setCreditAmount(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && handleAddCredit()}
+                placeholder="0"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label>Note</Label>
+              <Input value={creditDescription} onChange={(e) => setCreditDescription(e.target.value)} placeholder="Opening balance" />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setShowCreditModal(false)}>
+              Cancel
+            </Button>
+            <Button onClick={handleAddCredit}>Add Credit</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

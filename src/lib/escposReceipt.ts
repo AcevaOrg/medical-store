@@ -1,7 +1,8 @@
+import { splitReceiptRows } from '@/lib/payments';
 import { VENDOR_CREDIT } from '@/lib/brand';
 import { format } from 'date-fns';
 import type { Order, OrderItem } from '@/types/pos';
-import { getExchangeBreakdown, getOrderBreakdown } from '@/lib/orderMath';
+import { formatRounding, getExchangeBreakdown, getOrderBreakdown } from '@/lib/orderMath';
 import { billNumber } from '@/lib/exchange';
 
 export type PaperColumns = 32 | 42 | 48;
@@ -11,7 +12,20 @@ export interface ReceiptStoreSettings {
   address: string;
   phone: string;
   receiptFooterMessage: string;
+  /** The store logo (data URL), printed on the receipt when this PC is set to. */
+  logo?: string;
 }
+
+/** Extras for one receipt that depend on this PC's printer settings. */
+export interface ReceiptExtras {
+  /** Print bytes of the logo (see lib/escposLogo). */
+  logo?: Uint8Array;
+  /** Open the cash drawer connected to the printer. */
+  openDrawer?: boolean;
+}
+
+/** ESC p: pulse the drawer connector (pin 2, 50 ms on, 500 ms off). */
+export const DRAWER_KICK = [0x1b, 0x70, 0x00, 0x19, 0xfa];
 
 const ESC = 0x1b;
 const GS = 0x1d;
@@ -159,13 +173,16 @@ export function buildReceiptBytes(
   order: Order,
   items: OrderItem[],
   settings: ReceiptStoreSettings,
-  cols: PaperColumns = 48
+  cols: PaperColumns = 48,
+  extras: ReceiptExtras = {}
 ): Uint8Array {
   const b = new EscPosBuilder(cols);
   const breakdown = getOrderBreakdown(order, items);
   const created = new Date(order.createdAt);
 
   b.init();
+  if (extras.openDrawer) b.raw(...DRAWER_KICK);
+  if (extras.logo) b.align('center').raw(...extras.logo).line();
 
   // Header
   b.align('center').bold(true);
@@ -176,11 +193,12 @@ export function buildReceiptBytes(
   if (settings.address) b.wrapped(settings.address);
   if (settings.phone) b.line(`Tel: ${settings.phone}`);
   b.rule('=');
+  if (order.status === 'refunded') b.bold(true).line('*** BILL CANCELLED ***').bold(false);
   if (breakdown.isExchange) {
     b.bold(true).line('EXCHANGE / RETURN').line(`#${billNumber(order.id)}`).bold(false);
     b.line(`Against bill #${billNumber(order.originalOrderId || '')}`);
   } else {
-    b.bold(true).line('INVOICE').line(`#${order.id.slice(-8).toUpperCase()}`).bold(false);
+    b.bold(true).line('INVOICE').line(`#${billNumber(order.id)}`).bold(false);
   }
   b.align('left').rule('-');
 
@@ -228,6 +246,7 @@ function printSaleBody(b: EscPosBuilder, order: Order, items: OrderItem[], break
   if (breakdown.discount > 0) b.row('Discount:', `-${formatMoney(breakdown.discount)}`);
   b.row(`Tax (${breakdown.taxRate}%):`, formatMoney(order.taxAmount));
   if (breakdown.cardFee > 0) b.row(`Card Fee (${order.cardFeeRate ?? 0}%):`, formatMoney(breakdown.cardFee));
+  if (Math.abs(breakdown.rounding) > 0.004) b.row('Rounding:', formatRounding(breakdown.rounding));
   b.rule('=');
   b.bold(true);
   if (cols >= 42) {
@@ -244,6 +263,7 @@ function printSaleBody(b: EscPosBuilder, order: Order, items: OrderItem[], break
 
   // Payment
   b.row('Payment:', `${order.paymentMethod.toUpperCase()}${order.transferType ? ` (${order.transferType.toUpperCase()})` : ''}`);
+  for (const [label, value] of splitReceiptRows(order, formatMoney)) b.row(`${label}:`, value);
   if (order.transactionId) b.row('TID:', order.transactionId);
   if (order.paymentMethod === 'cash' && order.amountTendered) {
     b.row('Cash:', formatMoney(order.amountTendered));
@@ -287,6 +307,7 @@ function printExchangeBody(b: EscPosBuilder, order: Order, items: OrderItem[]) {
   if (ex.added.length > 0) b.row('New items:', formatMoney(ex.newNet));
   b.row('Tax:', signedMoney(ex.tax));
   if (ex.cardFee > 0) b.row(`Card Fee (${order.cardFeeRate ?? 0}%):`, formatMoney(ex.cardFee));
+  if (Math.abs(ex.rounding) > 0.004) b.row('Rounding:', formatRounding(ex.rounding));
   b.rule('=');
   b.bold(true);
   const label = ex.settlement === 'Even exchange' ? 'EVEN EXCHANGE' : `${ex.settlement.toUpperCase()}:`;

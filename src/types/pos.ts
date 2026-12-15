@@ -19,6 +19,22 @@ export interface Unit {
   description?: string;
 }
 
+/**
+ * A way of selling a product in a bigger lot (a strip, a box) at its own price. Stock is always
+ * kept in single units; selling one pack takes `unitsPerPack` units.
+ */
+export interface ProductPack {
+  id: string;
+  /** What the cashier and the receipt call it, e.g. "Strip of 10". */
+  name: string;
+  /** Single units in one pack (a whole number, 2 or more). */
+  unitsPerPack: number;
+  /** Price of one pack. */
+  price: number;
+  /** Scanning this adds the pack instead of a single unit. */
+  barcode?: string;
+}
+
 export interface Product {
   id: string;
   sku: string;
@@ -33,6 +49,10 @@ export interface Product {
   expiryDate?: string; // ISO date string (YYYY-MM-DD)
   barcode?: string; // Optional barcode/EAN
   barcodeEnabled: boolean; // Whether barcode scanning is enabled for this product
+  /** Other ways to sell it (strip, box). Empty or missing: sold by the single unit only. */
+  packs?: ProductPack[];
+  /** Sold by weight or volume: quantities may have up to 3 decimals (see lib/quantity). Otherwise whole units. */
+  allowDecimal?: boolean;
 }
 
 /**
@@ -105,6 +125,7 @@ export interface Customer {
   totalCredit: number; // Total credit given
   totalPaid: number; // Total amount paid back
   balance: number; // Outstanding balance (credit - paid)
+  creditLimit?: number; // Most this customer may owe; empty = no limit
 }
 
 export interface CustomerTransaction {
@@ -171,8 +192,20 @@ export interface SupplierPaymentSchedule {
   lastPaidAt?: string;
 }
 
-export type PaymentMethod = 'cash' | 'card' | 'transfer' | 'credit';
+/** One way of paying. */
+export type PayMethod = 'cash' | 'card' | 'transfer' | 'credit';
+/** What a bill records: one way of paying, or 'split' (several, listed in Order.payments). */
+export type PaymentMethod = PayMethod | 'split';
 export type TransferType = 'bank' | 'jazzcash' | 'easypaisa';
+
+/** One part of a bill paid in several ways. The parts add up to the bill's total. */
+export interface PaymentPart {
+  method: PayMethod;
+  /** What this part pays, in rupees. A card part includes its card fee. */
+  amount: number;
+  transferType?: TransferType;
+  transactionId?: string;
+}
 export type OrderStatus = 'completed' | 'refunded' | 'credit';
 
 export interface Order {
@@ -185,6 +218,8 @@ export interface Order {
   discountAmount: number;
   totalAmount: number;
   paymentMethod: PaymentMethod;
+  /** Only when paymentMethod is 'split': the parts (2 or more, each a different way of paying). */
+  payments?: PaymentPart[];
   status: OrderStatus;
   amountTendered?: number;
   changeGiven?: number;
@@ -198,6 +233,18 @@ export interface Order {
   cardFeeAmount?: number;
   cardFeeRate?: number;
   /**
+   * Rounding to a whole rupee that is part of `totalAmount` (total minus the exact amount, between
+   * -0.5 and 0.5). Missing on bills made before totals were rounded.
+   */
+  roundingAmount?: number;
+  /** The till (PC) that made the bill. Missing on bills made before tills existed. */
+  tillId?: string;
+  /** Running number given at the till, e.g. "T1-000123". Missing on older bills (they show the end of their id). */
+  billNo?: string;
+  /** How the cart-wide discount was entered, so a percentage still applies when the bill is edited. */
+  billDiscountType?: 'fixed' | 'percentage';
+  billDiscountValue?: number;
+  /**
    * Set on an exchange/return: the bill the goods came back from. Such an order is dated when
    * the exchange happened; returned goods are lines with a negative quantity, replacement goods
    * are normal lines, and the total is the difference (negative = money refunded).
@@ -209,11 +256,20 @@ export interface OrderItem {
   id: string;
   orderId: string;
   productId: string;
+  /** For a pack line this already ends with the pack, e.g. "Panadol (Strip of 10)". */
   productName: string;
   productSku: string;
+  /** Units sold; on a pack line, packs sold (stock moves `quantity x unitsPerPack` units). */
   quantity: number;
+  /** Price of one unit, or of one pack on a pack line. */
   unitPriceAtSale: number;
-  /** Product cost price when the sale was made. Missing on sales recorded before this was tracked. */
+  /** Set on a pack line: the pack's name and how many single units it holds. */
+  packName?: string;
+  unitsPerPack?: number;
+  /**
+   * Cost of one unit sold from the batches (of one pack on a pack line), so that cost x quantity is
+   * always the cost of the line. Missing on sales recorded before this was tracked.
+   */
   unitCostAtSale?: number;
   /** Which batches the units came from. Missing on sales recorded before batches were tracked. */
   batchAllocations?: BatchAllocation[];
@@ -240,6 +296,8 @@ export interface UserCredentials {
 
 export interface CartItem {
   product: Product;
+  /** Set when the line sells a pack: quantity then counts packs. */
+  pack?: ProductPack;
   quantity: number;
   discountAmount: number;
   discountType: 'fixed' | 'percentage';
@@ -263,6 +321,12 @@ export interface HeldCart {
 export interface ShiftSummary {
   /** Sales bills in the shift (exchanges not counted). */
   billCount: number;
+  /**
+   * Bills of this shift's cashier, made during the shift, that have been cancelled since (they are
+   * left out of everything else here). Missing on shifts closed before this was tracked.
+   */
+  cancelledCount?: number;
+  cancelledAmount?: number;
   exchangeCount: number;
   /** Cash taken on bills and on exchanges where the customer paid extra. */
   cashSales: number;
@@ -288,6 +352,9 @@ export interface CashShift {
   id: string;
   userId: string;
   userName: string;
+  /** The till (PC) the shift was opened on. Missing on older shifts. */
+  tillId?: string;
+  tillName?: string;
   openedAt: string;
   /** Cash in the drawer at check-in. */
   openingCash: number;
@@ -320,8 +387,57 @@ export interface CashMovement {
   orderId?: string;
   /** For customer_payment: the ledger entry, so an edited or deleted payment counts as it is now. */
   customerTransactionId?: string;
+  /** The till (PC) that made the entry. Missing on older entries. */
+  tillId?: string;
   createdBy: string;
   createdAt: string;
+}
+
+/**
+ * What a signed-in person did that matters for checking the till afterwards: cancelling or editing
+ * a bill, changing or deleting a ledger entry, deleting records, changing a price. Written once,
+ * never edited or deleted (the database has no update or delete rule for it).
+ */
+export type ActivityAction =
+  | 'bill_cancelled'
+  | 'bill_edited'
+  | 'exchange_created'
+  | 'expired_stock_sold'
+  | 'customer_deleted'
+  | 'ledger_edited'
+  | 'ledger_credit_added'
+  | 'ledger_deleted'
+  | 'supplier_deleted'
+  | 'purchase_edited'
+  | 'purchase_deleted'
+  | 'products_deleted'
+  | 'products_imported'
+  | 'customers_imported'
+  | 'price_changed'
+  | 'stock_adjusted'
+  | 'batch_edited'
+  | 'stock_written_off'
+  | 'stock_returned'
+  | 'settings_changed'
+  | 'sync_change_discarded';
+
+export interface ActivityEntry {
+  id: string;
+  /** When it happened (ISO). */
+  at: string;
+  userId: string;
+  userName: string;
+  role: string;
+  action: ActivityAction;
+  /** What kind of record: 'bill', 'customer', 'product'... */
+  entity: string;
+  entityId?: string;
+  /** One line in plain words, e.g. "Cancelled bill #AB12CD34 (Rs 1,250). Reason: wrong item". */
+  summary: string;
+  /** The values before/after, for anyone who needs the detail. */
+  details?: Record<string, unknown>;
+  /** The till (PC) it happened on. */
+  tillId?: string;
 }
 
 export interface OrderEditLog {

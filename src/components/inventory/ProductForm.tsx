@@ -3,7 +3,9 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { useStore } from '@/contexts/useStore';
-import { Product } from '@/types/pos';
+import { Product, ProductPack } from '@/types/pos';
+import { PackEditor } from '@/components/inventory/PackEditor';
+import { cleanPacks, packsProblem } from '@/lib/packs';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -25,6 +27,8 @@ import {
 } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
+import { isSensibleExpiry } from '@/lib/batches';
+import { quantityProblem, roundQty } from '@/lib/quantity';
 
 const productSchema = z.object({
   sku: z.string().min(1, 'SKU is required').max(50),
@@ -34,8 +38,9 @@ const productSchema = z.object({
   unitId: z.string().min(1, 'Unit is required'),
   costPrice: z.coerce.number().min(0, 'Must be positive'),
   sellingPrice: z.coerce.number().min(0, 'Must be positive'),
-  stockQuantity: z.coerce.number().int(),
-  lowStockThreshold: z.coerce.number().int().min(1, 'Must be at least 1'),
+  // Whole numbers are enforced in onSubmit, because products sold by weight may use decimals.
+  stockQuantity: z.coerce.number(),
+  lowStockThreshold: z.coerce.number().gt(0, 'Must be above 0'),
   expiryDate: z.string().optional(),
   barcode: z.string().max(100).optional(),
   barcodeEnabled: z.boolean().default(false),
@@ -56,6 +61,10 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
   const { categories, units, products, suppliers, addProduct, updateProduct } = useStore();
   const [supplierId, setSupplierId] = useState('none');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [packs, setPacks] = useState<ProductPack[]>(product?.packs ?? []);
+  const [allowDecimal, setAllowDecimal] = useState(product?.allowDecimal ?? false);
+  // Selling below cost is allowed, but only after the second press of Save.
+  const [belowCostAsked, setBelowCostAsked] = useState(false);
 
   const form = useForm<ProductFormData>({
     resolver: zodResolver(productSchema),
@@ -117,6 +126,45 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
       if (sameBarcode) return fail('barcode', `Barcode already used by ${sameBarcode.name} (${sameBarcode.sku})`);
     }
 
+    // An empty or zero price would sell the product for nothing.
+    if (!(data.sellingPrice > 0)) return fail('sellingPrice', 'Enter the selling price');
+    if (data.expiryDate && !isSensibleExpiry(data.expiryDate)) return fail('expiryDate', 'Check the expiry date (year)');
+    if (data.sellingPrice < data.costPrice && !belowCostAsked) {
+      setBelowCostAsked(true);
+      setIsSubmitting(false);
+      toast.warning('The selling price is lower than the cost price. Press Save again if that is right.');
+      return;
+    }
+
+    // Whole units unless the product is sold by weight or volume.
+    const lowProblem = quantityProblem(data.lowStockThreshold, allowDecimal);
+    if (lowProblem) return fail('lowStockThreshold', lowProblem);
+    if (data.stockQuantity !== 0) {
+      const stockProblem = quantityProblem(Math.abs(data.stockQuantity), allowDecimal);
+      if (stockProblem) return fail('stockQuantity', stockProblem);
+    }
+    if (allowDecimal && packs.length > 0) {
+      toast.error('A product sold by weight cannot also have pack sizes. Remove the packs or turn off decimals.');
+      setIsSubmitting(false);
+      return;
+    }
+
+    // Packs: each needs a name, 2+ units and a price; their barcodes must not clash with any other code.
+    const taken = new Set<string>();
+    for (const p of products) {
+      if (p.id === product?.id) continue;
+      if (p.barcode?.trim()) taken.add(p.barcode.trim().toLowerCase());
+      for (const pk of p.packs ?? []) if (pk.barcode?.trim()) taken.add(pk.barcode.trim().toLowerCase());
+    }
+    if (barcode) taken.add(barcode);
+    const packProblem = packsProblem(packs, taken);
+    if (packProblem) {
+      toast.error(packProblem);
+      setIsSubmitting(false);
+      return;
+    }
+    const savedPacks = cleanPacks(packs);
+
     // The database rejects a product whose category or unit no longer exists.
     if (!categories.some((c) => c.id === data.categoryId)) return fail('categoryId', 'Choose a category');
     if (!units.some((u) => u.id === data.unitId)) return fail('unitId', 'Choose a unit');
@@ -127,7 +175,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
       const { stockQuantity, ...otherFields } = data;
       const saved = updateProduct(
         product.id,
-        form.formState.dirtyFields.stockQuantity ? { ...otherFields, stockQuantity } : otherFields
+        form.formState.dirtyFields.stockQuantity ? { ...otherFields, packs: savedPacks, allowDecimal, stockQuantity: roundQty(stockQuantity) } : { ...otherFields, packs: savedPacks, allowDecimal }
       );
       if (!saved) {
         setIsSubmitting(false);
@@ -144,11 +192,13 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
         unitId: data.unitId,
         costPrice: data.costPrice,
         sellingPrice: data.sellingPrice,
-        stockQuantity: data.stockQuantity,
-        lowStockThreshold: data.lowStockThreshold,
+        stockQuantity: roundQty(data.stockQuantity),
+        lowStockThreshold: roundQty(data.lowStockThreshold),
         expiryDate: data.expiryDate || undefined,
         barcode: data.barcode || undefined,
         barcodeEnabled: data.barcodeEnabled || false,
+        packs: savedPacks.length > 0 ? savedPacks : undefined,
+        allowDecimal: allowDecimal || undefined,
       }, supplierId === 'none' ? undefined : supplierId);
       if (!saved) {
         setIsSubmitting(false);
@@ -268,8 +318,13 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
               <FormItem>
                 <FormLabel>Cost Price (Rs.)</FormLabel>
                 <FormControl>
-                  <Input {...field} type="number" step="0.01" min="0" />
+                  <Input {...field} type="number" step="0.01" min="0" onChange={(e) => { setBelowCostAsked(false); field.onChange(e); }} />
                 </FormControl>
+                {product && (
+                  <p className="text-xs text-muted-foreground">
+                    Stock received from a supplier keeps its own cost: edit that under Batches.
+                  </p>
+                )}
                 <FormMessage />
               </FormItem>
             )}
@@ -282,7 +337,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
               <FormItem>
                 <FormLabel>Selling Price (Rs.)</FormLabel>
                 <FormControl>
-                  <Input {...field} type="number" step="0.01" min="0" />
+                  <Input {...field} type="number" step="0.01" min="0" onChange={(e) => { setBelowCostAsked(false); field.onChange(e); }} />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -298,7 +353,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
               <FormItem>
                 <FormLabel>Stock Quantity</FormLabel>
                 <FormControl>
-                  <Input {...field} type="number" min="0" />
+                  <Input {...field} type="number" min="0" step={allowDecimal ? '0.001' : '1'} />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -312,7 +367,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
               <FormItem>
                 <FormLabel>Low Stock Alert</FormLabel>
                 <FormControl>
-                  <Input {...field} type="number" min="1" />
+                  <Input {...field} type="number" min="0" step={allowDecimal ? '0.001' : '1'} />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -328,8 +383,13 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
               <FormItem>
                 <FormLabel>Expiry Date</FormLabel>
                 <FormControl>
-                  <Input {...field} type="date" />
+                  <Input {...field} type="date" min="2000-01-01" max="2100-12-31" />
                 </FormControl>
+                {product && (
+                  <p className="text-xs text-muted-foreground">
+                    Batches from suppliers have their own expiry: edit that under Batches.
+                  </p>
+                )}
                 <FormMessage />
               </FormItem>
             )}
@@ -389,6 +449,18 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
             </FormItem>
           )}
         />
+
+        <div className="flex items-start gap-3 rounded-md border p-3">
+          <Checkbox id="allowDecimal" checked={allowDecimal} onCheckedChange={(v) => setAllowDecimal(v === true)} />
+          <div className="space-y-1">
+            <Label htmlFor="allowDecimal" className="cursor-pointer">Sold by weight or volume (allow decimals)</Label>
+            <p className="text-xs text-muted-foreground">
+              For loose goods such as 0.5 kg or 2.25 litres. Quantities can have up to 3 decimals. Leave off for tablets, bottles and boxes.
+            </p>
+          </div>
+        </div>
+
+        <PackEditor packs={packs} onChange={setPacks} unitPrice={Number(form.watch('sellingPrice')) || 0} />
 
         <div className="flex justify-end gap-2 pt-4">
           <Button type="submit" disabled={isSubmitting}>

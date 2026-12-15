@@ -2,12 +2,19 @@ import { APP_NAME } from '@/lib/brand';
 import {
   allocationMoves,
   applyMoves,
+  applyMovesMany,
   averageCost,
+  expiredStockIssue,
+  expiredUnitsFor,
+  isSensibleExpiry,
   nearestExpiry,
   openingBatchId,
   pickBatches,
+  planBatchRemoval,
+  type RemovalKind,
   releaseAllocations,
   remainingAllocations,
+  type ExpiredStockIssue,
   type StockMove,
 } from '@/lib/batches';
 import {
@@ -18,9 +25,12 @@ import {
   type ExchangeLine,
 } from '@/lib/expiryExchange';
 import { todayLocal, nextDueDate, isValidLocalDate, toLocalISODate } from '@/lib/dates';
-import React, { useState, useEffect, useRef, useCallback, ReactNode, type Dispatch, type SetStateAction } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, ReactNode, type Dispatch, type SetStateAction } from 'react';
 import {
+  ActivityAction,
+  ActivityEntry,
   Product,
+  ProductPack,
   StockBatch,
   SupplierExchange,
   ExpiryExchangeItem,
@@ -34,6 +44,8 @@ import {
   CartItem,
   HeldCart,
   PaymentMethod,
+  PaymentPart,
+  PayMethod,
   TransferType,
   Customer,
   CustomerTransaction,
@@ -49,9 +61,11 @@ import {
 } from '@/types/pos';
 import { useAuth } from './useAuth';
 import { StoreContext } from './StoreContextValue';
-import { supabase, getCloudWriteActivity } from '@/lib/supabase';
+import { supabase, getCloudWriteActivity, CLOUD_URL } from '@/lib/supabase';
 import {
   fetchCloudSnapshot,
+  mapCategory,
+  mapUnit,
   mapCashMovement,
   mapCashShift,
   mapCustomer,
@@ -72,6 +86,7 @@ import {
 import { toast } from 'sonner';
 import {
   applyCustomerLedger,
+  creditLimitProblem,
   applySupplierLedger,
   customerPaymentCharges,
   customerTxEffect,
@@ -81,10 +96,63 @@ import {
   isValidAmount,
 } from '@/lib/ledger';
 import { db, loadArrayFromDexie, saveSettingsToDexie, loadSettingsFromDexie } from '@/db/db';
-import { createTableWriter, dexieRowStore, type TableWriter } from '@/lib/localPersist';
+import { getTill, nextBillNo, catchUpBillSeq } from '@/lib/till';
+import { createTableWriter, dexieRowStore, dexiePutOnlyStore, type TableWriter } from '@/lib/localPersist';
+import {
+  applyDelta,
+  fetchCloudDelta,
+  fetchServerTime,
+  isMarkerUsable,
+  type CloudDelta,
+} from '@/lib/cloudDelta';
+import {
+  deleteHistoryRows,
+  historyCutoff,
+  loadBillBundle,
+  loadRecentHistory,
+  replaceHistory,
+  saveHistoryRows,
+  splitByWindow,
+} from '@/lib/history';
 import { nextSeq, restoreQueue } from '@/lib/syncQueue';
 import { mergeRows } from '@/lib/mergeRows';
-import { billDiscount, computeEditedOrderTotals, lineDiscount } from '@/lib/orderMath';
+import {
+  batchesOfProduct,
+  customerById,
+  itemsOfOrder,
+  logsOfOrder,
+  ordersOfCustomer,
+  productById,
+  purchasesOfSupplier,
+  supplierById,
+  transactionsOfCustomer,
+} from '@/lib/indexes';
+import { backupsAvailable, runBackup } from '@/lib/backup';
+import {
+  ActionsContext,
+  CartContext,
+  CatalogContext,
+  LedgersContext,
+  SalesContext,
+  SettingsContext,
+  ShiftContext,
+  SyncContext,
+  createStableActions,
+  type CartSlice,
+  type CatalogSlice,
+  type LedgersSlice,
+  type SalesSlice,
+  type SettingsSlice,
+  type ShiftSlice,
+  type SyncSlice,
+} from '@/contexts/storeSlices';
+import type { ImportCustomerRow, ImportProductRow } from '@/lib/csvImport';
+import { activityRow, rs } from '@/lib/activityLog';
+import { describeRefusal, findSuspiciousTables, GUARDED_TABLES, type GuardedTable } from '@/lib/snapshotGuard';
+import { billDiscount, computeEditedOrderTotals, computeSaleTotals, lineDiscount, type SaleTotals } from '@/lib/orderMath';
+import { amountPaidBy, cardFeeInside, splitProblem } from '@/lib/payments';
+import { quantityProblem, roundQty } from '@/lib/quantity';
+import { cartKey, cartUnitPrice, cartUnits, orderItemUnits, packLineName, unitsByProduct } from '@/lib/packs';
 import {
   billNumber,
   cancelBlockReason,
@@ -97,6 +165,7 @@ import {
   isExchangeOrder,
   type ExchangeNewItem,
   type ExchangeReturn,
+  rememberBillNumbers,
 } from '@/lib/exchange';
 import {
   cashOfOrder,
@@ -117,18 +186,26 @@ interface CreateOrderOptions {
   globalDiscountType: 'fixed' | 'percentage';
   /** Tax % for this sale (the cart's cartTaxRate). Defaults to the store's tax rate. */
   taxRate?: number;
+  /** Cash handed over (for a split bill: for its cash part). */
   amountTendered?: number;
+  /** Two or more parts: the bill is saved as a split bill and paymentMethod is ignored. */
+  payments?: PaymentPart[];
   clientName?: string;
   clientPhone?: string;
   transferType?: TransferType;
   transactionId?: string;
   customerId?: string;
+  /**
+   * Admin only: sell expired stock on this bill. Without it a sale that would use expired units
+   * is refused.
+   */
+  allowExpired?: boolean;
 }
 
 /** How the difference on an exchange is settled. */
 export interface ExchangeSettlement {
   /** credit = the customer's account (Digi Khata). */
-  paymentMethod: PaymentMethod;
+  paymentMethod: PayMethod;
   /** Cash handed over when the customer pays the difference. */
   amountTendered?: number;
   customerId?: string;
@@ -156,7 +233,17 @@ export interface StoreContextType {
   addProduct: (product: Omit<Product, 'id'>, supplierId?: string) => boolean;
   updateProduct: (id: string, product: Partial<Product>) => boolean;
   deleteProducts: (ids: string[]) => void;
-  adjustProductStock: (productId: string, delta: number, reason?: string, orderId?: string) => Promise<void>;
+  /**
+   * Adds or removes stock by hand. Added units become a batch; `batch` sets that batch's expiry
+   * and cost (without it they are copied from the product).
+   */
+  adjustProductStock: (
+    productId: string,
+    delta: number,
+    reason?: string,
+    orderId?: string,
+    batch?: { expiryDate?: string; unitCost?: number }
+  ) => Promise<void>;
   getProductBySku: (sku: string) => Product | undefined;
 
   // Units
@@ -178,11 +265,13 @@ export interface StoreContextType {
   customers: Customer[];
   customerTransactions: CustomerTransaction[];
   customerReminders: CustomerReminder[];
-  addCustomer: (customer: Omit<Customer, 'id' | 'createdAt' | 'totalCredit' | 'totalPaid' | 'balance'>) => void;
+  addCustomer: (customer: Omit<Customer, 'id' | 'createdAt' | 'totalCredit' | 'totalPaid' | 'balance'>) => string;
   updateCustomer: (id: string, customer: Partial<Customer>) => void;
-  deleteCustomer: (id: string) => void;
+  /** Refuses (returns false) while the customer has a balance. */
+  deleteCustomer: (id: string) => boolean;
   getCustomerById: (id: string) => Customer | undefined;
   addCustomerPayment: (customerId: string, amount: number, description: string, paymentMethod: 'cash' | 'card') => boolean;
+  addCustomerCredit: (customerId: string, amount: number, description: string) => boolean;
   /** `date` is YYYY-MM-DD; the entry keeps its time of day. Bill entries only allow the description to change. */
   updateCustomerTransaction: (
     id: string,
@@ -204,7 +293,8 @@ export interface StoreContextType {
   supplierPaymentSchedules: SupplierPaymentSchedule[];
   addSupplier: (supplier: Omit<Supplier, 'id' | 'createdAt' | 'totalPurchased' | 'totalPaid' | 'balance'>) => void;
   updateSupplier: (id: string, updates: Partial<Supplier>) => void;
-  deleteSupplier: (id: string) => void;
+  /** Refuses (returns false) while the supplier has a balance. */
+  deleteSupplier: (id: string) => boolean;
   getSupplierById: (id: string) => Supplier | undefined;
   /** `amount` is negative for a payment to the supplier. */
   addSupplierPurchase: (purchase: Omit<SupplierPurchase, 'id' | 'createdAt'>) => boolean;
@@ -267,6 +357,11 @@ export interface StoreContextType {
   orderItems: OrderItem[];
   orderEditLogs: OrderEditLog[];
   createOrder: (options: CreateOrderOptions) => Promise<Order>;
+  /**
+   * Set when selling `quantity` units of the product would use expired stock (the batches past
+   * their expiry date). Null when it would not.
+   */
+  getExpiredStockIssue: (productId: string, quantity: number) => (ExpiredStockIssue & { productName: string }) | null;
   updateOrder: (id: string, updates: Partial<Order>) => Promise<void>;
   /** Saves an edited bill. `orderUpdates.customerId` present but empty removes the customer. Resolves false if refused. */
   updateOrderFull: (id: string, newItems: BillEditLine[], orderUpdates: Partial<Order>) => Promise<boolean>;
@@ -292,9 +387,11 @@ export interface StoreContextType {
 
   // Cart
   cart: CartItem[];
-  addToCart: (product: Product, quantity?: number) => void;
-  updateCartItem: (productId: string, updates: Partial<CartItem>) => void;
-  removeFromCart: (productId: string) => void;
+  /** `pack`: sell that pack of the product (quantity then counts packs). */
+  addToCart: (product: Product, quantity?: number, pack?: ProductPack) => void;
+  /** `key` is the line's cartKey (lib/packs): the product id, plus the pack id on a pack line. */
+  updateCartItem: (key: string, updates: Partial<CartItem>) => void;
+  removeFromCart: (key: string) => void;
   clearCart: () => void;
   globalDiscount: number;
   globalDiscountType: 'fixed' | 'percentage';
@@ -314,6 +411,13 @@ export interface StoreContextType {
   calculateSubtotal: () => number;
   calculateTax: () => number;
   calculateTotal: () => number;
+  /** Rounding to a whole rupee that `calculateTotal` includes (0 when the cart is already whole). */
+  calculateRounding: () => number;
+  /**
+   * Every figure of the open cart, as the saved bill will have them. `cardFeeRate` is the percent
+   * charged when paying by card (0 otherwise); the total is a whole rupee.
+   */
+  getCartTotals: (cardFeeRate?: number, cardFeeAmount?: number) => SaleTotals;
   calculateItemDiscount: (item: CartItem) => number;
   calculateGlobalDiscountAmount: () => number;
 
@@ -338,6 +442,32 @@ export interface StoreContextType {
   getShiftSummary: (shift: CashShift) => ShiftSummary;
 
   manualSync: () => Promise<void>;
+  /**
+   * Replaces this PC's data with the cloud copy even though the cloud looks far emptier than this
+   * PC (see lib/snapshotGuard). Only for an admin who has confirmed it on screen.
+   */
+  forceCloudRefresh: () => Promise<void>;
+  /**
+   * Takes units out of one batch: written off (expired, damaged, lost) or sent back to its supplier.
+   * Recorded as a stock movement and in the activity log. Returns false (with a message) if refused.
+   */
+  removeBatchStock: (input: { batchId: string; quantity: number; kind: RemovalKind; reason: string; note?: string }) => boolean;
+  /**
+   * Adds many products from a checked spreadsheet in one go (one state update, a few big uploads),
+   * with their opening stock as batches. Rows are already validated (see lib/csvImport).
+   */
+  importProducts: (rows: ImportProductRow[]) => number;
+  /** Adds many customers (and their opening balances) from a checked spreadsheet in one go. */
+  importCustomers: (rows: ImportCustomerRow[]) => number;
+  /** Gives a product that another PC's SKU blocked a new SKU, then uploads it again. */
+  renameSkuOfFailedProduct: (changeId: string, sku: string) => boolean;
+  /**
+   * Admin: gives up on a change the database keeps rejecting, so it no longer blocks this PC from
+   * receiving other PCs' changes. The change stays on this PC only, until a repair from the cloud.
+   */
+  discardFailedChange: (changeId: string) => boolean;
+  /** Loads bills (and their lines and history) that may be older than memory holds. */
+  ensureBillsLoaded: (ids: string[]) => Promise<void>;
   syncStatus: SyncStatus;
 }
 
@@ -363,11 +493,68 @@ export interface SyncStatus {
   shiftsWaiting: number;
   /** Receiving other PCs' changes instantly. */
   live: boolean;
+  /** Each change the database keeps rejecting, with the reason. */
+  failedChanges: FailedChange[];
+  /**
+   * Set when the cloud copy was not applied because it looks far emptier than this PC's data.
+   * This PC's data is kept; an admin can still force it from Sync.
+   */
+  cloudCopyRefused: string | null;
 }
+
+export interface FailedChange {
+  id: string;
+  /** What the change was, in plain words. */
+  label: string;
+  error?: string;
+  since: string;
+  /** A new product refused because its SKU is taken (on another PC): offer to rename it. */
+  renameSku?: { productName: string; sku: string };
+}
+
+/** What a queued change was, in plain words (for the list of changes that could not upload). */
+const SYNC_OP_LABELS: Record<string, string> = {
+  order_with_items: 'Sale',
+  sale: 'Sale',
+  customer_add: 'New customer',
+  customer_update: 'Customer edit',
+  customer_delete: 'Customer deleted',
+  customer_payment: 'Customer payment',
+  customer_transaction_update: 'Ledger entry edit',
+  customer_transaction_delete: 'Ledger entry deleted',
+  customer_credit: 'Credit sale',
+  customer_reminder_add: 'New reminder',
+  customer_reminder_update: 'Reminder edit',
+  customer_reminder_delete: 'Reminder deleted',
+  supplier_add: 'New supplier',
+  supplier_update: 'Supplier edit',
+  supplier_delete: 'Supplier deleted',
+  supplier_purchase_add: 'Supplier purchase',
+  supplier_payment_add: 'Supplier payment',
+  supplier_stock_receive: 'Stock received',
+  supplier_stock_receive_batch: 'Stock received',
+  supplier_schedule_add: 'New payment schedule',
+  supplier_schedule_update: 'Payment schedule edit',
+  supplier_schedule_delete: 'Payment schedule deleted',
+  supplier_purchase_update: 'Supplier purchase edit',
+  supplier_purchase_delete: 'Supplier purchase deleted',
+  product_add: 'New product',
+  product_update: 'Product edit',
+  product_delete: 'Product deleted',
+  db_writes: 'Saved changes',
+  shift_writes: 'Check-in / check-out',
+  stock_movement: 'Stock change',
+  stock_movements: 'Stock changes',
+};
+const describeSyncOp = (type: string) => SYNC_OP_LABELS[type] ?? 'Change';
 
 type PendingSyncOperationType =
   | 'order_with_items'
+  /** A new sale as one database call (see pos_record_sale in MULTI_PC_SETUP.sql). */
+  | 'sale'
   | 'customer_add'
+  /** Several stock changes in one queue entry (an import). */
+  | 'stock_movements'
   | 'customer_update'
   | 'customer_delete'
   | 'customer_payment'
@@ -541,6 +728,8 @@ const orderItemRow = (item: OrderItem) => ({
   quantity: item.quantity,
   unit_price_at_sale: item.unitPriceAtSale,
   unit_cost_at_sale: item.unitCostAtSale ?? null,
+  pack_name: item.packName ?? null,
+  units_per_pack: item.unitsPerPack ?? null,
   batch_allocations: item.batchAllocations ?? null,
   discount_amount: item.discountAmount,
 });
@@ -564,6 +753,50 @@ async function upsertOrderItemRows(rows: OrderItemRow[]) {
   }
   return error;
 }
+
+const orderUploadRow = (order: Order) => ({
+  id: order.id,
+  created_at: order.createdAt,
+  cashier_id: order.cashierId,
+  cashier_name: order.cashierName,
+  subtotal: order.subtotal,
+  tax_amount: order.taxAmount,
+  discount_amount: order.discountAmount,
+  total_amount: order.totalAmount,
+  card_fee_amount: order.cardFeeAmount ?? 0,
+  card_fee_rate: order.cardFeeRate ?? 0,
+  rounding_amount: order.roundingAmount ?? 0,
+  bill_discount_type: order.billDiscountType ?? null,
+  bill_discount_value: order.billDiscountValue ?? null,
+  payment_method: order.paymentMethod,
+  status: order.status,
+  // Sent as null when empty, so a value cleared on an edited bill is cleared in the cloud too.
+  amount_tendered: order.amountTendered ?? null,
+  change_given: order.changeGiven ?? null,
+  client_name: order.clientName ?? null,
+  client_phone: order.clientPhone ?? null,
+  transfer_type: order.transferType ?? null,
+  transaction_id: order.transactionId ?? null,
+  customer_id: order.customerId || null,
+  original_order_id: order.originalOrderId ?? null,
+  till_id: order.tillId ?? null,
+  bill_no: order.billNo ?? null,
+  payments: order.payments ?? null,
+});
+
+const customerTransactionRow = (t: CustomerTransaction) => ({
+  id: t.id,
+  customer_id: t.customerId,
+  order_id: t.orderId,
+  type: t.type,
+  amount: t.amount,
+  payment_method: t.paymentMethod,
+  card_fee_rate: t.cardFeeRate,
+  card_fee_amount: t.cardFeeAmount,
+  total_charged: t.totalCharged,
+  description: t.description,
+  created_at: t.createdAt,
+});
 
 const orderEditLogRow = (log: OrderEditLog) => ({
   id: log.id,
@@ -589,6 +822,8 @@ const cashShiftRow = (s: CashShift) => ({
   id: s.id,
   user_id: s.userId,
   user_name: s.userName,
+  till_id: s.tillId ?? null,
+  till_name: s.tillName ?? null,
   opened_at: s.openedAt,
   opening_cash: s.openingCash,
   opening_note: s.openingNote ?? null,
@@ -611,6 +846,7 @@ const cashMovementRow = (m: CashMovement) => ({
   reason: m.reason,
   order_id: m.orderId ?? null,
   customer_transaction_id: m.customerTransactionId ?? null,
+  till_id: m.tillId ?? null,
   created_by: m.createdBy,
   created_at: m.createdAt,
 });
@@ -772,9 +1008,12 @@ const writers = {
   cashMovements: createTableWriter(dexieRowStore(db.cashMovements), 'cash movements'),
   stockBatches: createTableWriter(dexieRowStore(db.stockBatches), 'stock batches'),
   supplierExchanges: createTableWriter(dexieRowStore(db.supplierExchanges), 'supplier exchanges'),
-  orders: createTableWriter(dexieRowStore(db.orders), 'orders'),
-  orderItems: createTableWriter(dexieRowStore(db.orderItems), 'order items'),
-  orderEditLogs: createTableWriter(dexieRowStore(db.orderEditLogs), 'bill history'),
+  // Memory holds only recent bills (see lib/history): these writers add and replace rows but never
+  // delete, so bills leaving memory stay in the local database. Real deletions go through
+  // deleteHistoryRows.
+  orders: createTableWriter(dexiePutOnlyStore(db.orders), 'orders'),
+  orderItems: createTableWriter(dexiePutOnlyStore(db.orderItems), 'order items'),
+  orderEditLogs: createTableWriter(dexiePutOnlyStore(db.orderEditLogs), 'bill history'),
   heldCarts: createTableWriter(dexieRowStore(db.heldCarts), 'held carts'),
 };
 
@@ -793,12 +1032,17 @@ const BACKGROUND_REFRESH_MS = 60000;
 // arrive on their own and this is only a safety net; without it, it is the only way changes arrive.
 const FULL_REFRESH_WHEN_LIVE_MS = 60 * 60000;
 const FULL_REFRESH_WHEN_NOT_LIVE_MS = 3 * 60000;
+// With changes-only syncing a check costs little, so it runs more often than a full download could.
+const DELTA_REFRESH_WHEN_LIVE_MS = 5 * 60000;
+const DELTA_REFRESH_WHEN_NOT_LIVE_MS = 2 * 60000;
+// After a failed changes-only download, wait this long before trying it again.
+const DELTA_RETRY_MS = 60 * 60000;
 // A reload waits for a quiet till: an empty cart and no change of this PC for this long. It is not
 // put off for ever though: after this many times the interval it happens regardless.
 const IDLE_BEFORE_REFRESH_MS = 30000;
 const REFRESH_OVERDUE_FACTOR = 3;
 // The database version this app needs (see MULTI_PC_SETUP.sql); uploads wait until it is there.
-const REQUIRED_SCHEMA_VERSION = 6;
+const REQUIRED_SCHEMA_VERSION = 12;
 // Check-in/check-out shifts need version 4, but it is optional: until the database has it, shifts
 // stay on this PC (and upload once it is there) while everything else uploads as usual.
 const SHIFTS_SCHEMA_VERSION = 4;
@@ -833,6 +1077,14 @@ function mergeAllocations(first: BatchAllocation[], second: BatchAllocation[]): 
 
 function generateId(): string {
   return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+}
+
+const CART_DRAFT_KEY = 'pos:cartDraft';
+interface CartDraft {
+  lines: { id: string; packId?: string; quantity: number; discountAmount: number; discountType: 'fixed' | 'percentage' }[];
+  globalDiscount: number;
+  globalDiscountType: 'fixed' | 'percentage';
+  cartTaxOverride: number | null;
 }
 
 export function StoreProvider({ children }: { children: ReactNode }) {
@@ -928,6 +1180,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const processQueueRef = useRef<() => Promise<SyncResult>>(async () => ({ synced: 0, failed: 0 }));
   const [isSyncing, setIsSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [cloudCopyRefused, setCloudCopyRefused] = useState<string | null>(null);
+  const cloudCopyRefusedRef = useRef<string | null>(null);
   const [isOnline, setIsOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
   const [needsDbUpdate, setNeedsDbUpdate] = useState(false);
   // Whether the database has the shift tables: unknown until asked, then missing or ready.
@@ -985,29 +1239,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // A new bill, an exchange, or an edited bill (the whole bill again, plus the lines it no longer has).
         const payload = op.payload as { order: Order; orderItems: OrderItem[]; removeItemIds?: string[] };
         const { order, orderItems, removeItemIds } = payload;
-        const orderRow = {
-          id: order.id,
-          created_at: order.createdAt,
-          cashier_id: order.cashierId,
-          cashier_name: order.cashierName,
-          subtotal: order.subtotal,
-          tax_amount: order.taxAmount,
-          discount_amount: order.discountAmount,
-          total_amount: order.totalAmount,
-          card_fee_amount: order.cardFeeAmount ?? 0,
-          card_fee_rate: order.cardFeeRate ?? 0,
-          payment_method: order.paymentMethod,
-          status: order.status,
-          // Sent as null when empty, so a value cleared on an edited bill is cleared in the cloud too.
-          amount_tendered: order.amountTendered ?? null,
-          change_given: order.changeGiven ?? null,
-          client_name: order.clientName ?? null,
-          client_phone: order.clientPhone ?? null,
-          transfer_type: order.transferType ?? null,
-          transaction_id: order.transactionId ?? null,
-          customer_id: order.customerId || null,
-          original_order_id: order.originalOrderId ?? null,
-        };
+        const orderRow = orderUploadRow(order);
         let { error: orderError } = await supabase.from('orders').upsert(orderRow, { onConflict: 'id' });
         if (isForeignKeyError(orderError, 'customer_id')) {
           // The customer was deleted meanwhile: keep the sale, without the link.
@@ -1023,6 +1255,34 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const { error } = await supabase.from('order_items').delete().in('id', removeItemIds);
           if (error) throw error;
         }
+        return;
+      }
+
+      case 'sale': {
+        // The whole sale in one transaction; every part is skipped if it is already there (retries).
+        const payload = op.payload as {
+          order: Order;
+          orderItems: OrderItem[];
+          movements: StockMovement[];
+          ledger?: CustomerTransaction;
+        };
+        const { error } = await supabase.rpc('pos_record_sale', {
+          p: {
+            order: orderUploadRow(payload.order),
+            items: payload.orderItems.map(orderItemRow),
+            movements: payload.movements.map((m) => ({
+              id: m.id,
+              product_id: m.productId,
+              batch_id: m.batchId ?? null,
+              delta: m.delta,
+              reason: m.reason,
+              order_id: m.orderId ?? null,
+              created_at: m.createdAt,
+            })),
+            ledger: payload.ledger ? customerTransactionRow(payload.ledger) : null,
+          },
+        });
+        if (error) throw error;
         return;
       }
 
@@ -1046,6 +1306,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             expiry_date: p.expiryDate || null,
             barcode: p.barcode || null,
             barcode_enabled: p.barcodeEnabled || false,
+            packs: p.packs && p.packs.length > 0 ? p.packs : null,
+            allow_decimal: p.allowDecimal || false,
           },
           { onConflict: 'id' }
         );
@@ -1085,6 +1347,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               phone: c.phone,
               address: c.address,
               nic: c.nic,
+              credit_limit: c.creditLimit ?? null,
               created_at: c.createdAt,
             },
             { onConflict: 'id' }
@@ -1115,22 +1378,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       case 'customer_credit': {
         const payload = op.payload as { transaction: CustomerTransaction };
         const t = payload.transaction;
-        const { error } = await supabase.from('customer_transactions').upsert(
-          {
-            id: t.id,
-            customer_id: t.customerId,
-            order_id: t.orderId,
-            type: t.type,
-            amount: t.amount,
-            payment_method: t.paymentMethod,
-            card_fee_rate: t.cardFeeRate,
-            card_fee_amount: t.cardFeeAmount,
-            total_charged: t.totalCharged,
-            description: t.description,
-            created_at: t.createdAt,
-          },
-          { onConflict: 'id' }
-        );
+        const { error } = await supabase.from('customer_transactions').upsert(customerTransactionRow(t), { onConflict: 'id' });
         if (error) throw error;
         return;
       }
@@ -1262,6 +1510,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const payload = op.payload as {
           productUpdates?: Array<{ productId: string; newStockQuantity: number; newCostPrice: number }>;
           productUpserts?: Product[];
+          /** Newest entries: just the cost and expiry that changed (the rest of the row is left alone). */
+          productPatches?: Array<{ productId: string; costPrice: number; expiryDate: string | null }>;
           /** Newer entries: received stock arrives as movements and product rows carry no stock figure. */
           stockMovements?: StockMovement[];
           purchases: SupplierPurchase[];
@@ -1290,6 +1540,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             { onConflict: 'id' }
           );
           if (error) throw error;
+        } else if (payload.productPatches && payload.productPatches.length > 0) {
+          const results = await Promise.all(
+            payload.productPatches.map((p) =>
+              supabase.from('products').update({ cost_price: p.costPrice, expiry_date: p.expiryDate }).eq('id', p.productId)
+            )
+          );
+          const failed = results.find((r) => r.error);
+          if (failed?.error) throw failed.error;
         } else if (payload.productUpdates && payload.productUpdates.length > 0) {
           for (const item of payload.productUpdates) {
             const { error } = await supabase
@@ -1433,6 +1691,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      // An import's opening stock: in order, each applied once by the database (safe to retry).
+      case 'stock_movements': {
+        for (const movement of (op.payload as { movements: StockMovement[] }).movements) await applyStockMovement(movement);
+        return;
+      }
+
       case 'db_writes':
       case 'shift_writes': {
         const payload = op.payload as { writes: DbWrite[] };
@@ -1487,7 +1751,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   );
 
   const processPendingSyncQueue = useCallback((): Promise<SyncResult> => {
-    if (!import.meta.env.VITE_SUPABASE_URL) {
+    if (!CLOUD_URL) {
       return Promise.resolve({ synced: 0, failed: 0, reason: 'unconfigured' });
     }
     if (!user) {
@@ -1608,8 +1872,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // Missing optional tables keep the local copy.
     if (snap.units) setUnits((prev) => mergeRows(prev, snap.units!));
     setProducts((prev) => mergeRows(prev, snap.products));
-    setOrders((prev) => mergeRows(prev, snap.orders));
-    setOrderItems((prev) => mergeRows(prev, snap.orderItems));
+    // Memory holds recent bills only (older ones were written to the local database before this).
+    const { keep: keptOrders } = splitByWindow(snap.orders, historyCutoff(), new Set(current.orders.map((o) => o.id)));
+    const keptIds = new Set(keptOrders.map((o) => o.id));
+    rememberBillNumbers(keptOrders);
+    setOrders((prev) => mergeRows(prev, keptOrders));
+    setOrderItems((prev) => mergeRows(prev, snap.orderItems.filter((i) => keptIds.has(i.orderId))));
     if (snap.settings) {
       const next = { ...snap.settings, cardFeePercent: snap.settings.cardFeePercent ?? DEFAULT_SETTINGS.cardFeePercent };
       if (JSON.stringify(current.settings) !== JSON.stringify(next)) setSettings(next);
@@ -1630,7 +1898,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // Bill history is only ever added to, so entries kept only on this PC (saved before the cloud
     // kept them, or still waiting to upload) are merged in rather than dropped, and uploaded once.
     if (snap.orderEditLogs) {
-      const cloudLogs = snap.orderEditLogs;
+      const cloudLogs = snap.orderEditLogs.filter((l) => keptIds.has(l.orderId));
       const cloudIds = new Set(cloudLogs.map((l) => l.id));
       const localOnly = current.orderEditLogs.filter((l) => !cloudIds.has(l.id));
       setOrderEditLogs((prev) =>
@@ -1652,17 +1920,51 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [enqueuePendingSync]);
 
   /**
+   * Last check before the cloud copy replaces local data: refuses a copy that has none, or under
+   * half, of the products / bills / customers this PC holds (a wrong project, emptied tables, a rule
+   * hiding rows). Local data is then kept and the sidebar says why. Returns true when it is fine.
+   */
+  const acceptCloudCopy = useCallback((snap: CloudSnapshot, force = false, stored?: { orders: number; orderItems: number }): boolean => {
+    const current = dataRef.current;
+    const local = {
+      products: current.products.length,
+      // Memory holds only recent bills; the local database holds them all.
+      orders: Math.max(current.orders.length, stored?.orders ?? 0),
+      orderItems: Math.max(current.orderItems.length, stored?.orderItems ?? 0),
+      customers: current.customers.length,
+      customerTransactions: current.customerTransactions.length,
+    } satisfies Record<GuardedTable, number>;
+    const cloud = Object.fromEntries(GUARDED_TABLES.map((table) => [table, snap[table].length])) as Record<GuardedTable, number>;
+    const reason = force ? null : describeRefusal(findSuspiciousTables(local, cloud));
+    if (reason === null) {
+      cloudCopyRefusedRef.current = null;
+      setCloudCopyRefused(null);
+      return true;
+    }
+    console.error(reason);
+    if (cloudCopyRefusedRef.current !== reason) {
+      cloudCopyRefusedRef.current = reason;
+      setCloudCopyRefused(reason);
+      toast.error(`${reason} Your data on this PC was kept.`, { duration: 15000 });
+    }
+    return false;
+  }, []);
+
+  /**
    * Whether a cloud copy fetched since `startedAt` can replace local data without losing anything:
    * every local change is uploaded, no upload is running or started meanwhile, and nothing was
    * changed on this device while it was being fetched.
    */
-  const isSafeToApplyCloudCopy = useCallback((startedAt: number, before: typeof dataRef.current) => {
+  const isSafeToApplyCloudCopy = useCallback((startedAt: number, before: typeof dataRef.current, ignoreParked = false) => {
     const { writesInFlight, lastWriteStartedAt } = getCloudWriteActivity();
     const now = dataRef.current;
     return (
       queueReadyRef.current &&
       // Shifts held for the database update don't count: the cloud copy is merged with them.
-      pendingSyncOpsRef.current.every((op) => isOnHold(op)) &&
+      // Changes the database rejected DO count: the cloud doesn't have them, so replacing local
+      // data with the cloud copy would erase them for good.
+      // (An admin's backed-up "replace with the cloud copy" is the one case that gives them up.)
+      pendingSyncOpsRef.current.every((op) => (ignoreParked && op.parked) || (!op.parked && isOnHold(op))) &&
       !processingRef.current &&
       writesInFlight === 0 &&
       lastWriteStartedAt < startedAt &&
@@ -1670,29 +1972,216 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     );
   }, [isOnHold]);
 
+  // ---- Changes-only sync (lib/cloudDelta) ----
+  // The marker is the database's clock from just before the last read. With a recent one, only rows
+  // changed since are downloaded; without one (first start, long offline, after a restore, database
+  // not updated) everything is.
+  const markerRef = useRef<string | null>(null);
+  const markerLoadedRef = useRef(false);
+  const deltaFailedAtRef = useRef(0);
+  const markerKey = `cloudMarker:${CLOUD_URL ?? ''}`;
+
+  const loadMarker = useCallback(async () => {
+    if (markerLoadedRef.current) return;
+    try {
+      markerRef.current = (await db.syncMeta.get(markerKey))?.value ?? null;
+    } catch {
+      markerRef.current = null;
+    }
+    markerLoadedRef.current = true;
+  }, [markerKey]);
+
+  /**
+   * Remembers that this PC now holds everything up to `time`. The marker is saved only after what
+   * was just applied is on disk: after a crash an older marker simply means reading a little more.
+   */
+  const rememberMarker = useCallback((time: string | null) => {
+    markerRef.current = time;
+    window.setTimeout(() => {
+      void Promise.all(Object.values(writers).map((w) => w.idle()))
+        .then(async () => {
+          if (markerRef.current) await db.syncMeta.put({ key: markerKey, value: markerRef.current });
+          else await db.syncMeta.delete(markerKey);
+        })
+        .catch((error) => console.warn('Could not save the sync marker:', errorText(error)));
+    }, 2000);
+  }, [markerKey]);
+
+  type CloudCopy =
+    | { kind: 'full'; snapshot: CloudSnapshot; serverTime: string | null }
+    | { kind: 'delta'; delta: CloudDelta };
+
+  /** The cloud's changes if a usable marker exists, otherwise a full copy. */
+  const fetchCloudCopy = useCallback(async (allowDelta: boolean): Promise<CloudCopy> => {
+    const marker = markerRef.current;
+    if (allowDelta && isMarkerUsable(marker) && Date.now() - deltaFailedAtRef.current > DELTA_RETRY_MS) {
+      try {
+        return { kind: 'delta', delta: await fetchCloudDelta(marker) };
+      } catch (error) {
+        // e.g. the database has not been updated for changes-only syncing yet: use the full copy.
+        deltaFailedAtRef.current = Date.now();
+        console.warn('Changes-only download failed, downloading everything:', errorText(error));
+      }
+    }
+    // The clock is read BEFORE the tables, so anything changed while reading is read again next time.
+    const serverTime = await fetchServerTime();
+    return { kind: 'full', snapshot: await fetchCloudSnapshot(), serverTime };
+  }, []);
+
+  /** Changes-only apply: only the rows that differ are touched. */
+  const applyCloudDelta = useCallback((delta: CloudDelta) => {
+    const { changed: c, deleted: d } = delta;
+    const current = dataRef.current;
+    const memoryIds = new Set(current.orders.map((o) => o.id));
+    const { keep } = splitByWindow(c.orders, historyCutoff(), memoryIds);
+    const keptIds = new Set([...memoryIds, ...keep.map((o) => o.id)]);
+    const byCreated = <R extends { createdAt: string }>(r: R) => r.createdAt;
+
+    setCategories((prev) => applyDelta(prev, c.categories, d.categories));
+    setUnits((prev) => applyDelta(prev, c.units, d.units));
+    setProducts((prev) => applyDelta(prev, c.products, d.products));
+    rememberBillNumbers(keep);
+    setOrders((prev) => applyDelta(prev, keep, d.orders, { newestFirst: true, timeOf: byCreated }));
+    setOrderItems((prev) =>
+      applyDelta(prev, c.orderItems.filter((i) => keptIds.has(i.orderId)), d.orderItems)
+    );
+    setOrderEditLogs((prev) =>
+      applyDelta(prev, c.orderEditLogs.filter((l) => keptIds.has(l.orderId)), d.orderEditLogs)
+    );
+    setCustomers((prev) => applyDelta(prev, c.customers, d.customers, { newestFirst: true }));
+    setCustomerTransactions((prev) =>
+      applyDelta(prev, c.customerTransactions, d.customerTransactions, { newestFirst: true, timeOf: byCreated })
+    );
+    setCustomerReminders((prev) => applyDelta(prev, c.customerReminders, d.customerReminders, { newestFirst: true }));
+    setSuppliers((prev) => applyDelta(prev, c.suppliers, d.suppliers, { newestFirst: true }));
+    setSupplierPurchases((prev) => applyDelta(prev, c.supplierPurchases, d.supplierPurchases, { newestFirst: true }));
+    setSupplierPaymentSchedules((prev) =>
+      applyDelta(prev, c.supplierPaymentSchedules, d.supplierPaymentSchedules, { newestFirst: true })
+    );
+    setCashShifts((prev) =>
+      applyDelta(prev, c.cashShifts, d.cashShifts, {
+        newestFirst: true,
+        // A shift this PC has closed is never reopened by an older copy.
+        resolve: (local, incoming) => (local.closedAt && !incoming.closedAt ? local : incoming),
+      })
+    );
+    setCashMovements((prev) => applyDelta(prev, c.cashMovements, d.cashMovements, { newestFirst: true }));
+    setStockBatches((prev) => applyDelta(prev, c.stockBatches, d.stockBatches, { newestFirst: true }));
+    setSupplierExchanges((prev) => applyDelta(prev, c.supplierExchanges, d.supplierExchanges, { newestFirst: true }));
+    if (delta.settings) {
+      const next = { ...delta.settings, cardFeePercent: delta.settings.cardFeePercent ?? DEFAULT_SETTINGS.cardFeePercent };
+      if (JSON.stringify(current.settings) !== JSON.stringify(next)) setSettings(next);
+    }
+  }, []);
+
+  /**
+   * Bills older than what memory holds go straight to the local database (memory only gets the
+   * recent ones), and rows deleted in the cloud are deleted there. Done before the final safety
+   * check: it only touches bills memory does not hold, so it can't clash with anything being edited.
+   */
+  const saveOlderBills = useCallback(async (copy: CloudCopy, startedAt: number) => {
+    if (copy.kind === 'full') {
+      const snap = copy.snapshot;
+      // What memory held when writing began, by object: a row that is new or a different object
+      // later was saved or edited on this PC meanwhile, and must not be removed or overwritten.
+      const held = {
+        orders: new Map(dataRef.current.orders.map((o) => [o.id, o] as const)),
+        orderItems: new Map(dataRef.current.orderItems.map((i) => [i.id, i] as const)),
+      };
+      // Rebuilt only when memory's list changes, so checking each of many rows stays cheap.
+      const cache: Record<'orders' | 'orderItems', { list: unknown; map: Map<string, unknown> }> = {
+        orders: { list: null, map: new Map() },
+        orderItems: { list: null, map: new Map() },
+      };
+      const liveOf = (table: 'orders' | 'orderItems') => {
+        const list = table === 'orders' ? dataRef.current.orders : dataRef.current.orderItems;
+        if (cache[table].list !== list) cache[table] = { list, map: new Map<string, unknown>(list.map((r) => [r.id, r] as const)) };
+        return cache[table].map;
+      };
+      await replaceHistory(
+        { orders: snap.orders, orderItems: snap.orderItems, orderEditLogs: snap.orderEditLogs ?? [] },
+        {
+          // Looked up when each sweep runs, not when this started: a sale made meanwhile is in memory by then.
+          isProtected: (table, id) => held[table].has(id) || liveOf(table).has(id),
+          skipWrite: (table, id) => {
+            const now = liveOf(table).get(id);
+            return now !== undefined && now !== held[table].get(id);
+          },
+          // The fetch began at startedAt: any bill saved here since is unknown to the copy.
+          protectNewerThan: new Date(startedAt).toISOString(),
+          logs: snap.orderEditLogs !== null,
+        }
+      );
+      return;
+    }
+    const { changed, deleted } = copy.delta;
+    const memoryIds = new Set(dataRef.current.orders.map((o) => o.id));
+    const { keep, older } = splitByWindow(changed.orders, historyCutoff(), memoryIds);
+    const keptIds = new Set([...memoryIds, ...keep.map((o) => o.id)]);
+    await saveHistoryRows({
+      orders: older,
+      orderItems: changed.orderItems.filter((i) => !keptIds.has(i.orderId)),
+      orderEditLogs: changed.orderEditLogs.filter((l) => !keptIds.has(l.orderId)),
+    });
+    await deleteHistoryRows({ orders: deleted.orders, orderItems: deleted.orderItems, orderEditLogs: deleted.orderEditLogs });
+  }, []);
+
+  /**
+   * Puts a fetched cloud copy in place, if it is safe and plausible. 'unsafe': something changed on
+   * this device meanwhile (try again later). 'refused': the copy looks wrong (kept local data).
+   */
+  const installCloudCopy = useCallback(async (
+    copy: CloudCopy,
+    startedAt: number,
+    before: typeof dataRef.current,
+    force = false
+  ): Promise<'applied' | 'unsafe' | 'refused'> => {
+    if (!signedInRef.current || !isSafeToApplyCloudCopy(startedAt, before, force)) return 'unsafe';
+    if (copy.kind === 'full') {
+      const stored = { orders: await db.orders.count(), orderItems: await db.orderItems.count() };
+      if (!acceptCloudCopy(copy.snapshot, force, stored)) return 'refused';
+    }
+    // Counting took a moment: check again right before anything is written or removed.
+    if (!signedInRef.current || !isSafeToApplyCloudCopy(startedAt, before, force)) return 'unsafe';
+    await saveOlderBills(copy, startedAt);
+    // Writing took a while: make sure nothing was changed here meanwhile.
+    if (!signedInRef.current || !isSafeToApplyCloudCopy(startedAt, before, force)) return 'unsafe';
+    if (copy.kind === 'full') {
+      applyCloudSnapshot(copy.snapshot);
+      rememberMarker(copy.serverTime);
+    } else {
+      applyCloudDelta(copy.delta);
+      rememberMarker(copy.delta.serverTime);
+    }
+    liveBufferRef.current = [];
+    lastFullRefreshRef.current = Date.now();
+    setLastSyncedAt(new Date().toISOString());
+    return 'applied';
+  }, [isSafeToApplyCloudCopy, acceptCloudCopy, saveOlderBills, applyCloudSnapshot, applyCloudDelta, rememberMarker]);
+
   /** Brings in changes made on other devices, in the background. Returns true if the cloud copy was applied. */
-  const refreshFromCloud = useCallback(async (): Promise<boolean> => {
-    if (!import.meta.env.VITE_SUPABASE_URL || !signedInRef.current || cloudLoadInProgressRef.current) return false;
+  const refreshFromCloud = useCallback(async (options?: { force?: boolean }): Promise<boolean> => {
+    if (!CLOUD_URL || !signedInRef.current || cloudLoadInProgressRef.current) return false;
     if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
     const startedAt = Date.now();
     const before = dataRef.current;
-    if (!isSafeToApplyCloudCopy(startedAt - 1, before)) return false;
+    if (!isSafeToApplyCloudCopy(startedAt - 1, before, !!options?.force)) return false;
     cloudLoadInProgressRef.current = true;
     try {
-      const snapshot = await fetchCloudSnapshot();
-      if (!signedInRef.current || !isSafeToApplyCloudCopy(startedAt, before)) return false;
-      applyCloudSnapshot(snapshot);
-      liveBufferRef.current = [];
-      lastFullRefreshRef.current = Date.now();
-      setLastSyncedAt(new Date().toISOString());
-      return true;
+      await loadMarker();
+      // A forced refresh (admin "repair") always downloads everything.
+      const copy = await fetchCloudCopy(!options?.force);
+      const result = await installCloudCopy(copy, startedAt, before, options?.force);
+      // A copy that was refused: don't ask again straight away.
+      if (result === 'refused') lastFullRefreshRef.current = Date.now();
+      return result === 'applied';
     } catch (error) {
       console.warn('Background refresh failed:', errorText(error));
       return false;
     } finally {
       cloudLoadInProgressRef.current = false;
     }
-  }, [applyCloudSnapshot, isSafeToApplyCloudCopy]);
+  }, [isSafeToApplyCloudCopy, loadMarker, fetchCloudCopy, installCloudCopy]);
   const refreshFromCloudRef = useRef(refreshFromCloud);
   refreshFromCloudRef.current = refreshFromCloud;
 
@@ -1715,19 +2204,44 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
 
     const row = change.row;
+    /** Whether memory holds this bill (so its lines and history are kept in memory too). */
+    const heldOrder = (orderId: string) => dataRef.current.orders.some((o) => o.id === orderId);
     switch (change.table) {
       case 'products':
         upsert(setProducts, isDelete ? null : mapProduct(row));
         break;
-      case 'orders':
-        upsert(setOrders, isDelete ? null : mapOrder(row), true);
+      case 'orders': {
+        const mapped = isDelete ? null : mapOrder(row);
+        if (mapped) rememberBillNumbers([mapped]);
+        if (isDelete) void deleteHistoryRows({ orders: [id] });
+        // An old bill memory does not hold goes to the local database only.
+        if (mapped && mapped.createdAt < historyCutoff() && !heldOrder(id)) {
+          void saveHistoryRows({ orders: [mapped] });
+          break;
+        }
+        upsert(setOrders, mapped, true);
         break;
-      case 'order_items':
-        upsert(setOrderItems, isDelete ? null : mapOrderItem(row));
+      }
+      case 'order_items': {
+        const mapped = isDelete ? null : mapOrderItem(row);
+        if (isDelete) void deleteHistoryRows({ orderItems: [id] });
+        if (mapped && !heldOrder(mapped.orderId)) {
+          void saveHistoryRows({ orderItems: [mapped] });
+          break;
+        }
+        upsert(setOrderItems, mapped);
         break;
-      case 'order_edit_logs':
-        upsert(setOrderEditLogs, isDelete ? null : mapOrderEditLog(row));
+      }
+      case 'order_edit_logs': {
+        const mapped = isDelete ? null : mapOrderEditLog(row);
+        if (isDelete) void deleteHistoryRows({ orderEditLogs: [id] });
+        if (mapped && !heldOrder(mapped.orderId)) {
+          void saveHistoryRows({ orderEditLogs: [mapped] });
+          break;
+        }
+        upsert(setOrderEditLogs, mapped);
         break;
+      }
       case 'customers':
         upsert(setCustomers, isDelete ? null : mapCustomer(row), true);
         break;
@@ -1764,10 +2278,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         upsert(setCashMovements, isDelete ? null : mapCashMovement(row));
         break;
       case 'categories':
-        upsert(setCategories, isDelete ? null : (row as unknown as Category));
+        upsert(setCategories, isDelete ? null : mapCategory(row));
         break;
       case 'units':
-        upsert(setUnits, isDelete ? null : (row as unknown as Unit));
+        upsert(setUnits, isDelete ? null : mapUnit(row));
         break;
       case 'store_settings':
         if (!isDelete) {
@@ -1810,7 +2324,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setLoading(true);
         
         // Check if Supabase is configured
-        if (!import.meta.env.VITE_SUPABASE_URL) {
+        if (!CLOUD_URL) {
           console.warn('Supabase not configured, using local storage fallback');
           await loadFromDexie(true);
           setLoading(false);
@@ -1843,21 +2357,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         await checkServerReady();
         await processPendingSyncQueue();
 
+        await loadMarker();
         const startedAt = Date.now();
         const before = dataRef.current;
         cloudLoadInProgressRef.current = true;
-        let snapshot: CloudSnapshot;
+        let copy: Awaited<ReturnType<typeof fetchCloudCopy>>;
         try {
-          snapshot = await fetchCloudSnapshot();
+          copy = await fetchCloudCopy(true);
         } finally {
           cloudLoadInProgressRef.current = false;
         }
-        if (isSafeToApplyCloudCopy(startedAt, before)) {
-          applyCloudSnapshot(snapshot);
-          liveBufferRef.current = [];
+        const result = await installCloudCopy(copy, startedAt, before);
+        if (result === 'refused') {
           lastFullRefreshRef.current = Date.now();
-          setLastSyncedAt(new Date().toISOString());
-        } else {
+        } else if (result === 'unsafe') {
           // Changes on this device are not in the cloud yet (offline, or made just now). Keep the
           // local copy so they don't disappear; the background refresh brings in the cloud copy
           // once they are uploaded.
@@ -1901,9 +2414,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const dbCategories = await loadTable('categories');
       setCategories(dbCategories.length || !allowSamples ? dbCategories : SAMPLE_CATEGORIES);
       
-      const dbOrders: Order[] = await loadTable('orders');
-      setOrders(dbOrders.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
-      setOrderItems(await loadTable('orderItems'));
+      // Only recent bills (and those tied to them by an exchange) go to memory; older ones stay in
+      // the local database and are read from there when needed (lib/history).
+      const history = await loadRecentHistory();
+      writers.orders.prime(history.orders);
+      writers.orderItems.prime(history.orderItems);
+      writers.orderEditLogs.prime(history.orderEditLogs);
+      // Never hand out a bill number this till already used, even if its saved counter was lost.
+      catchUpBillSeq(history.orders.map((o) => o.billNo));
+      setOrders(history.orders);
+      setOrderItems(history.orderItems);
       
       const dbSettings = await loadSettingsFromDexie();
       setSettings(dbSettings ? { ...DEFAULT_SETTINGS, ...dbSettings } : DEFAULT_SETTINGS);
@@ -1915,7 +2435,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setSuppliers(await loadTable('suppliers'));
       setSupplierPurchases(await loadTable('supplierPurchases'));
       setSupplierPaymentSchedules(await loadTable('supplierPaymentSchedules'));
-      setOrderEditLogs(await loadTable('orderEditLogs'));
+      setOrderEditLogs(history.orderEditLogs);
       setStockBatches(await loadTable('stockBatches'));
       setSupplierExchanges(await loadTable('supplierExchanges'));
       // Merged, not replaced: this also runs again right after sign-in, and a check-in made while it
@@ -1954,12 +2474,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Wi-Fi without internet, where no 'online' event ever fires), otherwise check the cloud for
   // changes made on other devices.
   useEffect(() => {
-    if (!import.meta.env.VITE_SUPABASE_URL || !user) return;
+    if (!CLOUD_URL || !user) return;
     const timer = window.setInterval(() => {
       if (pendingSyncOpsRef.current.some((op) => !isOnHold(op))) {
         void processQueueRef.current();
       } else {
-        const every = isLiveRef.current ? FULL_REFRESH_WHEN_LIVE_MS : FULL_REFRESH_WHEN_NOT_LIVE_MS;
+        const deltaOk = isMarkerUsable(markerRef.current) && Date.now() - deltaFailedAtRef.current > DELTA_RETRY_MS;
+        const every = deltaOk
+          ? isLiveRef.current ? DELTA_REFRESH_WHEN_LIVE_MS : DELTA_REFRESH_WHEN_NOT_LIVE_MS
+          : isLiveRef.current ? FULL_REFRESH_WHEN_LIVE_MS : FULL_REFRESH_WHEN_NOT_LIVE_MS;
         const waited = Date.now() - lastFullRefreshRef.current;
         const quiet = cartRef.current.length === 0 && Date.now() - lastLocalChangeRef.current > IDLE_BEFORE_REFRESH_MS;
         if (waited > every && (quiet || waited > every * REFRESH_OVERDUE_FACTOR)) {
@@ -1980,7 +2503,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // or two. Changes arriving while this PC still has uploads waiting are held back and applied
   // once those are in, so they can't hide this PC's own newer changes.
   useEffect(() => {
-    if (!import.meta.env.VITE_SUPABASE_URL || !user) return;
+    if (!CLOUD_URL || !user) return;
     let subscribedBefore = false;
     const channel = supabase.channel(`pos-live-${user.id}`);
     // Shift tables only once the database has them, so a missing table can't upset the channel.
@@ -2173,12 +2696,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   /** A product shows the nearest expiry of the stock it still has, once its batches carry dates. */
   const expiryFor = (product: Product, batches: StockBatch[]) => {
-    const own = batches.filter((b) => b.productId === product.id);
+    const own = batchesOfProduct(batches, product.id);
     return own.some((b) => b.expiryDate) ? nearestExpiry(own) : product.expiryDate;
   };
 
   const saveStockBatches = (added: StockBatch[]) => {
-    if (added.length === 0 || !import.meta.env.VITE_SUPABASE_URL) return;
+    if (added.length === 0 || !CLOUD_URL) return;
     enqueuePendingSync('db_writes', {
       writes: [{ table: 'stock_batches', kind: 'upsert', ignoreDuplicates: true, rows: added.map(stockBatchRow) }],
     });
@@ -2189,44 +2712,78 @@ export function StoreProvider({ children }: { children: ReactNode }) {
    * them. Each move is uploaded as a movement the database applies once, so sales on several PCs
    * add up instead of overwriting each other.
    */
-  const moveStock = (productId: string, moves: StockMove[], reason: string, orderId?: string) => {
-    const current = productsRef.current.find((p) => p.id === productId);
-    const real = moves.filter((m) => m.delta !== 0);
-    if (!current || real.length === 0) return;
-    const createdAt = new Date().toISOString();
-    const { batches, created } = applyMoves(stockBatchesRef.current, productId, real, createdAt);
-    stockBatchesRef.current = batches;
-    setStockBatches((prev) => applyMoves(prev, productId, real, createdAt).batches);
-
-    const stockQuantity = current.stockQuantity + real.reduce((sum, m) => sum + m.delta, 0);
-    const expiryDate = expiryFor(current, batches);
-    const changes = { stockQuantity, expiryDate };
-    productsRef.current = productsRef.current.map((p) => (p.id === productId ? { ...p, ...changes } : p));
-    setProducts((prev) => prev.map((p) => (p.id === productId ? { ...p, ...changes } : p)));
-
-    if (!import.meta.env.VITE_SUPABASE_URL) return;
-    saveStockBatches(created);
-    for (const move of real) {
-      enqueuePendingSync('stock_movement', {
-        movement: { id: generateId(), productId, batchId: move.batchId, delta: move.delta, reason, orderId, createdAt },
-      });
+  /**
+   * Moves stock for any number of products in one go: one copy of the batch list, one of the
+   * product list, one state update each. A sale of ten lines costs about the same as one line.
+   */
+  const moveStockMany = (
+    entries: Array<{ productId: string; moves: StockMove[]; reason: string }>,
+    orderId?: string,
+    /** When given, the stock movements are handed back here instead of being uploaded on their own. */
+    collect?: StockMovement[]
+  ) => {
+    const work: Array<{ productId: string; move: StockMove; reason: string }> = [];
+    const stockOf = new Map<string, Product>();
+    for (const entry of entries) {
+      const current = stockOf.get(entry.productId) ?? productById(productsRef.current, entry.productId);
+      if (!current) continue;
+      stockOf.set(entry.productId, current);
+      for (const move of entry.moves) {
+        if (move.delta !== 0) work.push({ productId: entry.productId, move, reason: entry.reason });
+      }
     }
-    if (expiryDate !== current.expiryDate) {
-      enqueuePendingSync('product_update', { id: productId, dbUpdates: { expiry_date: expiryDate || null } });
+    if (work.length === 0) return;
+    const createdAt = new Date().toISOString();
+    const { batches, created } = applyMovesMany(stockBatchesRef.current, work, createdAt);
+    stockBatchesRef.current = batches;
+    setStockBatches((prev) => applyMovesMany(prev, work, createdAt).batches);
+
+    const delta = new Map<string, number>();
+    for (const w of work) delta.set(w.productId, (delta.get(w.productId) ?? 0) + w.move.delta);
+    const changes = new Map<string, { stockQuantity: number; expiryDate: string | undefined }>();
+    for (const [productId, sum] of delta) {
+      const current = stockOf.get(productId)!;
+      changes.set(productId, { stockQuantity: roundQty(current.stockQuantity + sum), expiryDate: expiryFor(current, batches) });
+    }
+    const apply = (list: Product[]) => list.map((p) => (changes.has(p.id) ? { ...p, ...changes.get(p.id)! } : p));
+    productsRef.current = apply(productsRef.current);
+    setProducts(apply);
+
+    if (!CLOUD_URL) return;
+    saveStockBatches(created);
+    for (const { productId, move, reason } of work) {
+      const movement: StockMovement = { id: generateId(), productId, batchId: move.batchId, delta: move.delta, reason, orderId, createdAt };
+      if (collect) collect.push(movement);
+      else enqueuePendingSync('stock_movement', { movement });
+    }
+    for (const [productId, change] of changes) {
+      if (change.expiryDate !== stockOf.get(productId)!.expiryDate) {
+        enqueuePendingSync('product_update', { id: productId, dbUpdates: { expiry_date: change.expiryDate || null } });
+      }
     }
   };
 
+  const moveStock = (productId: string, moves: StockMove[], reason: string, orderId?: string) =>
+    moveStockMany([{ productId, moves, reason }], orderId);
+
   /** Stock that did not come through a supplier delivery (its supplier may still be noted). */
-  const addStockAsBatch = (product: Product, quantity: number, reason: string, supplierId?: string) => {
+  const addStockAsBatch = (
+    product: Product,
+    quantity: number,
+    reason: string,
+    supplierId?: string,
+    details?: { expiryDate?: string; unitCost?: number }
+  ) => {
     const opening = openingBatchId(product.id);
     const batch: StockBatch = {
       id: stockBatchesRef.current.some((b) => b.id === opening) ? generateId() : opening,
       productId: product.id,
       supplierId: supplierId || undefined,
-      unitCost: product.costPrice,
+      unitCost: details?.unitCost ?? product.costPrice,
       quantityReceived: quantity,
       quantityRemaining: 0,
-      expiryDate: product.expiryDate || undefined,
+      // With details given, the expiry is what was entered (blank = none), not the product's.
+      expiryDate: details ? details.expiryDate || undefined : product.expiryDate || undefined,
       receivedAt: new Date().toISOString(),
     };
     stockBatchesRef.current = [...stockBatchesRef.current, batch];
@@ -2242,7 +2799,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return false;
     }
     const today = todayLocal();
-    const problem = validateExchangeLines(input.lines, stockBatchesRef.current, today);
+    const problem = validateExchangeLines(input.lines, stockBatchesRef.current, today, (id) => !!productsRef.current.find((p) => p.id === id)?.allowDecimal);
     if (problem) {
       toast.error(problem);
       return false;
@@ -2282,7 +2839,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       createdAt: now,
     };
     setSupplierExchanges((prev) => [exchange, ...prev]);
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', {
         writes: [{ table: 'supplier_exchanges', kind: 'upsert', rows: [supplierExchangeRow(exchange)] }],
       });
@@ -2319,7 +2876,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     stockBatchesRef.current = stockBatchesRef.current.filter((b) => !freshIds.has(b.id));
     setStockBatches((prev) => prev.filter((b) => !freshIds.has(b.id)));
     setSupplierExchanges((prev) => prev.filter((e) => e.id !== id));
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', {
         writes: [
           { table: 'stock_batches', kind: 'delete', in: ['id', [...freshIds]] },
@@ -2339,6 +2896,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return false;
     }
     const next = { ...old, ...updates };
+    const batchProduct = productsRef.current.find((p) => p.id === old.productId);
+    const batchChanges = [
+      next.unitCost !== old.unitCost ? `cost ${rs(old.unitCost)} -> ${rs(next.unitCost)}` : '',
+      next.expiryDate !== old.expiryDate ? `expiry ${old.expiryDate ?? 'none'} -> ${next.expiryDate ?? 'none'}` : '',
+      next.supplierId !== old.supplierId ? 'supplier changed' : '',
+    ].filter(Boolean);
+    if (batchChanges.length > 0) {
+      logActivity('batch_edited', 'batch', id, `${batchProduct?.name ?? 'Product'} batch: ${batchChanges.join(', ')}`, {
+        productId: old.productId,
+        before: { unitCost: old.unitCost, expiryDate: old.expiryDate ?? null, supplierId: old.supplierId ?? null },
+        after: { unitCost: next.unitCost, expiryDate: next.expiryDate ?? null, supplierId: next.supplierId ?? null },
+      });
+    }
     const batches = stockBatchesRef.current.map((b) => (b.id === id ? next : b));
     stockBatchesRef.current = batches;
     setStockBatches((prev) => prev.map((b) => (b.id === id ? next : b)));
@@ -2348,11 +2918,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (product && expiryDate !== product.expiryDate) {
       productsRef.current = productsRef.current.map((p) => (p.id === product.id ? { ...p, expiryDate } : p));
       setProducts((prev) => prev.map((p) => (p.id === product.id ? { ...p, expiryDate } : p)));
-      if (import.meta.env.VITE_SUPABASE_URL) {
+      if (CLOUD_URL) {
         enqueuePendingSync('product_update', { id: product.id, dbUpdates: { expiry_date: expiryDate || null } });
       }
     }
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', {
         writes: [
           {
@@ -2381,7 +2951,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     productsRef.current = [...productsRef.current, newProduct];
     setProducts((prev) => [...prev, newProduct]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('product_add', { newProduct, omitStock: true });
     }
     if (product.stockQuantity > 0) addStockAsBatch(newProduct, product.stockQuantity, 'Opening stock', supplierId);
@@ -2399,8 +2969,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // difference, so sales made meanwhile on the other PC are not wiped out.
     const before = productsRef.current.find((p) => p.id === id);
     const stockDelta =
-      updates.stockQuantity !== undefined && before ? updates.stockQuantity - before.stockQuantity : 0;
+      updates.stockQuantity !== undefined && before ? roundQty(updates.stockQuantity - before.stockQuantity) : 0;
     const { stockQuantity: _stock, ...fields } = updates;
+    if (before) {
+      const priceChanged = updates.sellingPrice !== undefined && updates.sellingPrice !== before.sellingPrice;
+      const costChangedForLog = updates.costPrice !== undefined && updates.costPrice !== before.costPrice;
+      if (priceChanged || costChangedForLog) {
+        const parts = [
+          priceChanged ? `price ${rs(before.sellingPrice)} -> ${rs(updates.sellingPrice as number)}` : '',
+          costChangedForLog ? `cost ${rs(before.costPrice)} -> ${rs(updates.costPrice as number)}` : '',
+        ].filter(Boolean);
+        logActivity('price_changed', 'product', id, `${before.name}: ${parts.join(', ')}`, {
+          sellingPrice: priceChanged ? { before: before.sellingPrice, after: updates.sellingPrice } : undefined,
+          costPrice: costChangedForLog ? { before: before.costPrice, after: updates.costPrice } : undefined,
+        });
+      }
+    }
     productsRef.current = productsRef.current.map((p) => (p.id === id ? { ...p, ...fields } : p));
 
     // Optimistic update
@@ -2423,7 +3007,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
     }
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (updates.sku) dbUpdates.sku = updates.sku;
       if (updates.name) dbUpdates.name = updates.name;
@@ -2436,6 +3020,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (updates.expiryDate !== undefined) dbUpdates.expiry_date = updates.expiryDate || null;
       if (updates.barcode !== undefined) dbUpdates.barcode = updates.barcode || null;
       if (updates.barcodeEnabled !== undefined) dbUpdates.barcode_enabled = updates.barcodeEnabled;
+      if (updates.allowDecimal !== undefined) dbUpdates.allow_decimal = updates.allowDecimal;
+      if (updates.packs !== undefined) dbUpdates.packs = updates.packs.length > 0 ? updates.packs : null;
 
       // Avoid a DB call with an empty update payload (can cause a 400 in PostgREST).
       if (Object.keys(dbUpdates).length > 0) {
@@ -2448,11 +3034,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   // A manual change of stock (stock count, quick add, a bill line without batch records). Added
   // units become a batch with no supplier; removed ones leave the earliest expiry first.
-  const adjustProductStock = (productId: string, delta: number, reason = 'Stock adjusted', orderId?: string) => {
+  const adjustProductStock = (
+    productId: string,
+    delta: number,
+    reason = 'Stock adjusted',
+    orderId?: string,
+    batch?: { expiryDate?: string; unitCost?: number }
+  ) => {
     const current = productsRef.current.find((p) => p.id === productId);
     if (!current || delta === 0) return Promise.resolve();
+    // Stock moved by a bill (cancel, edit, exchange) is part of that bill's own record.
+    if (!orderId) {
+      logActivity(
+        'stock_adjusted',
+        'product',
+        productId,
+        `${current.name}: ${delta > 0 ? '+' : ''}${delta} (${reason}), stock ${current.stockQuantity} -> ${current.stockQuantity + delta}`,
+        { delta, reason, before: current.stockQuantity, expiryDate: batch?.expiryDate ?? null, unitCost: batch?.unitCost ?? null }
+      );
+    }
     if (delta > 0) {
-      addStockAsBatch(current, delta, reason);
+      addStockAsBatch(current, delta, reason, undefined, batch);
     } else {
       const picked = pickBatches(stockBatchesRef.current, productId, -delta, current.costPrice);
       moveStock(productId, allocationMoves(picked, -1), reason, orderId);
@@ -2464,12 +3066,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // product link to null). The open sale and held bills drop it: see the cart clean-up below.
   const deleteProducts = (ids: string[]) => {
     const removing = new Set(ids);
+    const names = productsRef.current.filter((p) => removing.has(p.id)).map((p) => p.name);
+    if (names.length > 0) {
+      logActivity(
+        'products_deleted',
+        'product',
+        ids.length === 1 ? ids[0] : undefined,
+        `Deleted ${names.length} product${names.length === 1 ? '' : 's'}: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}`,
+        { ids, names }
+      );
+    }
     productsRef.current = productsRef.current.filter((p) => !removing.has(p.id));
     setProducts((prev) => prev.filter((p) => !removing.has(p.id)));
     stockBatchesRef.current = stockBatchesRef.current.filter((b) => !removing.has(b.productId));
     setStockBatches((prev) => prev.filter((b) => !removing.has(b.productId)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('product_delete', { ids });
       enqueuePendingSync('db_writes', { writes: [{ table: 'stock_batches', kind: 'delete', in: ['product_id', ids] }] });
     }
@@ -2498,7 +3110,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     unitsRef.current = [...unitsRef.current, newUnit];
     setUnits((prev) => [...prev, newUnit]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', { writes: [{ table: 'units', kind: 'upsert', rows: newUnit }] });
     }
     return true;
@@ -2524,7 +3136,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     unitsRef.current = unitsRef.current.map((u) => (u.id === id ? next : u));
     setUnits((prev) => prev.map((u) => (u.id === id ? next : u)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', {
         writes: [{ table: 'units', kind: 'update', values: { name: next.name, description: next.description ?? null }, eq: ['id', id] }],
       });
@@ -2553,7 +3165,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     unitsRef.current = unitsRef.current.filter((u) => u.id !== id);
     setUnits((prev) => prev.filter((u) => u.id !== id));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // In this order: the products move first (also any the other PC added), then the unit goes.
       const writes: DbWrite[] = [];
       if (target) writes.push({ table: 'products', kind: 'update', values: { unit_id: target }, eq: ['unit_id', id] });
@@ -2582,7 +3194,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     categoriesRef.current = [...categoriesRef.current, newCategory];
     setCategories((prev) => [...prev, newCategory]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', { writes: [{ table: 'categories', kind: 'upsert', rows: newCategory }] });
     }
     return true;
@@ -2608,7 +3220,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     categoriesRef.current = categoriesRef.current.map((c) => (c.id === id ? next : c));
     setCategories((prev) => prev.map((c) => (c.id === id ? next : c)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('db_writes', {
         writes: [{ table: 'categories', kind: 'update', values: { name: next.name, description: next.description }, eq: ['id', id] }],
       });
@@ -2636,7 +3248,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     categoriesRef.current = categoriesRef.current.filter((c) => c.id !== id);
     setCategories((prev) => prev.filter((c) => c.id !== id));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const writes: DbWrite[] = [];
       if (target) writes.push({ table: 'products', kind: 'update', values: { category_id: target }, eq: ['category_id', id] });
       writes.push({ table: 'categories', kind: 'delete', eq: ['id', id] });
@@ -2647,62 +3259,69 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   // Cart calculations
   const calculateItemDiscount = (item: CartItem): number =>
-    lineDiscount(item.product.sellingPrice, item.quantity, item.discountAmount, item.discountType);
-
-  const calculateSubtotal = (): number => {
-    return cart.reduce((sum, item) => {
-      const itemTotal = item.product.sellingPrice * item.quantity;
-      const discount = calculateItemDiscount(item);
-      return sum + itemTotal - discount;
-    }, 0);
-  };
-
-  const calculateGlobalDiscountAmount = (): number =>
-    billDiscount(calculateSubtotal(), globalDiscount, globalDiscountType);
+    lineDiscount(cartUnitPrice(item), item.quantity, item.discountAmount, item.discountType);
 
   const cartTaxRate = cartTaxOverride ?? settings.taxRate;
+
+  // One worked-out set of figures for the cart, so every number on screen (and on the saved bill)
+  // comes from the same place (see lib/orderMath computeSaleTotals).
+  const getCartTotals = (cardFeeRate = 0, cardFeeAmount?: number): SaleTotals =>
+    computeSaleTotals({
+      lines: cart.map((item) => ({
+        unitPrice: cartUnitPrice(item),
+        quantity: item.quantity,
+        discountAmount: item.discountAmount,
+        discountType: item.discountType,
+      })),
+      globalDiscount,
+      globalDiscountType,
+      taxRate: cartTaxRate,
+      cardFeeRate,
+      cardFeeAmount,
+    });
+
+  const calculateSubtotal = (): number => getCartTotals().subtotal;
+  const calculateGlobalDiscountAmount = (): number => getCartTotals().globalDiscount;
 
   const setCartTaxRate = (rate: number | null) => {
     setCartTaxOverride(rate === null ? null : clampTaxRate(rate));
   };
 
-  const calculateTax = (): number => {
-    const subtotalAfterDiscount = calculateSubtotal() - calculateGlobalDiscountAmount();
-    return (subtotalAfterDiscount * cartTaxRate) / 100;
-  };
-
-  const calculateTotal = (): number => {
-    return calculateSubtotal() - calculateGlobalDiscountAmount() + calculateTax();
-  };
+  const calculateTax = (): number => getCartTotals().taxAmount;
+  const calculateTotal = (): number => getCartTotals().totalAmount;
+  const calculateRounding = (): number => getCartTotals().roundingAmount;
 
   // Cart functions
-  const addToCart = (product: Product, quantity = 1) => {
+  const addToCart = (product: Product, quantity = 1, pack?: ProductPack) => {
+    const key = cartKey({ product, pack });
     setCart((prev) => {
-      const existing = prev.find((item) => item.product.id === product.id);
+      const existing = prev.find((item) => cartKey(item) === key);
       if (existing) {
         return prev.map((item) =>
-          item.product.id === product.id
-            ? { ...item, quantity: item.quantity + quantity }
+          cartKey(item) === key
+            ? { ...item, quantity: roundQty(item.quantity + quantity) }
             : item
         );
       }
-      return [...prev, { product, quantity, discountAmount: 0, discountType: 'fixed' }];
+      return [...prev, { product, pack, quantity, discountAmount: 0, discountType: 'fixed' }];
     });
   };
 
-  const updateCartItem = (productId: string, updates: Partial<CartItem>) => {
+  // Cart lines are told apart by cartKey: a product's single units and each of its packs are separate lines.
+  const updateCartItem = (key: string, updates: Partial<CartItem>) => {
     setCart((prev) =>
       prev.map((item) =>
-        item.product.id === productId ? { ...item, ...updates } : item
+        cartKey(item) === key ? { ...item, ...updates } : item
       )
     );
   };
 
-  const removeFromCart = (productId: string) => {
-    setCart((prev) => prev.filter((item) => item.product.id !== productId));
+  const removeFromCart = (key: string) => {
+    setCart((prev) => prev.filter((item) => cartKey(item) !== key));
   };
 
   const clearCart = () => {
+    localStorage.removeItem(CART_DRAFT_KEY); // right away: a sale that is finished must not come back
     setCart([]);
     setGlobalDiscountState(0);
     setGlobalDiscountType('fixed');
@@ -2730,9 +3349,34 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     clearCart();
   };
 
+  /**
+   * Cart lines with today's product data. A cart (an open sale, or one held for hours) keeps a copy
+   * of each product; if the price changed meanwhile the sale must use the new one.
+   */
+  const withLivePrices = (items: CartItem[]): { items: CartItem[]; changes: string[] } => {
+    const changes: string[] = [];
+    const next = items.map((item) => {
+      const live = productsRef.current.find((p) => p.id === item.product.id);
+      if (!live) return item;
+      if (item.pack) {
+        const livePack = live.packs?.find((x) => x.id === item.pack!.id);
+        // A pack removed meanwhile keeps the price the cashier saw.
+        if (!livePack || livePack.price === item.pack.price) return item;
+        changes.push(`${live.name} (${livePack.name}): ${item.pack.price} -> ${livePack.price}`);
+        return { ...item, product: live, pack: livePack };
+      }
+      if (live.sellingPrice === item.product.sellingPrice) return item;
+      changes.push(`${live.name}: ${item.product.sellingPrice} -> ${live.sellingPrice}`);
+      return { ...item, product: live };
+    });
+    return { items: changes.length > 0 ? next : items, changes };
+  };
+
   const recallCart = (id: string) => {
     const held = heldCarts.find((h) => h.id === id);
     if (!held) return;
+    const refreshed = withLivePrices(held.items);
+    if (refreshed.changes.length > 0) toast.warning(`Price changed since this bill was held: ${refreshed.changes.join('; ')}`);
     // Recalling over an unfinished sale would lose it, so that sale is held instead.
     const open: HeldCart | null =
       cart.length > 0
@@ -2745,7 +3389,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             heldAt: new Date().toISOString(),
           }
         : null;
-    setCart(held.items);
+    setCart(refreshed.items);
     setGlobalDiscountState(held.globalDiscount);
     setGlobalDiscountType(held.globalDiscountType);
     setCartTaxOverride(held.taxRate ?? null);
@@ -2757,11 +3401,77 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setHeldCarts((prev) => prev.filter((h) => h.id !== id));
   };
 
+  // A price changed (here, or on another PC) while a sale is open: the sale uses the new price.
+  useEffect(() => {
+    if (!isHydrated || cartRef.current.length === 0) return;
+    const { items, changes } = withLivePrices(cartRef.current);
+    if (changes.length === 0) return;
+    setCart(items);
+    toast.warning(`Price changed: ${changes.join('; ')}`);
+  }, [products, isHydrated]);
+
+  // The open sale is kept as a tiny draft (ids and numbers only), so a reload or crash does not
+  // lose it. It is read back once, after the local data has loaded.
+  const draftRestoredRef = useRef(false);
+  useEffect(() => {
+    if (!isHydrated || draftRestoredRef.current) return;
+    draftRestoredRef.current = true;
+    try {
+      const raw = localStorage.getItem(CART_DRAFT_KEY);
+      if (!raw || cartRef.current.length > 0) return;
+      const draft = JSON.parse(raw) as CartDraft;
+      const byId = new Map(products.map((p) => [p.id, p]));
+      const items: CartItem[] = [];
+      for (const l of draft.lines ?? []) {
+        const product = byId.get(l.id);
+        const pack = l.packId ? product?.packs?.find((x) => x.id === l.packId) : undefined;
+        // A pack that was removed meanwhile can't come back.
+        if (product && l.quantity > 0 && (!l.packId || pack)) {
+          items.push({ product, pack, quantity: l.quantity, discountAmount: l.discountAmount, discountType: l.discountType });
+        }
+      }
+      if (items.length === 0) return;
+      setCart(items);
+      setGlobalDiscountState(draft.globalDiscount ?? 0);
+      setGlobalDiscountType(draft.globalDiscountType ?? 'fixed');
+      setCartTaxOverride(draft.cartTaxOverride ?? null);
+      toast.info('Your unfinished sale was brought back.');
+    } catch {
+      localStorage.removeItem(CART_DRAFT_KEY);
+    }
+  }, [isHydrated, products]);
+
+  useEffect(() => {
+    if (!isHydrated || !draftRestoredRef.current) return;
+    const timer = setTimeout(() => {
+      if (cart.length === 0) {
+        localStorage.removeItem(CART_DRAFT_KEY);
+        return;
+      }
+      const draft: CartDraft = {
+        lines: cart.map((i) => ({
+          id: i.product.id,
+          packId: i.pack?.id,
+          quantity: i.quantity,
+          discountAmount: i.discountAmount,
+          discountType: i.discountType,
+        })),
+        globalDiscount,
+        globalDiscountType,
+        cartTaxOverride,
+      };
+      localStorage.setItem(CART_DRAFT_KEY, JSON.stringify(draft));
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [isHydrated, cart, globalDiscount, globalDiscountType, cartTaxOverride]);
+
   // Products deleted here or on another PC leave the open sale and held bills. Selling one would
   // upload a sale line for a product the database no longer has, and the whole sale would be rejected.
   useEffect(() => {
     if (!isHydrated) return;
-    const exists = new Set(products.map((p) => p.id));
+    // Looked up by id (the index is built once per product list), not by rebuilding a Set of every
+    // product each time the cart changes.
+    const exists = { has: (id: string) => !!productById(products, id) };
     const gone = cart.filter((item) => !exists.has(item.product.id));
     if (gone.length > 0) {
       setCart((prev) => prev.filter((item) => exists.has(item.product.id)));
@@ -2785,8 +3495,45 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const cashMovementsRef = useRef(cashMovements);
   cashMovementsRef.current = cashMovements;
 
-  const currentShift = findOpenShift(cashShifts, user?.id) ?? null;
+  const currentShift = findOpenShift(cashShifts, user?.id, getTill().id) ?? null;
   const userLabel = () => user?.fullName || user?.email || 'Unknown';
+
+  /**
+   * Writes a line to the activity log: who did what, and when. Kept on this PC and uploaded in the
+   * background like everything else; never edited or deleted afterwards. Never blocks or fails the
+   * action it describes.
+   */
+  const logActivity = (
+    action: ActivityAction,
+    entity: string,
+    entityId: string | undefined,
+    summary: string,
+    details?: Record<string, unknown>
+  ) => {
+    try {
+      const entry: ActivityEntry = {
+        id: generateId(),
+        at: new Date().toISOString(),
+        userId: user?.id || 'unknown',
+        userName: userLabel(),
+        role: user?.role || '',
+        action,
+        entity,
+        entityId,
+        summary,
+        details,
+        tillId: getTill().id,
+      };
+      void db.activityLog.put(entry).catch((error) => console.error('Could not save the activity log entry:', error));
+      if (CLOUD_URL) {
+        enqueuePendingSync('db_writes', {
+          writes: [{ table: 'activity_log', kind: 'upsert', rows: activityRow(entry), ignoreDuplicates: true }],
+        });
+      }
+    } catch (error) {
+      console.error('Could not write the activity log:', error);
+    }
+  };
 
   /** Adds or replaces a shift here and uploads it. */
   const saveShift = (shift: CashShift) => {
@@ -2794,16 +3541,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       list.some((s) => s.id === shift.id) ? list.map((s) => (s.id === shift.id ? shift : s)) : [shift, ...list];
     cashShiftsRef.current = put(cashShiftsRef.current);
     setCashShifts(put);
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('shift_writes', { writes: [{ table: 'cash_shifts', kind: 'upsert', rows: cashShiftRow(shift) }] });
     }
   };
 
   const recordCashMovement = (entry: Omit<CashMovement, 'id' | 'createdAt' | 'createdBy'>): CashMovement => {
-    const movement: CashMovement = { ...entry, id: generateId(), createdAt: new Date().toISOString(), createdBy: userLabel() };
+    const movement: CashMovement = {
+      ...entry,
+      id: generateId(),
+      createdAt: new Date().toISOString(),
+      createdBy: userLabel(),
+      tillId: getTill().id,
+    };
     cashMovementsRef.current = [...cashMovementsRef.current, movement];
     setCashMovements((prev) => [...prev, movement]);
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('shift_writes', { writes: [{ table: 'cash_movements', kind: 'upsert', rows: cashMovementRow(movement) }] });
     }
     return movement;
@@ -2814,7 +3567,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       toast.error('Sign in first');
       return false;
     }
-    if (findOpenShift(cashShiftsRef.current, user.id)) {
+    if (findOpenShift(cashShiftsRef.current, user.id, getTill().id)) {
       toast.error('Your shift is already open.');
       return false;
     }
@@ -2826,6 +3579,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       id: generateId(),
       userId: user.id,
       userName: userLabel(),
+      tillId: getTill().id,
+      tillName: getTill().name,
       openedAt: new Date().toISOString(),
       openingCash: round2(openingCash),
       openingNote: note?.trim() || undefined,
@@ -2835,7 +3590,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   };
 
   const addCashMovement = (type: 'in' | 'out', amount: number, reason: string): boolean => {
-    const shift = findOpenShift(cashShiftsRef.current, user?.id);
+    const shift = findOpenShift(cashShiftsRef.current, user?.id, getTill().id);
     if (!shift) {
       toast.error('Start your shift first.');
       return false;
@@ -2909,7 +3664,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const recordOlderBillCash = (before: Order, after: Order | null, label: string) => {
     const delta = round2((after ? cashOfOrder(after) : 0) - cashOfOrder(before));
     if (Math.abs(delta) < 0.005 || openShiftWithOrder(cashShiftsRef.current, before)) return;
-    const shift = findOpenShift(cashShiftsRef.current, user?.id);
+    const shift = findOpenShift(cashShiftsRef.current, user?.id, getTill().id);
     if (!shift) {
       toast.warning(
         `No shift is open, so the Rs ${Math.abs(delta).toLocaleString('en-PK')} ${delta < 0 ? 'given back' : 'taken'} for this bill is not counted in any cash drawer.`
@@ -2927,14 +3682,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   };
 
   // Order functions
+  const getExpiredStockIssue = (productId: string, quantity: number) => {
+    const product = productsRef.current.find((p) => p.id === productId);
+    if (!product) return null;
+    const expired = expiredUnitsFor(
+      stockBatchesRef.current.filter((b) => b.productId === productId),
+      product.stockQuantity,
+      product.expiryDate,
+      todayLocal()
+    );
+    const issue = expiredStockIssue(product.stockQuantity, expired, quantity);
+    return issue ? { ...issue, productName: product.name } : null;
+  };
+
   const createOrder = async (options: CreateOrderOptions): Promise<Order> => {
     // Every sale belongs to a shift, so the cash count at check-out includes it.
-    if (!findOpenShift(cashShiftsRef.current, user?.id)) {
+    if (!findOpenShift(cashShiftsRef.current, user?.id, getTill().id)) {
       throw new Error('Check in first: start your shift before making a sale.');
     }
     const {
-      items,
-      paymentMethod,
+      items: cartItems,
+      paymentMethod: requestedMethod,
       globalDiscount: orderGlobalDiscount,
       globalDiscountType: orderGlobalDiscountType,
       taxRate: orderTaxRate,
@@ -2946,45 +3714,95 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       customerId,
     } = options;
 
+    if (cartItems.length === 0) throw new Error('The cart is empty.');
+    // The sale is charged at today's prices even if the cart was filled before a price change.
+    const items = withLivePrices(cartItems).items;
+    // Whole units, except for products sold by weight or volume.
+    for (const item of items) {
+      const live = productById(productsRef.current, item.product.id) ?? item.product;
+      const problem = quantityProblem(item.quantity, !!live.allowDecimal && !item.pack);
+      if (problem) throw new Error(`${item.product.name}: ${problem}`);
+    }
+    // Expired stock is never sold by accident. An admin can allow it for one bill.
+    const expiredSold: string[] = [];
+    // Per product, in single units: a product may be on the bill as units and as packs.
+    for (const [productId, soldUnits] of unitsByProduct(items)) {
+      const issue = getExpiredStockIssue(productId, soldUnits);
+      if (!issue) continue;
+      expiredSold.push(`${issue.productName} (${issue.expiredUnits} expired of ${soldUnits} sold)`);
+      if (!options.allowExpired || user?.role !== 'admin') {
+        throw new Error(
+          `${issue.productName}: ${issue.expiredUnits} unit${issue.expiredUnits === 1 ? ' is' : 's are'} expired, only ${issue.sellableUnits} in date. ${
+            user?.role === 'admin' ? 'Confirm to sell expired stock.' : 'Ask an admin to allow it.'
+          }`
+        );
+      }
+    }
+    const splitParts = options.payments && options.payments.length > 1 ? options.payments : undefined;
+    const paymentMethod: PaymentMethod = splitParts ? 'split' : requestedMethod;
+    const cardPart = splitParts?.find((p) => p.method === 'card');
+    const creditPart = splitParts?.find((p) => p.method === 'credit');
     // Without a customer a credit sale would never reach anyone's account.
-    if (paymentMethod === 'credit' && !(customerId && customers.some((c) => c.id === customerId))) {
+    if ((paymentMethod === 'credit' || creditPart) && !(customerId && customers.some((c) => c.id === customerId))) {
       throw new Error('A credit sale needs a customer.');
     }
 
-    // Same figures the cart showed (calculateItemDiscount / calculateGlobalDiscountAmount).
-    const itemDiscounts = items.map((item) =>
-      lineDiscount(item.product.sellingPrice, item.quantity, item.discountAmount, item.discountType)
-    );
-    const itemDiscountTotal = itemDiscounts.reduce((sum, d) => sum + d, 0);
-    const subtotal = items.reduce((sum, item) => sum + item.product.sellingPrice * item.quantity, 0) - itemDiscountTotal;
+    // The same figures the cart and the pay window showed, worked out by the same function.
+    const sale = computeSaleTotals({
+      lines: items.map((item) => ({
+        unitPrice: cartUnitPrice(item),
+        quantity: item.quantity,
+        discountAmount: item.discountAmount,
+        discountType: item.discountType,
+      })),
+      globalDiscount: orderGlobalDiscount,
+      globalDiscountType: orderGlobalDiscountType,
+      taxRate: clampTaxRate(orderTaxRate ?? settings.taxRate),
+      cardFeeRate: paymentMethod === 'card' || cardPart ? settings.cardFeePercent : 0,
+      // A split bill pays the fee on its card part only.
+      cardFeeAmount: splitParts ? cardFeeInside(cardPart?.amount ?? 0, settings.cardFeePercent ?? 0) : undefined,
+    });
+    const { itemDiscounts, subtotal, taxAmount, cardFeeAmount, cardFeeRate, totalAmount } = sale;
+    if (splitParts) {
+      const problem = splitProblem(splitParts, totalAmount, !!customerId);
+      if (problem) throw new Error(problem);
+    }
+    const cashPart = splitParts ? amountPaidBy({ paymentMethod, payments: splitParts, totalAmount }, 'cash') : 0;
+    const globalDiscountAmt = sale.globalDiscount;
+    const itemDiscountTotal = sale.itemDiscountTotal;
+    const dueOnAccount = splitParts ? creditPart?.amount ?? 0 : paymentMethod === 'credit' ? totalAmount : 0;
+    if (splitParts && cashPart > 0 && amountTendered && amountTendered < cashPart) {
+      throw new Error('The cash handed over is less than the cash part.');
+    }
+    const changeGiven = amountTendered ? amountTendered - (splitParts ? cashPart : totalAmount) : undefined;
 
-    const globalDiscountAmt = billDiscount(subtotal, orderGlobalDiscount, orderGlobalDiscountType);
-
-    const taxAmount = ((subtotal - globalDiscountAmt) * clampTaxRate(orderTaxRate ?? settings.taxRate)) / 100;
-
-    // Card fee (if payment by card) - applied on post-tax amount
-    const baseTotal = subtotal - globalDiscountAmt + taxAmount;
-    const cardFeeRate = paymentMethod === 'card' ? settings.cardFeePercent : 0;
-    const cardFeeAmount = paymentMethod === 'card' && cardFeeRate > 0 ? (baseTotal * cardFeeRate) / 100 : 0;
-
-    const totalAmount = baseTotal + cardFeeAmount;
-    const changeGiven = amountTendered ? amountTendered - totalAmount : undefined;
+    if (dueOnAccount > 0 && customerId) {
+      const owing = customersRef.current.find((c) => c.id === customerId);
+      const problem = owing ? creditLimitProblem(owing, dueOnAccount) : null;
+      if (problem) throw new Error(problem);
+    }
 
     const order: Order = {
       id: generateId(),
       createdAt: new Date().toISOString(),
       cashierId: user?.id || 'unknown',
       cashierName: user?.fullName || 'Unknown',
+      tillId: getTill().id,
+      billNo: nextBillNo(),
       subtotal,
       taxAmount,
-      discountAmount: globalDiscountAmt + itemDiscountTotal,
+      discountAmount: round2(globalDiscountAmt + itemDiscountTotal),
       totalAmount,
+      roundingAmount: sale.roundingAmount || undefined,
+      billDiscountType: orderGlobalDiscount > 0 ? orderGlobalDiscountType : undefined,
+      billDiscountValue: orderGlobalDiscount > 0 ? orderGlobalDiscount : undefined,
       cardFeeAmount: cardFeeAmount || undefined,
       cardFeeRate: cardFeeRate || undefined,
       paymentMethod,
-      status: paymentMethod === 'credit' ? 'credit' : 'completed',
-      amountTendered,
-      changeGiven,
+      payments: splitParts?.map((p) => ({ ...p })),
+      status: dueOnAccount > 0 ? 'credit' : 'completed',
+      amountTendered: splitParts && cashPart === 0 ? undefined : amountTendered,
+      changeGiven: splitParts && cashPart === 0 ? undefined : changeGiven,
       clientName,
       clientPhone,
       transferType,
@@ -2993,55 +3811,94 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
 
     // Each line records the batches it takes from, earliest expiry first, and their cost.
+    // All lines are picked from the same stock and moved in one pass. (A cart holds each product once;
+    // if one ever appeared twice, move line by line so the second pick sees what the first took.)
+    const saleMoves: Array<{ productId: string; moves: StockMove[]; reason: string }> = [];
+    // What the cloud needs for this sale is gathered here and uploaded as one call (see 'sale').
+    const upload = CLOUD_URL ? { movements: [] as StockMovement[], ledger: [] as CustomerTransaction[] } : null;
+    const lineByLine = new Set(items.map((i) => i.product.id)).size !== items.length; // e.g. units and a pack of one product
     const newOrderItems: OrderItem[] = items.map((item, index) => {
-      const product = productsRef.current.find((p) => p.id === item.product.id);
+      const product = productById(productsRef.current, item.product.id);
       const allocations = product
-        ? pickBatches(stockBatchesRef.current, product.id, item.quantity, product.costPrice, todayLocal())
+        ? pickBatches(stockBatchesRef.current, product.id, cartUnits(item), product.costPrice, todayLocal(), !!options.allowExpired)
         : undefined;
-      if (product && allocations) moveStock(product.id, allocationMoves(allocations, -1), 'Sale', order.id);
+      const perPack = item.pack?.unitsPerPack ?? 1;
+      if (product && allocations) {
+        const entry = { productId: product.id, moves: allocationMoves(allocations, -1), reason: 'Sale' };
+        if (lineByLine) moveStockMany([entry], order.id, upload?.movements);
+        else saleMoves.push(entry);
+      }
       return {
         id: generateId(),
         orderId: order.id,
         productId: item.product.id,
-        productName: item.product.name,
+        productName: item.pack ? packLineName(item.product, item.pack) : item.product.name,
         productSku: item.product.sku,
         quantity: item.quantity,
-        unitPriceAtSale: item.product.sellingPrice,
-        unitCostAtSale: (allocations && averageCost(allocations)) ?? item.product.costPrice,
+        unitPriceAtSale: cartUnitPrice(item),
+        packName: item.pack?.name,
+        unitsPerPack: item.pack?.unitsPerPack,
+        // Cost of what was sold per line unit: of a whole pack on a pack line.
+        unitCostAtSale: perPack * ((allocations && averageCost(allocations)) ?? item.product.costPrice),
         batchAllocations: allocations,
         discountAmount: itemDiscounts[index],
       };
     });
 
+    moveStockMany(saleMoves, order.id, upload?.movements);
+
     // Optimistic update
+    rememberBillNumbers([order]);
     setOrders((prev) => [order, ...prev]);
     setOrderItems((prev) => [...prev, ...newOrderItems]);
-
-    // If credit sale with customer, add credit transaction (Digi Khata)
-    if (paymentMethod === 'credit' && customerId) {
-      await addCreditTransaction(customerId, order.id, totalAmount);
+    if (expiredSold.length > 0) {
+      logActivity('expired_stock_sold', 'bill', order.id, `Sold expired stock on bill #${billNumber(order.id)}: ${expiredSold.join('; ')}`, {
+        products: expiredSold,
+      });
     }
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    // If credit sale with customer, add credit transaction (Digi Khata)
+    if (dueOnAccount > 0 && customerId) {
+      await addCreditTransaction(customerId, order.id, dueOnAccount, upload?.ledger);
+    }
+
+    if (upload) {
       // Uploaded in the background: checkout never waits for the internet.
-      enqueuePendingSync('order_with_items', { order, orderItems: newOrderItems });
+      enqueuePendingSync('sale', { order, orderItems: newOrderItems, movements: upload.movements, ledger: upload.ledger[0] });
     }
 
     return order;
   };
 
+  /**
+   * Makes sure these bills (older ones live only in the local database), their lines, history and
+   * the bills tied to them by an exchange are in memory. Call before opening, cancelling, editing,
+   * exchanging or printing a bill that may be old.
+   */
+  const ensureBillsLoaded = async (ids: string[]): Promise<void> => {
+    const held = new Set(dataRef.current.orders.map((o) => o.id));
+    const missing = ids.filter((id) => !held.has(id));
+    if (missing.length === 0) return;
+    const bundle = await loadBillBundle(missing);
+    // Rows already in memory are newer than the saved ones: keep them.
+    const keepLocal = <R,>(local: R) => local;
+    setOrders((prev) => applyDelta(prev, bundle.orders, [], { newestFirst: true, timeOf: (o) => o.createdAt, resolve: keepLocal }));
+    setOrderItems((prev) => applyDelta(prev, bundle.orderItems, [], { resolve: keepLocal }));
+    setOrderEditLogs((prev) => applyDelta(prev, bundle.orderEditLogs, [], { resolve: keepLocal }));
+  };
+
   const getOrderItems = (orderId: string) => {
-    return orderItems.filter((item) => item.orderId === orderId);
+    return itemsOfOrder(orderItems, orderId);
   };
 
   const getCustomerOrders = (customerId: string) => {
-    return orders.filter((order) => order.customerId === customerId);
+    return ordersOfCustomer(orders, customerId);
   };
 
   const updateOrder = async (id: string, updates: Partial<Order>) => {
     setOrders((prev) => prev.map((o) => (o.id === id ? { ...o, ...updates } : o)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (updates.paymentMethod !== undefined) dbUpdates.payment_method = updates.paymentMethod;
       if (updates.status !== undefined) dbUpdates.status = updates.status;
@@ -3070,6 +3927,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     customerId: o.customerId,
     cardFeeAmount: o.cardFeeAmount,
     cardFeeRate: o.cardFeeRate,
+    roundingAmount: o.roundingAmount,
     amountTendered: o.amountTendered,
     changeGiven: o.changeGiven,
     originalOrderId: o.originalOrderId,
@@ -3087,20 +3945,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       previousItems: [...previousItems],
     };
     setOrderEditLogs((prev) => [...prev, log]);
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       editLogsQueuedRef.current.add(log.id);
       enqueuePendingSync('db_writes', { writes: [{ table: 'order_edit_logs', kind: 'upsert', rows: orderEditLogRow(log) }] });
     }
   };
 
   /** A customer ledger entry for a bill. The customer's totals follow from it, as in the database. */
-  const postOrderLedgerEntry = (entry: Omit<CustomerTransaction, 'id' | 'createdAt'>) => {
+  const postOrderLedgerEntry = (
+    entry: Omit<CustomerTransaction, 'id' | 'createdAt'>,
+    /** When given, the entry is handed back here instead of being uploaded on its own. */
+    collect?: CustomerTransaction[]
+  ) => {
     const transaction: CustomerTransaction = { ...entry, id: generateId(), createdAt: new Date().toISOString() };
     setCustomerTransactions((prev) => [...prev, transaction]);
     setCustomers((prev) =>
       prev.map((c) => (c.id === transaction.customerId ? applyCustomerLedger(c, { added: [transaction] }) : c))
     );
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (collect) collect.push(transaction);
+    else if (CLOUD_URL) {
       enqueuePendingSync(transaction.type === 'credit' ? 'customer_credit' : 'customer_payment', { transaction });
     }
   };
@@ -3143,10 +4006,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const exchange = isExchangeOrder(order);
 
     // Put stock back. On an exchange the returned goods (negative lines) go out of stock again.
+    const cancelReason = exchange ? 'Exchange cancelled' : 'Bill cancelled';
+    moveStockMany(
+      relatedItems
+        .filter((item) => item.batchAllocations)
+        .map((item) => ({ productId: item.productId, moves: allocationMoves(item.batchAllocations!, 1), reason: cancelReason })),
+      id
+    );
     for (const item of relatedItems) {
-      const reason = exchange ? 'Exchange cancelled' : 'Bill cancelled';
-      if (item.batchAllocations) moveStock(item.productId, allocationMoves(item.batchAllocations, 1), reason, id);
-      else await adjustProductStock(item.productId, item.quantity, reason, id);
+      if (!item.batchAllocations) await adjustProductStock(item.productId, orderItemUnits(item), cancelReason, id);
     }
 
     await updateOrder(id, { status: 'refunded' });
@@ -3156,6 +4024,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     const note = reason?.trim() ? ` Reason: ${reason.trim()}` : '';
     recordOrderEditLog(id, `${exchange ? 'Exchange' : 'Bill'} cancelled.${note}`, order, relatedItems);
+    logActivity(
+      'bill_cancelled',
+      'bill',
+      id,
+      `Cancelled ${exchange ? 'exchange' : 'bill'} #${billNumber(id)} (${rs(order.totalAmount)}, ${order.paymentMethod}).${note}`,
+      { totalAmount: order.totalAmount, paymentMethod: order.paymentMethod, reason: reason?.trim() || null, madeBy: order.cashierName }
+    );
     const original = exchange ? orders.find((o) => o.id === order.originalOrderId) : undefined;
     if (original) {
       recordOrderEditLog(
@@ -3175,7 +4050,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return false;
     }
     // Cancelled bills, exchanges, and bills with exchanges against them can't be changed.
-    const blocked = editBlockReason(existingOrder, orders);
+    const blocked = editBlockReason(existingOrder, orders, orderItems.filter((item) => item.orderId === id));
     if (blocked) {
       toast.error(blocked);
       return false;
@@ -3185,7 +4060,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return false;
     }
     const badLine = newItems.find(
-      (i) => !Number.isInteger(i.quantity) || i.quantity < 1 || !(i.unitPrice >= 0) || !(i.discountAmount >= 0)
+      (i) =>
+        quantityProblem(i.quantity, !!productsRef.current.find((p) => p.id === i.productId)?.allowDecimal) !== null ||
+        !(i.unitPrice >= 0) ||
+        !(i.discountAmount >= 0)
     );
     if (badLine) {
       toast.error(`Check the quantity, price and discount of ${badLine.productName}`);
@@ -3245,16 +4123,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // --- Stock: apply only the difference between the old and the new quantities ---
     const stockDeltas = new Map<string, number>();
     for (const oi of oldItems) {
-      if (oi.productId) stockDeltas.set(oi.productId, (stockDeltas.get(oi.productId) || 0) + oi.quantity);
+      if (oi.productId) stockDeltas.set(oi.productId, roundQty((stockDeltas.get(oi.productId) || 0) + oi.quantity));
     }
     for (const ni of newItems) {
-      if (ni.productId) stockDeltas.set(ni.productId, (stockDeltas.get(ni.productId) || 0) - ni.quantity);
+      if (ni.productId) stockDeltas.set(ni.productId, roundQty((stockDeltas.get(ni.productId) || 0) - ni.quantity));
     }
 
     if (!settings.allowNegativeStock) {
       for (const [productId, delta] of stockDeltas) {
         const product = productsRef.current.find((p) => p.id === productId);
-        if (product && delta < 0 && product.stockQuantity + delta < 0) {
+        if (product && delta < 0 && roundQty(product.stockQuantity + delta) < 0) {
           toast.error(`Insufficient stock for ${product.name}`);
           return false;
         }
@@ -3278,7 +4156,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     for (const [index, line] of newItems.entries()) {
       const { source } = plan[index];
       if (!source) continue;
-      const fewer = source.quantity - line.quantity;
+      const fewer = roundQty(source.quantity - line.quantity);
       if (!source.batchAllocations) {
         if (fewer !== 0) await adjustProductStock(line.productId, fewer, 'Bill edited', id);
       } else if (fewer > 0) {
@@ -3289,7 +4167,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     for (const [index, line] of newItems.entries()) {
       const { source, allocations } = plan[index];
-      const more = line.quantity - (source?.quantity ?? 0);
+      const more = roundQty(line.quantity - (source?.quantity ?? 0));
       const product = productsRef.current.find((p) => p.id === line.productId);
       if (!product || more <= 0 || (source && !source.batchAllocations)) continue;
       const picked = pickBatches(stockBatchesRef.current, product.id, more, product.costPrice, todayLocal());
@@ -3298,7 +4176,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
 
     // --- Recalculate totals (keeps the bill's cart-wide discount and the tax rate it was sold with) ---
-    const { subtotal, taxAmount, cardFeeRate, cardFeeAmount, totalAmount, totalDiscount } = computeEditedOrderTotals({
+    const { subtotal, taxAmount, cardFeeRate, cardFeeAmount, roundingAmount, totalAmount, totalDiscount } = computeEditedOrderTotals({
       existingOrder,
       oldItems,
       newItems,
@@ -3363,6 +4241,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       taxAmount,
       discountAmount: totalDiscount,
       totalAmount,
+      roundingAmount: roundingAmount || undefined,
       cardFeeAmount: cardFeeAmount || undefined,
       cardFeeRate: cardFeeRate || undefined,
       // Changing to/from credit changes whether the bill counts as pending.
@@ -3374,10 +4253,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
 
     setOrderItems((prev) => [...prev.filter((item) => item.orderId !== id), ...newOrderItems]);
+    // The saving of rows to the local database never deletes (see writers): say which lines are gone.
+    void deleteHistoryRows({ orderItems: oldItems.map((item) => item.id) });
     setOrders((prev) => prev.map((o) => (o.id === id ? updatedOrder : o)));
     recordOlderBillCash(existingOrder, updatedOrder, `Bill #${billNumber(id)} edited`);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // The whole bill is uploaded again (so cleared fields are cleared in the cloud too), then the old lines removed.
       enqueuePendingSync('order_with_items', {
         order: updatedOrder,
@@ -3387,12 +4268,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
 
     recordOrderEditLog(id, changes.length > 0 ? changes.join('; ') : 'No changes detected', existingOrder, oldItems);
+    logActivity(
+      'bill_edited',
+      'bill',
+      id,
+      `Edited bill #${billNumber(id)}: ${rs(existingOrder.totalAmount)} -> ${rs(updatedOrder.totalAmount)}. ${
+        changes.length > 0 ? changes.join('; ') : 'No changes detected'
+      }`,
+      { before: existingOrder.totalAmount, after: updatedOrder.totalAmount, changes }
+    );
     toast.success('Bill updated successfully');
     return true;
   };
 
   const getOrderEditLogs = (orderId: string): OrderEditLog[] => {
-    return orderEditLogs.filter((log) => log.orderId === orderId);
+    return logsOfOrder(orderEditLogs, orderId);
   };
 
   const createExchange = async (
@@ -3401,7 +4291,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     newItems: Array<{ productId: string; quantity: number; unitPrice: number; discountAmount: number }>,
     settlement: ExchangeSettlement
   ): Promise<Order> => {
-    if (!findOpenShift(cashShiftsRef.current, user?.id)) {
+    if (!findOpenShift(cashShiftsRef.current, user?.id, getTill().id)) {
       throw new Error('Check in first: start your shift before an exchange or return.');
     }
     const original = orders.find((o) => o.id === originalOrderId);
@@ -3418,7 +4308,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (!quantity) continue;
       const line = returnable.find((l) => l.item.id === itemId);
       if (!line) throw new Error('A returned item is not on this bill.');
-      if (!Number.isInteger(quantity) || quantity < 0 || quantity > line.returnable) {
+      if (quantityProblem(quantity, !line.item.unitsPerPack && !!productsRef.current.find((p) => p.id === line.item.productId)?.allowDecimal) !== null || quantity > line.returnable) {
         throw new Error(`Only ${line.returnable} x ${line.item.productName} can be returned.`);
       }
       // The units go back to the batches this line took them from, less what came back before.
@@ -3426,10 +4316,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (line.item.batchAllocations) {
         const exchangeIds = new Set(getActiveExchanges(original.id, orders).map((o) => o.id));
         const returnedBefore = orderItems
-          .filter((i) => exchangeIds.has(i.orderId) && i.quantity < 0 && i.productId === line.item.productId)
+          .filter(
+            (i) =>
+              exchangeIds.has(i.orderId) &&
+              i.quantity < 0 &&
+              i.productId === line.item.productId &&
+              (i.unitsPerPack ?? 1) === (line.item.unitsPerPack ?? 1)
+          )
           .flatMap((i) => i.batchAllocations ?? []);
-        const { released } = releaseAllocations(remainingAllocations(line.item.batchAllocations, returnedBefore), quantity);
-        if (released.reduce((sum, a) => sum + a.quantity, 0) === quantity) allocations = released;
+        // Batches count single units: a pack line gives back `quantity` packs of its size.
+        const unitsBack = roundQty(quantity * (line.item.unitsPerPack ?? 1));
+        const { released } = releaseAllocations(remainingAllocations(line.item.batchAllocations, returnedBefore), unitsBack);
+        if (roundQty(released.reduce((sum, a) => sum + a.quantity, 0)) === unitsBack) allocations = released;
       }
       returnInputs.push({ item: line.item, alreadyReturned: line.returned, quantity, allocations });
     }
@@ -3441,7 +4339,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (!n.quantity) continue;
       const product = productsRef.current.find((p) => p.id === n.productId);
       if (!product) throw new Error('A new item is no longer in the product list.');
-      if (!Number.isInteger(n.quantity) || n.quantity < 0 || !(n.unitPrice >= 0) || !(n.discountAmount >= 0)) {
+      if (quantityProblem(n.quantity, !!product.allowDecimal) !== null || !(n.unitPrice >= 0) || !(n.discountAmount >= 0)) {
         throw new Error(`Check the quantity, price and discount of ${product.name}.`);
       }
       newInputs.push({
@@ -3459,12 +4357,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!settings.allowNegativeStock) {
       const deltas = new Map<string, number>();
       for (const r of returnInputs) {
-        if (r.item.productId) deltas.set(r.item.productId, (deltas.get(r.item.productId) || 0) + r.quantity);
+        if (r.item.productId) deltas.set(r.item.productId, roundQty((deltas.get(r.item.productId) || 0) + r.quantity * (r.item.unitsPerPack ?? 1)));
       }
-      for (const n of newInputs) deltas.set(n.productId, (deltas.get(n.productId) || 0) - n.quantity);
+      for (const n of newInputs) deltas.set(n.productId, roundQty((deltas.get(n.productId) || 0) - n.quantity));
       for (const [productId, delta] of deltas) {
         const product = productsRef.current.find((p) => p.id === productId);
-        if (product && delta < 0 && product.stockQuantity + delta < 0) {
+        if (product && delta < 0 && roundQty(product.stockQuantity + delta) < 0) {
           throw new Error(`Insufficient stock for ${product.name}.`);
         }
       }
@@ -3510,10 +4408,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       createdAt: new Date().toISOString(),
       cashierId: user?.id || 'unknown',
       cashierName: user?.fullName || 'Unknown',
+      tillId: getTill().id,
+      billNo: nextBillNo(),
       subtotal: totals.subtotal,
       taxAmount: totals.taxAmount,
       discountAmount: totals.discountAmount,
       totalAmount: total,
+      roundingAmount: totals.roundingAmount || undefined,
       cardFeeAmount: totals.cardFeeAmount || undefined,
       cardFeeRate: totals.cardFeeRate || undefined,
       paymentMethod,
@@ -3535,17 +4436,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       productId: line.productId && productsRef.current.some((p) => p.id === line.productId) ? line.productId : '',
     }));
 
+    rememberBillNumbers([order]);
     setOrders((prev) => [order, ...prev]);
     setOrderItems((prev) => [...prev, ...exchangeItems]);
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('order_with_items', { order, orderItems: exchangeItems });
     }
 
     // Returned goods go back into stock, new goods come out of it (deleted products are skipped).
+    moveStockMany(
+      exchangeItems
+        .filter((item) => item.batchAllocations)
+        .map((item) => ({
+          productId: item.productId,
+          moves: allocationMoves(item.batchAllocations!, -1),
+          reason: item.quantity < 0 ? 'Exchange return' : 'Exchange',
+        })),
+      id
+    );
     for (const item of exchangeItems) {
-      const reason = item.quantity < 0 ? 'Exchange return' : 'Exchange';
-      if (item.batchAllocations) moveStock(item.productId, allocationMoves(item.batchAllocations, -1), reason, id);
-      else await adjustProductStock(item.productId, -item.quantity, reason, id);
+      if (!item.batchAllocations) await adjustProductStock(item.productId, -orderItemUnits(item), item.quantity < 0 ? 'Exchange return' : 'Exchange', id);
     }
 
     // Settled on the customer's account: what they owe goes up, or a refund takes it down.
@@ -3564,14 +4474,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       original,
       orderItems.filter((i) => i.orderId === original.id)
     );
+    logActivity(
+      'exchange_created',
+      'bill',
+      id,
+      `Exchange #${billNumber(id)} on bill #${billNumber(original.id)}: ${describeExchange(exchangeItems, total, paymentMethod)}`,
+      { originalOrderId: original.id, totalAmount: total, paymentMethod }
+    );
 
     return order;
   };
 
   const updateSettings = async (updates: Partial<StoreSettings>) => {
+    // The logo is a big picture: only say that it changed.
+    const changedKeys = (Object.keys(updates) as Array<keyof StoreSettings>).filter(
+      (key) => JSON.stringify(updates[key]) !== JSON.stringify(settings[key])
+    );
+    if (changedKeys.length > 0) {
+      const show = (key: keyof StoreSettings) =>
+        key === 'logo' ? 'logo changed' : `${key}: ${String(settings[key] ?? '')} -> ${String(updates[key] ?? '')}`;
+      logActivity('settings_changed', 'settings', undefined, `Settings changed: ${changedKeys.map(show).join('; ')}`, {
+        changed: changedKeys.filter((key) => key !== 'logo'),
+      });
+    }
     setSettings((prev) => ({ ...prev, ...updates }));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (updates.storeName !== undefined) dbUpdates.store_name = updates.storeName;
       if (updates.address !== undefined) dbUpdates.address = updates.address;
@@ -3604,9 +4532,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     customersRef.current = [...customersRef.current, newCustomer];
     setCustomers((prev) => [...prev, newCustomer]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('customer_add', { customer: newCustomer });
     }
+    return newCustomer.id;
   };
 
   const updateCustomer = (id: string, updates: Partial<Customer>) => {
@@ -3616,13 +4545,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       prev.map((c) => (c.id === id ? { ...c, ...details } : c))
     );
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (details.name !== undefined) dbUpdates.name = details.name;
       if (details.phone !== undefined) dbUpdates.phone = details.phone;
       if (details.address !== undefined) dbUpdates.address = details.address;
       // A cleared NIC arrives as `nic: undefined` and must be cleared in the cloud too.
       if ('nic' in details) dbUpdates.nic = details.nic?.trim() || null;
+      // A cleared limit arrives as `creditLimit: undefined` and must be cleared in the cloud too.
+      if ('creditLimit' in details) dbUpdates.credit_limit = details.creditLimit && details.creditLimit > 0 ? details.creditLimit : null;
 
       if (Object.keys(dbUpdates).length > 0) enqueuePendingSync('customer_update', { id, dbUpdates });
     }
@@ -3630,7 +4561,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   // The database also deletes the customer's ledger entries and reminders, and unlinks their bills
   // (which keep the name printed on them), so the same happens here.
-  const deleteCustomer = (id: string) => {
+  const deleteCustomer = (id: string): boolean => {
+    const customer = customersRef.current.find((c) => c.id === id);
+    // Deleting a customer erases their ledger, so money still owed (or held for them) can't just vanish.
+    if (customer && Math.abs(customer.balance) >= 0.005) {
+      toast.error(`${customer.name} has a balance of ${rs(customer.balance)}. Clear it before deleting the customer.`);
+      return false;
+    }
+    if (customer) {
+      logActivity('customer_deleted', 'customer', id, `Deleted customer ${customer.name} (${customer.phone || 'no phone'})`, {
+        name: customer.name,
+        phone: customer.phone,
+        totalCredit: customer.totalCredit,
+        totalPaid: customer.totalPaid,
+      });
+    }
     customersRef.current = customersRef.current.filter((c) => c.id !== id);
     customerTransactionsRef.current = customerTransactionsRef.current.filter((t) => t.customerId !== id);
     customerRemindersRef.current = customerRemindersRef.current.filter((r) => r.customerId !== id);
@@ -3641,13 +4586,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       prev.some((o) => o.customerId === id) ? prev.map((o) => (o.customerId === id ? { ...o, customerId: undefined } : o)) : prev
     );
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('customer_delete', { id });
     }
+    return true;
   };
 
   const getCustomerById = (id: string) => {
-    return customers.find((c) => c.id === id);
+    return customerById(customers, id);
   };
 
   // "Credit reversal ..." entries take a cancelled bill off the balance (see isCreditReversal), so a
@@ -3683,14 +4629,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setCustomerTransactions((prev) => [...prev, transaction]);
     setCustomers((prev) => prev.map((c) => (c.id === customerId ? applyCustomerLedger(c, { added: [transaction] }) : c)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // The customer's totals follow from the entry in the database.
       enqueuePendingSync('customer_payment', { transaction });
     }
 
     // Udhaar paid in cash goes into the drawer of whoever took it.
     if (paymentMethod === 'cash') {
-      const shift = findOpenShift(cashShiftsRef.current, user?.id);
+      const shift = findOpenShift(cashShiftsRef.current, user?.id, getTill().id);
       if (shift) {
         const name = customers.find((c) => c.id === customerId)?.name || 'customer';
         recordCashMovement({
@@ -3709,11 +4655,76 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   };
 
   /**
+   * A credit (udhaar) entry typed in by hand: an opening balance carried over from the old
+   * register, or goods given outside the till. It is a ledger entry like a credit bill, without a
+   * bill, so the balance, the statement and the database totals all follow it.
+   */
+  const addCustomerCredit = (customerId: string, amount: number, description: string): boolean => {
+    const customer = customersRef.current.find((c) => c.id === customerId);
+    if (!customer) {
+      toast.error('Customer not found');
+      return false;
+    }
+    if (!isValidAmount(amount)) {
+      toast.error('Enter an amount above 0 with at most 2 decimals');
+      return false;
+    }
+    const value = Number(amount.toFixed(2));
+    const text = description.trim() || 'Opening balance';
+    const transaction: CustomerTransaction = {
+      id: generateId(),
+      customerId,
+      type: 'credit',
+      amount: value,
+      description: text,
+      createdAt: new Date().toISOString(),
+    };
+    customerTransactionsRef.current = [...customerTransactionsRef.current, transaction];
+    setCustomerTransactions((prev) => [...prev, transaction]);
+    setCustomers((prev) => prev.map((c) => (c.id === customerId ? applyCustomerLedger(c, { added: [transaction] }) : c)));
+    logActivity('ledger_credit_added', 'customer', customerId, `Added credit of ${rs(value)} to ${customer.name}: ${text}`, {
+      customer: customer.name,
+      amount: value,
+      description: text,
+    });
+    if (CLOUD_URL) enqueuePendingSync('customer_credit', { transaction });
+    return true;
+  };
+
+  /**
    * Edits a customer ledger entry: amount, payment method, date (the calendar day; the time of day
    * is kept) and description. Entries that belong to a bill (credit sales and their reversals) only
    * allow the description to change: their amount follows the bill, which is edited or cancelled
    * from POS → Manage Bills.
    */
+  /**
+   * A payment switched between cash and card moves cash in or out of the drawer, in the shift of
+   * whoever made the change. Amount edits and deletions don't: the cash was taken, and the
+   * drawer figure keeps it (the change is in the activity log; a real correction is a Cash out entry).
+   */
+  const switchPaymentCash = (old: CustomerTransaction, next: CustomerTransaction) => {
+    if (old.type !== 'payment') return;
+    const wasCash = old.paymentMethod === 'cash';
+    const isCash = next.paymentMethod === 'cash';
+    if (wasCash === isCash) return;
+    // Only cash that really went into a drawer can be taken out again.
+    if (wasCash && !cashMovementsRef.current.some((m) => m.customerTransactionId === old.id && m.kind === 'customer_payment' && m.type === 'in')) return;
+    const shift = findOpenShift(cashShiftsRef.current, user?.id, getTill().id);
+    const amount = wasCash ? old.amount : next.amount;
+    if (!shift) {
+      toast.warning(`No shift is open, so the Rs ${amount.toLocaleString('en-PK')} that moved ${wasCash ? 'out of' : 'into'} the drawer is not counted in any cash drawer.`);
+      return;
+    }
+    recordCashMovement({
+      shiftId: shift.id,
+      type: wasCash ? 'out' : 'in',
+      kind: 'customer_payment',
+      amount,
+      reason: wasCash ? 'Payment changed from cash to card' : 'Payment changed from card to cash',
+      customerTransactionId: old.id,
+    });
+  };
+
   const updateCustomerTransaction = (
     id: string,
     updates: { amount?: number; description?: string; paymentMethod?: 'cash' | 'card'; date?: string }
@@ -3752,12 +4763,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     customerTransactionsRef.current = customerTransactionsRef.current.map((t) => (t.id === id ? next : t));
     setCustomerTransactions((prev) => prev.map((t) => (t.id === id ? next : t)));
+    switchPaymentCash(old, next);
+    logActivity(
+      'ledger_edited',
+      'customer_entry',
+      id,
+      `Edited ${old.type} entry of ${customersRef.current.find((c) => c.id === old.customerId)?.name ?? 'a customer'}: ${rs(old.amount)} ${old.paymentMethod ?? ''} -> ${rs(next.amount)} ${next.paymentMethod ?? ''}`.replace(/\s+/g, ' ').trim(),
+      {
+        customerId: old.customerId,
+        before: { amount: old.amount, method: old.paymentMethod ?? null, description: old.description, at: old.createdAt },
+        after: { amount: next.amount, method: next.paymentMethod ?? null, description: next.description, at: next.createdAt },
+      }
+    );
     setCustomers((prev) =>
       prev.map((c) => (c.id === old.customerId ? applyCustomerLedger(c, { removed: [old], added: [next] }) : c))
     );
 
     // The customer's totals follow from the edited entry in the database.
-    if (import.meta.env.VITE_SUPABASE_URL && Object.keys(dbUpdates).length > 0) {
+    if (CLOUD_URL && Object.keys(dbUpdates).length > 0) {
       enqueuePendingSync('customer_transaction_update', { id, dbUpdates });
     }
     return true;
@@ -3774,8 +4797,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     customerTransactionsRef.current = customerTransactionsRef.current.filter((t) => t.id !== id);
     setCustomerTransactions((prev) => prev.filter((t) => t.id !== id));
     setCustomers((prev) => prev.map((c) => (c.id === old.customerId ? applyCustomerLedger(c, { removed: [old] }) : c)));
+    logActivity(
+      'ledger_deleted',
+      'customer_entry',
+      id,
+      `Deleted ${old.type} entry of ${customersRef.current.find((c) => c.id === old.customerId)?.name ?? 'a customer'}: ${rs(old.amount)}${old.paymentMethod ? ` (${old.paymentMethod})` : ''} - ${old.description}`,
+      { customerId: old.customerId, amount: old.amount, method: old.paymentMethod ?? null, description: old.description, at: old.createdAt }
+    );
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // The customer's totals follow from the removed entry in the database.
       enqueuePendingSync('customer_transaction_delete', { id, customerId: old.customerId });
     }
@@ -3783,7 +4813,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   };
 
   const getCustomerTransactions = (customerId: string) => {
-    return customerTransactions.filter((t) => t.customerId === customerId);
+    return transactionsOfCustomer(customerTransactions, customerId);
   };
 
   const addCustomerReminder = (
@@ -3813,7 +4843,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     customerRemindersRef.current = [reminder, ...customerRemindersRef.current];
     setCustomerReminders((prev) => [reminder, ...prev]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('customer_reminder_add', { reminder });
     }
     return true;
@@ -3832,7 +4862,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       prev.map((reminder) => (reminder.id === id ? { ...reminder, ...changes } : reminder))
     );
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (changes.frequency !== undefined) dbUpdates.frequency = changes.frequency;
       if (changes.nextReminderDate !== undefined) dbUpdates.next_reminder_date = changes.nextReminderDate;
@@ -3850,7 +4880,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     customerRemindersRef.current = customerRemindersRef.current.filter((r) => r.id !== id);
     setCustomerReminders((prev) => prev.filter((reminder) => reminder.id !== id));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('customer_reminder_delete', { id });
     }
   };
@@ -3890,7 +4920,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     suppliersRef.current = [newSupplier, ...suppliersRef.current];
     setSuppliers((prev) => [newSupplier, ...prev]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('supplier_add', { supplier: newSupplier });
     }
   };
@@ -3900,7 +4930,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const { id: _id, createdAt: _createdAt, totalPurchased: _purchased, totalPaid: _paid, balance: _balance, ...details } = updates;
     setSuppliers((prev) => prev.map((s) => (s.id === id ? { ...s, ...details } : s)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (details.name !== undefined) dbUpdates.name = details.name;
       if (details.phone !== undefined) dbUpdates.phone = details.phone;
@@ -3914,7 +4944,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   };
 
   // The database also deletes the supplier's purchases, payments and payment schedules.
-  const deleteSupplier = (id: string) => {
+  const deleteSupplier = (id: string): boolean => {
+    const supplier = suppliersRef.current.find((s) => s.id === id);
+    if (supplier && Math.abs(supplier.balance) >= 0.005) {
+      toast.error(`${supplier.name} has a balance of ${rs(supplier.balance)}. Settle it before deleting the supplier.`);
+      return false;
+    }
+    if (supplier) {
+      logActivity('supplier_deleted', 'supplier', id, `Deleted supplier ${supplier.name}`, {
+        name: supplier.name,
+        totalPurchased: supplier.totalPurchased,
+        totalPaid: supplier.totalPaid,
+      });
+    }
     suppliersRef.current = suppliersRef.current.filter((s) => s.id !== id);
     supplierPurchasesRef.current = supplierPurchasesRef.current.filter((p) => p.supplierId !== id);
     supplierPaymentSchedulesRef.current = supplierPaymentSchedulesRef.current.filter((s) => s.supplierId !== id);
@@ -3922,12 +4964,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSupplierPurchases((prev) => prev.filter((p) => p.supplierId !== id));
     setSupplierPaymentSchedules((prev) => prev.filter((s) => s.supplierId !== id));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('supplier_delete', { id });
     }
+    return true;
   };
 
-  const getSupplierById = (id: string) => suppliers.find((s) => s.id === id);
+  const getSupplierById = (id: string) => supplierById(suppliers, id);
 
   // Supplier ledger amounts are signed: purchases are positive, payments to the supplier negative.
   const isValidSupplierAmount = (amount: number) => isValidAmount(Math.abs(amount));
@@ -3960,7 +5003,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSupplierPurchases((prev) => [newPurchase, ...prev]);
     setSuppliers((prev) => prev.map((s) => (s.id === newPurchase.supplierId ? applySupplierLedger(s, { added: [newPurchase] }) : s)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // The supplier's totals follow from the entry in the database.
       enqueuePendingSync('supplier_purchase_add', { purchase: newPurchase });
     }
@@ -3993,8 +5036,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       prev.map((s) => (s.id === old.supplierId ? applySupplierLedger(s, { removed: [old], added: [next] }) : s))
     );
 
+    logActivity(
+      'purchase_edited',
+      'supplier_entry',
+      id,
+      `Edited supplier entry "${old.description}": ${rs(Math.abs(old.amount))} -> ${rs(Math.abs(next.amount))}`,
+      { supplierId: old.supplierId, before: { amount: old.amount, description: old.description, date: old.purchaseDate }, after: { amount: next.amount, description: next.description, date: next.purchaseDate } }
+    );
     // The supplier's totals follow from the edited entry in the database.
-    if (import.meta.env.VITE_SUPABASE_URL && Object.keys(dbUpdates).length > 0) {
+    if (CLOUD_URL && Object.keys(dbUpdates).length > 0) {
       enqueuePendingSync('supplier_purchase_update', { id, dbUpdates });
     }
     return true;
@@ -4008,8 +5058,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     supplierPurchasesRef.current = supplierPurchasesRef.current.filter((p) => p.id !== id);
     setSupplierPurchases((prev) => prev.filter((p) => p.id !== id));
     setSuppliers((prev) => prev.map((s) => (s.id === old.supplierId ? applySupplierLedger(s, { removed: [old] }) : s)));
+    logActivity('purchase_deleted', 'supplier_entry', id, `Deleted supplier entry "${old.description}" (${rs(Math.abs(old.amount))})`, {
+      supplierId: old.supplierId,
+      amount: old.amount,
+      description: old.description,
+      date: old.purchaseDate,
+    });
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // The supplier's totals follow from the removed entry in the database.
       enqueuePendingSync('supplier_purchase_delete', { id, supplierId: old.supplierId });
     }
@@ -4059,21 +5115,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const batches: StockBatch[] = [];
 
     for (const item of input.items) {
-      const quantity = Math.floor(item.quantity);
-      if (!Number.isFinite(quantity) || quantity <= 0) {
-        toast.error('Each item quantity must be at least 1');
-        return false;
-      }
-
       const product = productsRef.current.find((p) => p.id === item.productId);
       if (!product) {
         toast.error('One or more products were not found');
+        return false;
+      }
+      const quantity = roundQty(item.quantity);
+      const quantityIssue = quantityProblem(quantity, !!product.allowDecimal);
+      if (quantityIssue) {
+        toast.error(`${product.name}: ${quantityIssue}`);
         return false;
       }
 
       const unitCost = item.unitCost !== undefined ? item.unitCost : product.costPrice;
       if (!Number.isFinite(unitCost) || unitCost < 0) {
         toast.error('Unit cost must be a valid non-negative number');
+        return false;
+      }
+
+      if (item.expiryDate && !isSensibleExpiry(item.expiryDate)) {
+        toast.error(`${product.name}: the expiry date looks wrong. Check the year.`);
         return false;
       }
 
@@ -4142,8 +5203,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const product = changedProducts.get(batch.productId) ?? productsRef.current.find((p) => p.id === batch.productId)!;
       changedProducts.set(batch.productId, {
         ...product,
-        stockQuantity: product.stockQuantity + batch.quantityReceived,
-        costPrice: batch.unitCost,
+        stockQuantity: roundQty(product.stockQuantity + batch.quantityReceived),
+        // A free bonus row (cost 0) must not turn the product's cost into 0.
+        costPrice: batch.unitCost > 0 ? batch.unitCost : product.costPrice,
         expiryDate: expiryFor(product, nextBatches),
       });
     }
@@ -4154,9 +5216,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSuppliers((prev) => prev.map((s) => (s.id === supplier.id ? applySupplierLedger(s, { added: ledgerEntries }) : s)));
 
     // Uploaded in the background through the sync queue.
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('supplier_stock_receive_batch', {
-        productUpserts: [...changedProducts.values()],
+        // Only the two things that change on the product; stock arrives as movements.
+        productPatches: [...changedProducts.values()].map((p) => ({
+          productId: p.id,
+          costPrice: p.costPrice,
+          expiryDate: p.expiryDate ?? null,
+        })),
         batches,
         stockMovements: batches.map((b) => ({
           id: generateId(),
@@ -4202,7 +5269,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   };
 
   const getSupplierPurchases = (supplierId: string) =>
-    supplierPurchases.filter((p) => p.supplierId === supplierId);
+    purchasesOfSupplier(supplierPurchases, supplierId);
 
   const addSupplierPaymentSchedule = (
     schedule: Omit<SupplierPaymentSchedule, 'id' | 'createdAt' | 'isActive' | 'lastPaidAt'>
@@ -4231,7 +5298,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     supplierPaymentSchedulesRef.current = [newSchedule, ...supplierPaymentSchedulesRef.current];
     setSupplierPaymentSchedules((prev) => [newSchedule, ...prev]);
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('supplier_schedule_add', { schedule: newSchedule });
     }
     return true;
@@ -4255,7 +5322,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       prev.map((s) => (s.id === id ? { ...s, ...changes } : s))
     );
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       const dbUpdates: Record<string, unknown> = {};
       if (changes.frequency !== undefined) dbUpdates.frequency = changes.frequency;
       if (changes.nextPaymentDate !== undefined) dbUpdates.next_payment_date = changes.nextPaymentDate;
@@ -4274,7 +5341,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     supplierPaymentSchedulesRef.current = supplierPaymentSchedulesRef.current.filter((s) => s.id !== id);
     setSupplierPaymentSchedules((prev) => prev.filter((s) => s.id !== id));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       enqueuePendingSync('supplier_schedule_delete', { id });
     }
   };
@@ -4315,7 +5382,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSupplierPurchases((prev) => [paymentEntry, ...prev]);
     setSuppliers((prev) => prev.map((s) => (s.id === supplier.id ? applySupplierLedger(s, { added: [paymentEntry] }) : s)));
 
-    if (import.meta.env.VITE_SUPABASE_URL) {
+    if (CLOUD_URL) {
       // The supplier's totals follow from the entry in the database.
       enqueuePendingSync('supplier_payment_add', { purchase: paymentEntry });
     }
@@ -4329,18 +5396,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   // Helper to add credit transaction when creating credit order. (Always uploaded: it used to be
   // skipped when the customer was not in this render's list, e.g. one added a moment before.)
-  const addCreditTransaction = async (customerId: string, orderId: string, amount: number) => {
-    postOrderLedgerEntry({
-      customerId,
-      orderId,
-      type: 'credit',
-      amount,
-      description: `Credit sale - Order #${billNumber(orderId)}`,
-    });
+  const addCreditTransaction = async (customerId: string, orderId: string, amount: number, collect?: CustomerTransaction[]) => {
+    postOrderLedgerEntry(
+      {
+        customerId,
+        orderId,
+        type: 'credit',
+        amount,
+        description: `Credit sale - Order #${billNumber(orderId)}`,
+      },
+      collect
+    );
   };
 
   const manualSync = useCallback(async () => {
-    if (!import.meta.env.VITE_SUPABASE_URL) {
+    if (!CLOUD_URL) {
       toast.error('Supabase is not configured.');
       return;
     }
@@ -4381,6 +5451,262 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (result.synced === 0) toast.success('Everything is up to date.');
   }, [processPendingSyncQueue, user, updateQueue, checkShiftsReady]);
 
+  const removeBatchStock: StoreContextType['removeBatchStock'] = ({ batchId, quantity, kind, reason, note }) => {
+    const batch = stockBatchesRef.current.find((b) => b.id === batchId);
+    const plan = planBatchRemoval(batch, quantity, !!productsRef.current.find((p) => p.id === batch?.productId)?.allowDecimal);
+    if (!plan.ok || !batch) {
+      toast.error(plan.error ?? 'That could not be done.');
+      return false;
+    }
+    if (kind === 'writeoff' && reason === 'Other' && !note?.trim()) {
+      toast.error('Write what happened to the stock.');
+      return false;
+    }
+    const product = productsRef.current.find((p) => p.id === batch.productId);
+    const supplier = suppliersRef.current.find((s) => s.id === batch.supplierId);
+    const label = kind === 'writeoff' ? `Write-off (${reason})` : `Returned to ${supplier?.name ?? 'supplier'}`;
+    moveStock(batch.productId, plan.moves, note?.trim() ? `${label}: ${note.trim()}` : label);
+    logActivity(
+      kind === 'writeoff' ? 'stock_written_off' : 'stock_returned',
+      'product',
+      batch.productId,
+      `${product?.name ?? 'Product'}: ${quantity} unit${quantity === 1 ? '' : 's'} ${kind === 'writeoff' ? `written off (${reason})` : `returned to ${supplier?.name ?? 'the supplier'}`}${note?.trim() ? `. ${note.trim()}` : ''}`,
+      {
+        batchId,
+        quantity,
+        reason,
+        note: note?.trim() || null,
+        supplierId: batch.supplierId ?? null,
+        costValue: Math.round(quantity * batch.unitCost * 100) / 100,
+      }
+    );
+    toast.success(kind === 'writeoff' ? 'Stock written off' : 'Return recorded');
+    return true;
+  };
+
+  /** Uploads rows of one table in big chunks instead of one queue entry per row. */
+  const enqueueRowChunks = (table: string, rows: unknown[], ignoreDuplicates = false) => {
+    for (let i = 0; i < rows.length; i += 200) {
+      enqueuePendingSync('db_writes', {
+        writes: [{ table, kind: 'upsert', rows: rows.slice(i, i + 200), ignoreDuplicates }],
+      });
+    }
+  };
+
+  const importProducts: StoreContextType['importProducts'] = (rows) => {
+    if (rows.length === 0) return 0;
+    const taken = new Set(productsRef.current.map((p) => p.sku.trim().toLowerCase()));
+    const fresh = rows.filter((r) => !taken.has(r.sku.trim().toLowerCase()));
+    if (fresh.length === 0) return 0;
+
+    const products: Product[] = fresh.map((r) => ({
+      id: generateId(),
+      sku: r.sku,
+      name: r.name,
+      description: r.description,
+      categoryId: r.categoryId,
+      unitId: r.unitId,
+      costPrice: r.costPrice,
+      sellingPrice: r.sellingPrice,
+      stockQuantity: 0,
+      lowStockThreshold: r.lowStock,
+      expiryDate: r.expiryDate,
+      barcode: r.barcode,
+      barcodeEnabled: !!r.barcode,
+    }));
+    productsRef.current = [...productsRef.current, ...products];
+    setProducts((prev) => [...prev, ...products]);
+
+    if (CLOUD_URL) {
+      // Stock is left out: the opening stock goes up as stock movements below.
+      enqueueRowChunks(
+        'products',
+        products.map((p) => ({
+          id: p.id,
+          sku: p.sku,
+          name: p.name,
+          description: p.description,
+          category_id: p.categoryId,
+          unit_id: p.unitId,
+          cost_price: p.costPrice,
+          selling_price: p.sellingPrice,
+          low_stock_threshold: p.lowStockThreshold,
+          expiry_date: p.expiryDate || null,
+          barcode: p.barcode || null,
+          barcode_enabled: p.barcodeEnabled,
+        }))
+      );
+    }
+
+    // Opening stock: an empty batch per product first, then all the units move in together.
+    const receivedAt = new Date().toISOString();
+    const batches: StockBatch[] = [];
+    const entries: Array<{ productId: string; moves: StockMove[]; reason: string }> = [];
+    products.forEach((p, i) => {
+      const quantity = fresh[i].stock;
+      if (quantity <= 0) return;
+      const batch: StockBatch = {
+        id: openingBatchId(p.id),
+        productId: p.id,
+        unitCost: p.costPrice,
+        quantityReceived: quantity,
+        quantityRemaining: 0,
+        expiryDate: p.expiryDate,
+        receivedAt,
+      };
+      batches.push(batch);
+      entries.push({ productId: p.id, moves: [{ batchId: batch.id, unitCost: batch.unitCost, delta: quantity }], reason: 'Opening stock (import)' });
+    });
+    if (batches.length > 0) {
+      stockBatchesRef.current = [...stockBatchesRef.current, ...batches];
+      setStockBatches((prev) => [...prev, ...batches]);
+      saveStockBatches(batches);
+      const collected: StockMovement[] = [];
+      moveStockMany(entries, undefined, collected);
+      for (let i = 0; i < collected.length; i += 200) {
+        enqueuePendingSync('stock_movements', { movements: collected.slice(i, i + 200) });
+      }
+    }
+    logActivity('products_imported', 'product', undefined, `Imported ${products.length} product${products.length === 1 ? '' : 's'} from a file`, {
+      count: products.length,
+      withOpeningStock: batches.length,
+    });
+    return products.length;
+  };
+
+  const importCustomers: StoreContextType['importCustomers'] = (rows) => {
+    if (rows.length === 0) return 0;
+    const now = new Date().toISOString();
+    const created: Customer[] = [];
+    const ledger: CustomerTransaction[] = [];
+    for (const r of rows) {
+      let customer: Customer = {
+        id: generateId(),
+        name: r.name,
+        phone: r.phone,
+        address: r.address,
+        nic: r.nic,
+        creditLimit: r.creditLimit,
+        createdAt: now,
+        totalCredit: 0,
+        totalPaid: 0,
+        balance: 0,
+      };
+      if (r.openingBalance) {
+        const entry: CustomerTransaction = {
+          id: generateId(),
+          customerId: customer.id,
+          type: 'credit',
+          amount: r.openingBalance,
+          description: 'Opening balance',
+          createdAt: now,
+        };
+        ledger.push(entry);
+        customer = applyCustomerLedger(customer, { added: [entry] });
+      }
+      created.push(customer);
+    }
+    customersRef.current = [...customersRef.current, ...created];
+    setCustomers((prev) => [...prev, ...created]);
+    if (ledger.length > 0) {
+      customerTransactionsRef.current = [...customerTransactionsRef.current, ...ledger];
+      setCustomerTransactions((prev) => [...prev, ...ledger]);
+    }
+
+    if (CLOUD_URL) {
+      enqueueRowChunks(
+        'customers',
+        created.map((c) => ({
+          id: c.id,
+          name: c.name,
+          phone: c.phone,
+          address: c.address,
+          nic: c.nic ?? null,
+          credit_limit: c.creditLimit ?? null,
+          created_at: c.createdAt,
+        }))
+      );
+      // The customer's totals follow from these entries in the database.
+      enqueueRowChunks('customer_transactions', ledger.map(customerTransactionRow));
+    }
+    logActivity('customers_imported', 'customer', undefined, `Imported ${created.length} customer${created.length === 1 ? '' : 's'} from a file`, {
+      count: created.length,
+      openingBalances: ledger.length,
+      openingBalanceTotal: Math.round(ledger.reduce((s, t) => s + t.amount, 0) * 100) / 100,
+    });
+    return created.length;
+  };
+
+  const renameSkuOfFailedProduct = (changeId: string, sku: string): boolean => {
+    const clean = sku.trim();
+    if (!clean) {
+      toast.error('Enter a SKU.');
+      return false;
+    }
+    const op = pendingSyncOpsRef.current.find((o) => o.id === changeId && o.type === 'product_add');
+    const product = (op?.payload as { newProduct?: Product } | undefined)?.newProduct;
+    if (!op || !product) {
+      toast.error('That change is no longer waiting.');
+      return false;
+    }
+    if (productsRef.current.some((p) => p.id !== product.id && p.sku.toLowerCase() === clean.toLowerCase())) {
+      toast.error('This PC already has a product with that SKU. Choose another.');
+      return false;
+    }
+    productsRef.current = productsRef.current.map((p) => (p.id === product.id ? { ...p, sku: clean } : p));
+    setProducts((prev) => prev.map((p) => (p.id === product.id ? { ...p, sku: clean } : p)));
+    updateQueue((ops) =>
+      ops.map((o) =>
+        o.id === changeId
+          ? { ...o, payload: { ...(o.payload as object), newProduct: { ...product, sku: clean } }, parked: false, retryCount: 0, lastError: undefined }
+          : o
+      )
+    );
+    scheduleSync(0);
+    return true;
+  };
+
+  const discardFailedChange = (changeId: string): boolean => {
+    if (user?.role !== 'admin') {
+      toast.error('Only an admin can discard an unsent change.');
+      return false;
+    }
+    const op = pendingSyncOpsRef.current.find((o) => o.id === changeId && o.parked);
+    if (!op) {
+      toast.error('That change is no longer waiting.');
+      return false;
+    }
+    logActivity('sync_change_discarded', 'sync', changeId, `Gave up uploading: ${describeSyncOp(op.type)} (${op.lastError ?? 'rejected by the database'})`, {
+      type: op.type,
+      error: op.lastError ?? null,
+      since: op.createdAt,
+    });
+    updateQueue((ops) => ops.filter((o) => o.id !== changeId));
+    toast.success('Change discarded. It stays on this PC only; a repair from the cloud will remove it.');
+    return true;
+  };
+
+  const forceCloudRefresh = useCallback(async () => {
+    if (!user) return;
+    await processPendingSyncQueue();
+    // Keep what is on this PC before it is replaced, so the choice can be undone.
+    if (backupsAvailable()) {
+      try {
+        await runBackup('before-cloud');
+      } catch {
+        toast.error('Could not save a backup first, so the cloud copy was not applied.');
+        return;
+      }
+    }
+    const applied = await refreshFromCloudRef.current({ force: true });
+    if (applied) {
+      // The replaced data no longer contains what these were about (it is in the backup just made).
+      if (pendingSyncOpsRef.current.some((op) => op.parked)) updateQueue((ops) => ops.filter((op) => !op.parked));
+      toast.success('This PC now matches the cloud copy.');
+    }
+    else toast.error('Could not replace this PC\'s data with the cloud copy. Check the connection and that nothing is waiting to upload, then try again.');
+  }, [user, processPendingSyncQueue, updateQueue]);
+
   // `shiftsDb` is read so the counts below follow the database becoming ready for shifts.
   const shiftsWaiting = shiftsDb === 'ready' ? 0 : pendingSyncOps.filter((op) => !op.parked && isShiftOp(op)).length;
   const syncStatus: SyncStatus = {
@@ -4394,11 +5720,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     shiftsNeedDbUpdate: shiftsDb === 'missing',
     shiftsWaiting,
     live: isLive,
+    failedChanges: pendingSyncOps
+      .filter((op) => op.parked)
+      .map((op): FailedChange => {
+        const clash =
+          op.type === 'product_add' && /products_sku_unique|duplicate key.*sku/i.test(op.lastError ?? '')
+            ? (op.payload as { newProduct?: Product }).newProduct
+            : undefined;
+        return {
+          id: op.id,
+          label: describeSyncOp(op.type),
+          error: op.lastError,
+          since: op.createdAt,
+          renameSku: clash ? { productName: clash.name, sku: clash.sku } : undefined,
+        };
+      }),
+    cloudCopyRefused,
   };
 
-  return (
-    <StoreContext.Provider
-      value={{
+  const storeValue: StoreContextType = {
         products,
         addProduct,
         updateProduct,
@@ -4422,6 +5762,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         deleteCustomer,
         getCustomerById,
         addCustomerPayment,
+        addCustomerCredit,
         updateCustomerTransaction,
         deleteCustomerTransaction,
         getCustomerTransactions,
@@ -4459,6 +5800,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         orderItems,
         orderEditLogs,
         createOrder,
+        getExpiredStockIssue,
         updateOrder,
         updateOrderFull,
         cancelOrder,
@@ -4485,6 +5827,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         calculateSubtotal,
         calculateTax,
         calculateTotal,
+        calculateRounding,
+        getCartTotals,
         calculateItemDiscount,
         calculateGlobalDiscountAmount,
         cashShifts,
@@ -4495,10 +5839,69 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         closeShift,
         getShiftSummary,
         manualSync,
+        forceCloudRefresh,
+        ensureBillsLoaded,
+        renameSkuOfFailedProduct,
+        discardFailedChange,
+        removeBatchStock,
+        importProducts,
+        importCustomers,
         syncStatus,
-      }}
-    >
-      {children}
+  };
+
+  // Published in narrow pieces too (see storeSlices.ts), each rebuilt only when its own data changes.
+  const latestStore = useRef(storeValue);
+  latestStore.current = storeValue;
+  const actions = useMemo(() => createStableActions(storeValue, latestStore), []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const cartSlice = useMemo<CartSlice>(
+    () => ({
+      cart,
+      globalDiscount,
+      globalDiscountType,
+      cartTaxRate,
+      heldCarts,
+      calculateSubtotal,
+      calculateTax,
+      calculateTotal,
+      calculateRounding,
+      getCartTotals,
+      calculateItemDiscount,
+      calculateGlobalDiscountAmount,
+    }),
+    [cart, globalDiscount, globalDiscountType, cartTaxRate, heldCarts] // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  const catalogSlice = useMemo<CatalogSlice>(
+    () => ({ products, units, categories, stockBatches, supplierExchanges }),
+    [products, units, categories, stockBatches, supplierExchanges]
+  );
+  const salesSlice = useMemo<SalesSlice>(() => ({ orders, orderItems, orderEditLogs }), [orders, orderItems, orderEditLogs]);
+  const ledgersSlice = useMemo<LedgersSlice>(
+    () => ({ customers, customerTransactions, customerReminders, suppliers, supplierPurchases, supplierPaymentSchedules }),
+    [customers, customerTransactions, customerReminders, suppliers, supplierPurchases, supplierPaymentSchedules]
+  );
+  const shiftSlice = useMemo<ShiftSlice>(() => ({ cashShifts, cashMovements, currentShift }), [cashShifts, cashMovements, currentShift]);
+  const settingsSlice = useMemo<SettingsSlice>(() => ({ settings }), [settings]);
+  const syncValue = JSON.stringify(syncStatus);
+  const syncSlice = useMemo<SyncSlice>(() => ({ syncStatus }), [syncValue]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  return (
+    <StoreContext.Provider value={storeValue}>
+      <ActionsContext.Provider value={actions}>
+        <CartContext.Provider value={cartSlice}>
+          <CatalogContext.Provider value={catalogSlice}>
+            <SalesContext.Provider value={salesSlice}>
+              <LedgersContext.Provider value={ledgersSlice}>
+                <ShiftContext.Provider value={shiftSlice}>
+                  <SettingsContext.Provider value={settingsSlice}>
+                    <SyncContext.Provider value={syncSlice}>{children}</SyncContext.Provider>
+                  </SettingsContext.Provider>
+                </ShiftContext.Provider>
+              </LedgersContext.Provider>
+            </SalesContext.Provider>
+          </CatalogContext.Provider>
+        </CartContext.Provider>
+      </ActionsContext.Provider>
     </StoreContext.Provider>
   );
 }

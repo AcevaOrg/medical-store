@@ -1,8 +1,11 @@
+import { orderItemUnits } from '@/lib/packs';
+import { amountPaidBy, paymentParts, paymentSummary } from '@/lib/payments';
 import type {
   Category,
   Customer,
   CustomerTransaction,
   Order,
+  OrderEditLog,
   OrderItem,
   Product,
   StockBatch,
@@ -12,6 +15,7 @@ import type {
 import { getOrderBreakdown } from '@/lib/orderMath';
 import { parseLocalDate, toLocalISODate, todayLocal } from '@/lib/dates';
 import { isExchangeOrder } from '@/lib/exchange';
+import { roundQty } from '@/lib/quantity';
 import { isCreditReversal } from '@/lib/ledger';
 
 export { isCreditReversal };
@@ -156,7 +160,7 @@ function toRows(map: Map<string, Acc>): ProfitRow[] {
       key,
       label: a.label,
       orders: a.orders.size,
-      quantity: round2(a.quantity),
+      quantity: roundQty(a.quantity),
       sales,
       cost,
       profit,
@@ -165,9 +169,21 @@ function toRows(map: Map<string, Acc>): ProfitRow[] {
   });
 }
 
-export function paymentLabel(order: Pick<Order, 'paymentMethod' | 'transferType'>): string {
+export function paymentLabel(order: Pick<Order, 'paymentMethod' | 'transferType'> & Partial<Pick<Order, 'payments' | 'totalAmount'>>): string {
+  if (order.paymentMethod === 'split' && order.payments) return paymentSummary({ ...order, totalAmount: order.totalAmount ?? 0 });
   const method = order.paymentMethod.charAt(0).toUpperCase() + order.paymentMethod.slice(1);
   return order.transferType ? `${method} (${order.transferType})` : method;
+}
+
+/** The local day each bill was cancelled, from the edit log (the last "cancelled" entry wins). */
+export function cancellationDays(logs: OrderEditLog[]): Map<string, string> {
+  const latest = new Map<string, string>();
+  for (const log of logs) {
+    if (!/cancelled/i.test(log.changesSummary)) continue;
+    const prev = latest.get(log.orderId);
+    if (!prev || Date.parse(log.editedAt) > Date.parse(prev)) latest.set(log.orderId, log.editedAt);
+  }
+  return new Map([...latest].map(([id, at]) => [id, dayOf(at)]));
 }
 
 export function buildSalesProfitReport(args: {
@@ -179,8 +195,11 @@ export function buildSalesProfitReport(args: {
   customerTransactions: CustomerTransaction[];
   suppliers?: Supplier[];
   stockBatches?: StockBatch[];
+  /** Used to date a cancellation by the day it was cancelled, not the day the bill was made. */
+  orderEditLogs?: OrderEditLog[];
 }): SalesProfitReport {
-  const { range, orders, orderItems, products, categories, customerTransactions, suppliers = [], stockBatches = [] } = args;
+  const { range, orders, orderItems, products, categories, customerTransactions, suppliers = [], stockBatches = [], orderEditLogs = [] } = args;
+  const cancelDay = cancellationDays(orderEditLogs);
   const batchById = new Map(stockBatches.map((b) => [b.id, b]));
 
   const itemsByOrder = new Map<string, OrderItem[]>();
@@ -220,17 +239,18 @@ export function buildSalesProfitReport(args: {
   let missingCostLines = 0;
 
   for (const order of orders) {
-    const day = dayOf(order.createdAt);
-    if (!inRange(day, range)) continue;
     const exchange = isExchangeOrder(order);
     if (order.status === 'refunded') {
-      // A cancelled exchange never happened as far as the figures go; it is not a cancelled bill.
-      if (!exchange) {
+      // Counted on the day it was cancelled (a bill made last week and cancelled today is today's
+      // cancellation). A cancelled exchange never happened as far as the figures go.
+      if (!exchange && inRange(cancelDay.get(order.id) ?? dayOf(order.createdAt), range)) {
         cancelledOrders += 1;
         cancelledAmount += order.totalAmount;
       }
       continue;
     }
+    const day = dayOf(order.createdAt);
+    if (!inRange(day, range)) continue;
 
     const items = itemsByOrder.get(order.id) || [];
     const breakdown = getOrderBreakdown(order, items);
@@ -247,13 +267,16 @@ export function buildSalesProfitReport(args: {
     tax += order.taxAmount;
     cardFees += breakdown.cardFee;
     billed += order.totalAmount;
-    if (order.paymentMethod === 'credit') creditSales += order.totalAmount;
+    creditSales += amountPaidBy(order, 'credit');
 
-    const payKey = paymentLabel(order);
-    const pay = byPayment.get(payKey) || { method: payKey, orders: 0, amount: 0 };
-    if (!exchange) pay.orders += 1;
-    pay.amount += order.totalAmount;
-    byPayment.set(payKey, pay);
+    // A split bill counts once in each way it was paid.
+    for (const part of paymentParts(order)) {
+      const payKey = paymentLabel({ paymentMethod: part.method, transferType: part.transferType });
+      const pay = byPayment.get(payKey) || { method: payKey, orders: 0, amount: 0 };
+      if (!exchange) pay.orders += 1;
+      pay.amount += part.amount;
+      byPayment.set(payKey, pay);
+    }
 
     // Spread the cart-wide discount over the lines, so per-product sales add up to net sales.
     // An exchange has no cart-wide discount (every line already carries its full discount) and its
@@ -268,7 +291,7 @@ export function buildSalesProfitReport(args: {
       let unitCost = item.unitCostAtSale;
       if (unitCost === undefined || unitCost === null) {
         if (product) {
-          unitCost = product.costPrice;
+          unitCost = product.costPrice * (item.unitsPerPack ?? 1); // of a whole pack on a pack line
           estimatedCostLines += 1;
         } else {
           unitCost = 0;
@@ -278,15 +301,17 @@ export function buildSalesProfitReport(args: {
       const lineCost = unitCost * item.quantity;
       const lineSales = lineNets[idx] * factor;
       orderCost += lineCost;
-      itemsSold += item.quantity;
+      // Reports count single units: a pack line is its packs times the units in each.
+      const units = orderItemUnits(item);
+      itemsSold += units;
       if (exchange && item.quantity < 0) {
-        returnedItems -= item.quantity;
+        returnedItems -= units;
         returnsNet -= lineSales;
       }
 
-      addTo(byProduct, item.productId || item.productName, item.productName, billId, item.quantity, lineSales, lineCost);
+      addTo(byProduct, item.productId || item.productName, product?.name ?? item.productName, billId, units, lineSales, lineCost);
       const catId = product?.categoryId || '';
-      addTo(byCategory, catId || 'none', categoryName.get(catId) || 'Uncategorised', billId, item.quantity, lineSales, lineCost);
+      addTo(byCategory, catId || 'none', categoryName.get(catId) || 'Uncategorised', billId, units, lineSales, lineCost);
 
       // A line's money is shared between suppliers by the units each one's batches gave.
       const allocations = item.quantity !== 0 ? item.batchAllocations || [] : [];
@@ -302,7 +327,7 @@ export function buildSalesProfitReport(args: {
       const productKey = item.productId || item.productName;
       for (const s of shares) {
         addTo(bySupplier, s.supplierKey, supplierLabel(s.supplierKey, suppliers), billId, s.quantity, s.sales, s.cost);
-        addTo(byProductSupplier, `${productKey}|${s.supplierKey}`, item.productName, billId, s.quantity, s.sales, s.cost);
+        addTo(byProductSupplier, `${productKey}|${s.supplierKey}`, product?.name ?? item.productName, billId, s.quantity, s.sales, s.cost);
       }
     });
 
@@ -476,6 +501,66 @@ export interface OutstandingRow {
   daysSincePayment: number | null;
 }
 
+export interface OpenCredit {
+  orderId?: string;
+  day: string;
+  remaining: number;
+}
+
+/**
+ * The credit still unpaid for one customer, entry by entry. A payment pays off the oldest credit
+ * first. A "Credit reversal" (a cancelled or edited bill) comes off its own bill's credit first and
+ * is never counted as a payment; a negative reversal (an exchange that cost more on account) adds credit.
+ */
+export function openCreditEntries(transactions: CustomerTransaction[]): OpenCredit[] {
+  const txs = transactions.slice().sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const open: OpenCredit[] = [];
+  const payOff = (amount: number, first?: (o: OpenCredit) => boolean) => {
+    let left = amount;
+    if (first) {
+      for (const o of open) {
+        if (left <= 0) break;
+        if (!first(o)) continue;
+        const take = Math.min(left, o.remaining);
+        o.remaining -= take;
+        left -= take;
+      }
+    }
+    for (const o of open) {
+      if (left <= 0) break;
+      const take = Math.min(left, o.remaining);
+      o.remaining -= take;
+      left -= take;
+    }
+  };
+  for (const t of txs) {
+    const day = dayOf(t.createdAt);
+    if (t.type === 'credit') open.push({ orderId: t.orderId, day, remaining: t.amount });
+    else if (isCreditReversal(t)) {
+      if (t.amount < 0) open.push({ orderId: t.orderId, day, remaining: -t.amount });
+      else payOff(t.amount, t.orderId ? (o) => o.orderId === t.orderId : undefined);
+    } else payOff(t.amount);
+  }
+  return open.filter((o) => o.remaining > 0.0001);
+}
+
+/** Credit still unpaid on each bill (bill id -> amount), for bills paid on account. */
+export function creditRemainingByOrder(transactions: CustomerTransaction[]): Map<string, number> {
+  const byCustomer = new Map<string, CustomerTransaction[]>();
+  for (const t of transactions) {
+    const list = byCustomer.get(t.customerId);
+    if (list) list.push(t);
+    else byCustomer.set(t.customerId, [t]);
+  }
+  const remaining = new Map<string, number>();
+  for (const txs of byCustomer.values()) {
+    for (const o of openCreditEntries(txs)) {
+      if (o.orderId) remaining.set(o.orderId, (remaining.get(o.orderId) ?? 0) + o.remaining);
+    }
+  }
+  return remaining;
+}
+
 export function buildCustomerOutstanding(
   customers: Customer[],
   transactions: CustomerTransaction[],
@@ -493,25 +578,13 @@ export function buildCustomerOutstanding(
     if (!(c.balance > 0.5)) continue;
     const txs = (byCustomer.get(c.id) || []).slice().sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
-    // First-in, first-out: each payment pays off the oldest credit still open.
-    const open: { day: string; remaining: number }[] = [];
+    const open = openCreditEntries(txs);
     let lastCreditDate = '';
     let lastPaymentDate = '';
     for (const t of txs) {
       const day = dayOf(t.createdAt);
-      if (t.type === 'credit') {
-        open.push({ day, remaining: t.amount });
-        lastCreditDate = day;
-      } else {
-        if (!isCreditReversal(t)) lastPaymentDate = day;
-        let left = t.amount;
-        while (left > 0 && open.length > 0) {
-          const take = Math.min(left, open[0].remaining);
-          open[0].remaining -= take;
-          left -= take;
-          if (open[0].remaining <= 0.0001) open.shift();
-        }
-      }
+      if (t.type === 'credit') lastCreditDate = day;
+      else if (!isCreditReversal(t)) lastPaymentDate = day;
     }
 
     const ages = [0, 0, 0, 0];
@@ -724,7 +797,7 @@ export function buildStockReport(args: {
     const day = orderDay.get(item.orderId);
     if (!day) continue;
     if (item.quantity > 0 && day > (lastSold.get(item.productId) || '')) lastSold.set(item.productId, day);
-    if (daysBetween(day, today) < slowDays) recent.set(item.productId, (recent.get(item.productId) || 0) + item.quantity);
+    if (daysBetween(day, today) < slowDays) recent.set(item.productId, (recent.get(item.productId) || 0) + orderItemUnits(item));
   }
 
   let costValue = 0;

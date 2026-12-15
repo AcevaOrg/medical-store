@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { format } from 'date-fns';
 import { toast } from 'sonner';
 import { ArrowLeftRight, Banknote, Building2, CreditCard, Minus, Plus, Smartphone, Trash2, Undo2, User, UserCheck } from 'lucide-react';
+import { CustomerPicker } from '@/components/pos/CustomerPicker';
 import { useStore } from '@/contexts/useStore';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -19,7 +20,9 @@ import {
   type ExchangeNewItem,
   type ExchangeReturn,
 } from '@/lib/exchange';
-import type { Order, PaymentMethod, Product, TransferType } from '@/types/pos';
+import type { Order, PayMethod, Product, TransferType } from '@/types/pos';
+import { paymentSummary } from '@/lib/payments';
+import { roundQty } from '@/lib/quantity';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -67,8 +70,9 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
   const [returnQty, setReturnQty] = useState<Record<string, number>>({});
   const [newLines, setNewLines] = useState<NewLine[]>([]);
   const [search, setSearch] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(
-    order.paymentMethod === 'credit' && !originalCustomer ? 'cash' : order.paymentMethod
+  // The difference on a split bill is settled one way; cash unless the bill was a single other way.
+  const [paymentMethod, setPaymentMethod] = useState<PayMethod>(
+    order.paymentMethod === 'split' || (order.paymentMethod === 'credit' && !originalCustomer) ? 'cash' : order.paymentMethod
   );
   const [customerId, setCustomerId] = useState(originalCustomer?.id || '');
   const [amountTendered, setAmountTendered] = useState('');
@@ -111,7 +115,7 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
   const stockShort = (() => {
     if (settings.allowNegativeStock) return [];
     const need = new Map<string, number>();
-    for (const r of returns) if (r.item.productId) need.set(r.item.productId, (need.get(r.item.productId) || 0) - r.quantity);
+    for (const r of returns) if (r.item.productId) need.set(r.item.productId, (need.get(r.item.productId) || 0) - r.quantity * (r.item.unitsPerPack ?? 1));
     for (const n of newLines) need.set(n.productId, (need.get(n.productId) || 0) + n.quantity);
     return products.filter((p) => (need.get(p.id) || 0) > 0 && p.stockQuantity < (need.get(p.id) || 0)).map((p) => p.name);
   })();
@@ -174,8 +178,11 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
   const updateLine = (productId: string, changes: Partial<NewLine>) =>
     setNewLines((prev) => prev.map((l) => (l.productId === productId ? { ...l, ...changes } : l)));
 
-  const setQty = (itemId: string, qty: number, max: number) =>
-    setReturnQty((prev) => ({ ...prev, [itemId]: Math.max(0, Math.min(max, Math.floor(qty) || 0)) }));
+  // Goods sold by weight come back in fractions; everything else in whole units.
+  const allowsDecimal = (productId?: string, packed?: boolean) => !packed && !!products.find((p) => p.id === productId)?.allowDecimal;
+
+  const setQty = (itemId: string, qty: number, max: number, decimal = false) =>
+    setReturnQty((prev) => ({ ...prev, [itemId]: Math.max(0, Math.min(max, (decimal ? roundQty(qty) : Math.floor(qty)) || 0)) }));
 
   const confirm = async () => {
     if (problem || submittingRef.current) return;
@@ -226,7 +233,7 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
           Return / Exchange - Bill #{billNumber(order.id)}
         </DialogTitle>
         <DialogDescription>
-          Sold {format(new Date(order.createdAt), 'MMM dd, yyyy HH:mm')} - {money(order.totalAmount)} ({order.paymentMethod})
+          Sold {format(new Date(order.createdAt), 'MMM dd, yyyy HH:mm')} - {money(order.totalAmount)} ({paymentSummary(order, money)})
           {order.clientName ? ` - ${order.clientName}` : ''}
         </DialogDescription>
       </DialogHeader>
@@ -284,7 +291,7 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
                       title="Return one less"
                       className="w-6 h-6 rounded bg-muted hover:bg-muted/80 flex items-center justify-center text-muted-foreground hover:text-foreground disabled:opacity-40"
                       disabled={qty === 0}
-                      onClick={() => setQty(l.item.id, qty - 1, l.returnable)}
+                      onClick={() => setQty(l.item.id, qty - 1, l.returnable, allowsDecimal(l.item.productId, !!l.item.unitsPerPack))}
                     >
                       <Minus className="w-3 h-3" />
                     </button>
@@ -292,16 +299,17 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
                       type="number"
                       min={0}
                       max={l.returnable}
+                      step="any"
                       value={qty}
                       disabled={l.returnable === 0}
-                      onChange={(e) => setQty(l.item.id, parseInt(e.target.value), l.returnable)}
+                      onChange={(e) => setQty(l.item.id, Number(e.target.value), l.returnable, allowsDecimal(l.item.productId, !!l.item.unitsPerPack))}
                       className="w-12 h-7 text-center text-xs p-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                     />
                     <button
                       title="Return one more"
                       className="w-6 h-6 rounded bg-muted hover:bg-muted/80 flex items-center justify-center text-muted-foreground hover:text-foreground disabled:opacity-40"
                       disabled={qty >= l.returnable}
-                      onClick={() => setQty(l.item.id, qty + 1, l.returnable)}
+                      onClick={() => setQty(l.item.id, qty + 1, l.returnable, allowsDecimal(l.item.productId, !!l.item.unitsPerPack))}
                     >
                       <Plus className="w-3 h-3" />
                     </button>
@@ -373,21 +381,26 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
                     <button
                       title="Decrease quantity"
                       className="w-6 h-6 rounded bg-muted hover:bg-muted/80 flex items-center justify-center text-muted-foreground hover:text-foreground"
-                      onClick={() => updateLine(l.productId, { quantity: Math.max(1, l.quantity - 1) })}
+                      onClick={() => updateLine(l.productId, { quantity: allowsDecimal(l.productId) ? Math.max(0.001, roundQty(l.quantity - 1)) : Math.max(1, l.quantity - 1) })}
                     >
                       <Minus className="w-3 h-3" />
                     </button>
                     <Input
                       type="number"
-                      min={1}
+                      min={0}
+                      step="any"
                       value={l.quantity}
-                      onChange={(e) => updateLine(l.productId, { quantity: Math.max(1, parseInt(e.target.value) || 1) })}
+                      onChange={(e) =>
+                        updateLine(l.productId, {
+                          quantity: allowsDecimal(l.productId) ? roundQty(Math.max(0, Number(e.target.value) || 0)) : Math.max(1, parseInt(e.target.value) || 1),
+                        })
+                      }
                       className="w-12 h-7 text-center text-xs p-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                     />
                     <button
                       title="Increase quantity"
                       className="w-6 h-6 rounded bg-muted hover:bg-muted/80 flex items-center justify-center text-muted-foreground hover:text-foreground"
-                      onClick={() => updateLine(l.productId, { quantity: l.quantity + 1 })}
+                      onClick={() => updateLine(l.productId, { quantity: roundQty(l.quantity + 1) })}
                     >
                       <Plus className="w-3 h-3" />
                     </button>
@@ -441,7 +454,7 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
               <ToggleGroup
                 type="single"
                 value={paymentMethod}
-                onValueChange={(v) => v && setPaymentMethod(v as PaymentMethod)}
+                onValueChange={(v) => v && setPaymentMethod(v as PayMethod)}
                 className="mt-2 grid grid-cols-4 gap-2"
               >
                 <ToggleGroupItem value="cash" className="flex-col h-auto py-2">
@@ -467,23 +480,7 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
               <Label className="text-xs">
                 Customer {paymentMethod === 'credit' ? <span className="text-destructive">*</span> : '(optional)'}
               </Label>
-              <Select value={customerId} onValueChange={(v) => setCustomerId(v === 'none' ? '' : v)}>
-                <SelectTrigger className="h-9 text-sm">
-                  <SelectValue placeholder="No customer" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">--- No customer ---</SelectItem>
-                  {customers.map((c) => (
-                    <SelectItem key={c.id} value={c.id}>
-                      <div className="flex items-center gap-2">
-                        <User className="w-3.5 h-3.5 text-muted-foreground" />
-                        <span>{c.name}</span>
-                        <span className="text-[10px] text-muted-foreground">({c.phone})</span>
-                      </div>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <CustomerPicker customers={customers} value={customerId} onChange={setCustomerId} placeholder="No customer" noneLabel="--- No customer ---" className="h-9 text-sm" />
             </div>
 
             {paymentMethod === 'cash' && total > 0 && (

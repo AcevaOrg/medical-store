@@ -1,12 +1,14 @@
-import { useStore } from '@/contexts/useStore';
+import { cartUnitPrice } from '@/lib/packs';
+import { useCart, useStoreActions } from '@/contexts/storeSlices';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Clock, X } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 
 export function HeldCartsPanel() {
-  const { heldCarts, recallCart, deleteHeldCart } = useStore();
+  const { heldCarts } = useCart();
+  const { recallCart, deleteHeldCart } = useStoreActions();
 
   if (heldCarts.length === 0) return null;
 
@@ -30,7 +32,7 @@ export function HeldCartsPanel() {
               onClick={() => recallCart(held.id)}
             >
               {held.items.length} items • {formatPKR(
-                held.items.reduce((s, i) => s + i.product.sellingPrice * i.quantity, 0)
+                held.items.reduce((s, i) => s + cartUnitPrice(i) * i.quantity, 0)
               )}
               <span className="text-muted-foreground ml-1">
                 ({formatDistanceToNow(new Date(held.heldAt), { addSuffix: true })})

@@ -71,8 +71,9 @@ describe('validateExchangeLines', () => {
     expect(validateExchangeLines([line({ quantity: 20 }), line({ quantity: 11 })], batches, TODAY)).toMatch(/Only 30 left/);
   });
   it('rejects fractions, zero and unknown batches', () => {
-    expect(validateExchangeLines([line({ quantity: 1.5 })], batches, TODAY)).toMatch(/whole number/);
-    expect(validateExchangeLines([line({ quantity: 0 })], batches, TODAY)).toMatch(/whole number/);
+    expect(validateExchangeLines([line({ quantity: 1.5 })], batches, TODAY)).toMatch(/whole units/);
+    expect(validateExchangeLines([line({ quantity: 1.5 })], batches, TODAY, () => true)).toBeNull();
+    expect(validateExchangeLines([line({ quantity: 0 })], batches, TODAY)).toMatch(/above 0/);
     expect(validateExchangeLines([line({ batchId: 'zz' })], batches, TODAY)).toMatch(/no longer exists/);
     expect(validateExchangeLines([], batches, TODAY)).toMatch(/at least one/);
   });

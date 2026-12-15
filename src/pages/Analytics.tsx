@@ -1,5 +1,13 @@
+import { roundQty } from '@/lib/quantity';
+import { amountPaidBy, paymentParts, paymentSummary } from '@/lib/payments';
+import { orderItemUnits } from '@/lib/packs';
+import { formatPKR } from '@/lib/format';
+import { creditRemainingByOrder } from '@/lib/reports';
+import { csvSafeText } from '@/lib/reportExport';
 import { useMemo, useState } from 'react';
 import { useStore } from '@/contexts/useStore';
+import { useHistoryRange } from '@/contexts/useHistory';
+import { itemsOfOrder } from '@/lib/indexes';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -78,9 +86,7 @@ import {
   eachDayOfInterval,
   eachWeekOfInterval,
   eachMonthOfInterval,
-  isSameDay,
   isSameWeek,
-  isSameMonth,
 } from 'date-fns';
 import { Order, OrderItem } from '@/types/pos';
 import { Receipt as ReceiptComponent, printOrderReceipt } from '@/components/pos/Receipt';
@@ -91,12 +97,9 @@ const COLORS = ['hsl(217, 91%, 50%)', 'hsl(142, 76%, 36%)', 'hsl(38, 92%, 50%)',
 
 type FilterPeriod = 'today' | 'week' | 'month' | 'year' | 'custom';
 
-export function formatPKR(amount: number): string {
-  return `PKR ${amount.toLocaleString('en-PK', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
-}
 
 export default function Analytics() {
-  const { orders, orderItems, products, categories, settings, getOrderItems, customers, getCustomerById } = useStore();
+  const { products, categories, settings, customerTransactions } = useStore();
   const [filterPeriod, setFilterPeriod] = useState<FilterPeriod>('month');
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [showBillModal, setShowBillModal] = useState(false);
@@ -106,6 +109,26 @@ export default function Analytics() {
   // Custom date range
   const [customStartDate, setCustomStartDate] = useState('');
   const [customEndDate, setCustomEndDate] = useState('');
+
+  // Bills of the chosen period: from memory when recent, otherwise read from this PC's saved history.
+  const periodStart = useMemo(() => {
+    const now = new Date();
+    switch (filterPeriod) {
+      case 'today': return startOfDay(now);
+      case 'week': return startOfWeek(now, { weekStartsOn: 1 });
+      case 'month': return startOfMonth(now);
+      case 'year': return startOfYear(now);
+      case 'custom': return customStartDate ? startOfDay(parseISO(customStartDate)) : null;
+      default: return null;
+    }
+  }, [filterPeriod, customStartDate]);
+  const periodEnd = useMemo(
+    () => (filterPeriod === 'custom' && customEndDate ? endOfDay(parseISO(customEndDate)) : null),
+    [filterPeriod, customEndDate]
+  );
+  const history = useHistoryRange(periodStart ? periodStart.toISOString() : null, periodEnd ? periodEnd.toISOString() : null);
+  const { orders, orderItems } = history;
+  const getOrderItems = (orderId: string) => itemsOfOrder(orderItems, orderId);
 
   // Orders in the selected period, including cancelled ones (shown in the list, excluded from totals).
   const periodOrders = useMemo(() => {
@@ -145,7 +168,8 @@ export default function Analytics() {
       o.originalOrderId?.toLowerCase().includes(query) ||
       o.cashierName.toLowerCase().includes(query) ||
       o.clientName?.toLowerCase().includes(query) ||
-      o.paymentMethod.toLowerCase().includes(query)
+      o.paymentMethod.toLowerCase().includes(query) ||
+      paymentParts(o).some((part) => part.method.includes(query))
     );
   }, [periodOrders, searchQuery]);
 
@@ -167,7 +191,7 @@ export default function Analytics() {
     // Cost as recorded on the sale (returned goods carry their original cost, so they take it back
     // off); lines from before cost tracking fall back to today's product cost.
     const totalCost = filteredItems.reduce((sum, item) => {
-      const unitCost = item.unitCostAtSale ?? productById.get(item.productId)?.costPrice ?? 0;
+      const unitCost = item.unitCostAtSale ?? (productById.get(item.productId)?.costPrice ?? 0) * (item.unitsPerPack ?? 1);
       return sum + unitCost * item.quantity;
     }, 0);
 
@@ -182,27 +206,24 @@ export default function Analytics() {
     const avgBasket = saleOrders.length > 0 ? saleRevenue / saleOrders.length : 0;
     
     // Payment method breakdown
-    const cashSales = filteredOrders.filter(o => o.paymentMethod === 'cash').reduce((s, o) => s + o.totalAmount, 0);
-    const cardSales = filteredOrders.filter(o => o.paymentMethod === 'card').reduce((s, o) => s + o.totalAmount, 0);
-    const transferSales = filteredOrders.filter(o => o.paymentMethod === 'transfer').reduce((s, o) => s + o.totalAmount, 0);
-    const creditSales = filteredOrders.filter(o => o.paymentMethod === 'credit').reduce((s, o) => s + o.totalAmount, 0);
+    // A split bill counts once in each way it was paid.
+    const cashSales = filteredOrders.reduce((s, o) => s + amountPaidBy(o, 'cash'), 0);
+    const cardSales = filteredOrders.reduce((s, o) => s + amountPaidBy(o, 'card'), 0);
+    const transferSales = filteredOrders.reduce((s, o) => s + amountPaidBy(o, 'transfer'), 0);
+    const creditSales = filteredOrders.reduce((s, o) => s + amountPaidBy(o, 'credit'), 0);
     
-    // Credit status breakdown - check customer balances
-    const creditOrders = filteredOrders.filter(o => o.paymentMethod === 'credit');
+    // Credit still unpaid, bill by bill (payments pay the oldest credit first), not the customer's
+    // whole balance: a customer who owes on an old bill has not "not paid" every bill they ever took.
+    const stillOwed = creditRemainingByOrder(customerTransactions);
     let creditDue = 0;
     let creditPaid = 0;
-    creditOrders.forEach(order => {
-      if (order.customerId) {
-        const customer = getCustomerById(order.customerId);
-        if (customer && customer.balance <= 0) {
-          creditPaid += order.totalAmount;
-        } else {
-          creditDue += order.totalAmount;
-        }
-      } else {
-        creditDue += order.totalAmount; // No customer linked, assume still due
-      }
-    });
+    for (const order of filteredOrders) {
+      const onCredit = amountPaidBy(order, 'credit');
+      if (onCredit === 0) continue;
+      const due = Math.min(onCredit, stillOwed.get(order.id) ?? (order.customerId ? 0 : onCredit));
+      creditDue += due;
+      creditPaid += onCredit - due;
+    }
 
     return {
       revenue,
@@ -220,7 +241,7 @@ export default function Analytics() {
       creditDue,
       creditPaid,
     };
-  }, [filteredOrders, saleOrders, orderItems, products, getCustomerById]);
+  }, [filteredOrders, saleOrders, orderItems, products, customerTransactions]);
 
   const salesByHour = useMemo(() => {
     const hours: Record<number, number> = {};
@@ -243,11 +264,13 @@ export default function Analytics() {
   const salesByCategory = useMemo(() => {
     const catSales: Record<string, number> = {};
     const filteredOrderIds = new Set(filteredOrders.map(o => o.id));
+    const productLookup = new Map(products.map((p) => [p.id, p]));
+    const categoryNames = new Map(categories.map((c) => [c.id, c.name]));
 
     orderItems.filter(item => filteredOrderIds.has(item.orderId)).forEach((item) => {
-      const product = products.find((p) => p.id === item.productId);
+      const product = productLookup.get(item.productId);
       if (product) {
-        const catName = categories.find((c) => c.id === product.categoryId)?.name || 'Other';
+        const catName = categoryNames.get(product.categoryId) || 'Other';
         catSales[catName] = (catSales[catName] || 0) + item.unitPriceAtSale * item.quantity - item.discountAmount;
       }
     });
@@ -285,22 +308,18 @@ export default function Analytics() {
       return [];
     }
 
-    return intervals.map((date) => {
-      const sales = filteredOrders
-        .filter((o) => {
-          const orderDate = parseISO(o.createdAt);
-          if (filterPeriod === 'year') {
-            return isSameMonth(orderDate, date);
-          }
-          return isSameDay(orderDate, date);
-        })
-        .reduce((sum, o) => sum + o.totalAmount, 0);
-
-      return {
-        date: format(date, formatStr),
-        sales,
-      };
-    });
+    // One pass over the bills: each is added to its day (or month), instead of filtering every bill
+    // once per day of the period.
+    const bucketOf = (d: Date) => (filterPeriod === 'year' ? format(d, 'yyyy-MM') : format(d, 'yyyy-MM-dd'));
+    const totals = new Map<string, number>();
+    for (const o of filteredOrders) {
+      const key = bucketOf(parseISO(o.createdAt));
+      totals.set(key, (totals.get(key) ?? 0) + o.totalAmount);
+    }
+    return intervals.map((date) => ({
+      date: format(date, formatStr),
+      sales: totals.get(bucketOf(date)) ?? 0,
+    }));
   }, [filteredOrders, filterPeriod]);
 
   const periodLabel = {
@@ -336,7 +355,7 @@ export default function Analytics() {
       window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
       return;
     }
-    text += `Invoice: #${order.id.slice(-8).toUpperCase()}\n`;
+    text += `Invoice: #${billNumber(order.id)}\n`;
     text += `Date: ${format(new Date(order.createdAt), 'dd/MM/yyyy HH:mm')}\n`;
     if (order.clientName) text += `Customer: ${order.clientName}\n`;
 text += `\n*Items:*\n`;
@@ -349,7 +368,7 @@ text += `\n*Items:*\n`;
     if (order.taxAmount > 0) text += `Tax (${breakdown.taxRate}%): ${formatPKR(order.taxAmount)}\n`;
     if (breakdown.cardFee > 0) text += `Card Fee: ${formatPKR(breakdown.cardFee)}\n`;
     text += `*Total: ${formatPKR(order.totalAmount)}*\n`;
-    text += `Payment: ${order.paymentMethod.toUpperCase()}\n`;
+    text += `Payment: ${order.paymentMethod === 'split' ? paymentSummary(order, formatPKR) : order.paymentMethod.toUpperCase()}\n`;
     text += `\n${settings.receiptFooterMessage}`;
     
     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
@@ -374,15 +393,15 @@ text += `\n*Items:*\n`;
         credit: formatPKR(stats.creditSales),
       },
       transactions: periodOrders.map((o) => ({
-        id: o.id.slice(-8).toUpperCase(),
+        id: billNumber(o.id),
         date: format(parseISO(o.createdAt), 'dd/MM/yyyy HH:mm'),
         cashier: o.cashierName,
         customer: o.clientName || '-',
-        payment: o.paymentMethod,
+        payment: o.paymentMethod === 'split' ? paymentSummary(o, (n) => String(n)) : o.paymentMethod,
         status: o.status,
         total: formatPKR(o.totalAmount),
         type: isExchangeOrder(o) ? 'exchange' : 'sale',
-        againstBill: o.originalOrderId ? o.originalOrderId.slice(-8).toUpperCase() : undefined,
+        againstBill: o.originalOrderId ? billNumber(o.originalOrderId) : undefined,
       })),
     };
 
@@ -397,30 +416,30 @@ text += `\n*Items:*\n`;
 
   const generateCSVReport = () => {
     // Quote every text field so names containing commas or quotes don't shift the columns.
-    const cell = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`;
+    const cell = (value: string | number) => `"${csvSafeText(value).replace(/"/g, '""')}"`;
     // Type/Against Bill go last so the older columns keep their place. An exchange's total is the
     // difference that changed hands (negative = refunded).
     const headers = ['Invoice ID', 'Date', 'Time', 'Cashier', 'Customer', 'Payment Method', 'Status', 'Tax', 'Discount', 'Total Amount', 'Type', 'Against Bill'];
     const rows = periodOrders.map((o) => {
       const { discount } = getOrderBreakdown(o, getOrderItems(o.id));
       return [
-        o.id.slice(-8).toUpperCase(),
+        billNumber(o.id),
         format(parseISO(o.createdAt), 'dd/MM/yyyy'),
         format(parseISO(o.createdAt), 'HH:mm'),
         o.cashierName,
         o.clientName || '-',
-        o.paymentMethod,
+        o.paymentMethod === 'split' ? paymentSummary(o, (n) => String(n)) : o.paymentMethod,
         o.status,
         o.taxAmount,
         discount,
         o.totalAmount,
         isExchangeOrder(o) ? 'Exchange' : 'Sale',
-        o.originalOrderId ? o.originalOrderId.slice(-8).toUpperCase() : '',
+        o.originalOrderId ? billNumber(o.originalOrderId) : '',
       ].map(cell).join(',');
     });
     const csv = [headers.map(cell).join(','), ...rows].join('\n') + '\n';
 
-    const blob = new Blob([csv], { type: 'text/csv' });
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -439,17 +458,13 @@ text += `\n*Items:*\n`;
     }
   };
 
-  // Check if a credit order's customer has cleared their balance
+  // Whether a bill paid on account is still unpaid, worked out bill by bill (see creditRemainingByOrder).
+  const creditOwed = useMemo(() => creditRemainingByOrder(customerTransactions), [customerTransactions]);
   const getCreditStatus = (order: Order) => {
-    if (order.status !== 'credit') return null;
-    if (!order.customerId) return 'due'; // No linked customer, can't track
-    
-    const customer = getCustomerById(order.customerId);
-    if (!customer) return 'due';
-    
-    // If customer balance is 0, they've paid everything
-    if (customer.balance <= 0) return 'paid';
-    return 'due';
+    const onCredit = amountPaidBy(order, 'credit');
+    if (onCredit <= 0 || order.status === 'refunded') return null;
+    const owed = creditOwed.get(order.id) ?? (order.customerId ? 0 : onCredit);
+    return owed > 0.005 ? 'due' : 'paid';
   };
 
   return (
@@ -712,7 +727,7 @@ text += `\n*Items:*\n`;
                           onClick={() => handleViewBill(order)}
                         >
                           <TableCell className="font-mono text-xs font-medium">
-                            #{order.id.slice(-8).toUpperCase()}
+                            #{billNumber(order.id)}
                             {order.originalOrderId && (
                               <Badge variant="outline" className="ml-2 text-[10px] font-sans">
                                 Exchange for #{billNumber(order.originalOrderId)}
@@ -736,9 +751,9 @@ text += `\n*Items:*\n`;
                             <Badge variant="secondary" className="capitalize gap-1">
                               {getPaymentIcon(order.paymentMethod)}
                               {order.paymentMethod}
-                              {order.transferType && <span className="text-[10px]">({order.transferType})</span>}
+                              {order.paymentMethod !== 'split' && order.transferType && <span className="text-[10px]">({order.transferType})</span>}
                             </Badge>
-                            {order.status === 'credit' && (
+                            {getCreditStatus(order) && (
                               getCreditStatus(order) === 'paid' ? (
                                 <Badge variant="outline" className="ml-1 text-green-500 border-green-500">Paid</Badge>
                               ) : (
@@ -895,9 +910,9 @@ text += `\n*Items:*\n`;
                   <div className="flex justify-between">
                     <span className="text-muted-foreground">Items Sold</span>
                     <span className="font-medium">
-                      {orderItems.filter(item => 
+                      {roundQty(orderItems.filter(item => 
                         filteredOrders.some(o => o.id === item.orderId)
-                      ).reduce((sum, item) => sum + item.quantity, 0)}
+                      ).reduce((sum, item) => sum + orderItemUnits(item), 0))}
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -925,7 +940,8 @@ text += `\n*Items:*\n`;
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Receipt className="w-5 h-5" />
-              {selectedOrder?.originalOrderId ? 'Exchange' : 'Invoice'} #{selectedOrder?.id.slice(-8).toUpperCase()}
+              {selectedOrder?.status === 'refunded' && <span className="text-destructive">Bill cancelled · </span>}
+              {selectedOrder?.originalOrderId ? 'Exchange' : 'Invoice'} #{billNumber(selectedOrder?.id ?? '')}
             </DialogTitle>
             <DialogDescription>
               {selectedOrder && format(parseISO(selectedOrder.createdAt), 'dd MMMM yyyy, HH:mm')}
@@ -967,8 +983,10 @@ text += `\n*Items:*\n`;
                 <div>
                   <p className="text-muted-foreground">Payment Method</p>
                   <p className="font-medium capitalize">
-                    {selectedOrder.paymentMethod}
-                    {selectedOrder.transferType && ` (${selectedOrder.transferType})`}
+                    {selectedOrder.paymentMethod === 'split'
+                      ? paymentSummary(selectedOrder, formatPKR)
+                      : selectedOrder.paymentMethod}
+                    {selectedOrder.paymentMethod !== 'split' && selectedOrder.transferType && ` (${selectedOrder.transferType})`}
                   </p>
                   {selectedOrder.transactionId && (
                     <p className="text-xs text-muted-foreground">TID: {selectedOrder.transactionId}</p>
@@ -1050,7 +1068,7 @@ text += `\n*Items:*\n`;
                       <span>Total</span>
                       <span>{formatPKR(selectedOrder.totalAmount)}</span>
                     </div>
-                    {selectedOrder.paymentMethod === 'cash' && !!selectedOrder.amountTendered && (
+                    {amountPaidBy(selectedOrder, 'cash') > 0 && !!selectedOrder.amountTendered && (
                       <>
                         <div className="flex justify-between text-sm">
                           <span className="text-muted-foreground">Cash Tendered</span>
@@ -1198,7 +1216,7 @@ function ExchangeBillDetails({ order, items }: { order: Order; items: OrderItem[
             <span>{ex.settledVia.method}</span>
           </div>
         )}
-        {order.paymentMethod === 'cash' && !!order.amountTendered && (
+        {amountPaidBy(order, 'cash') > 0 && !!order.amountTendered && (
           <>
             <div className="flex justify-between text-sm">
               <span className="text-muted-foreground">Cash Tendered</span>

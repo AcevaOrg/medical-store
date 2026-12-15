@@ -59,6 +59,37 @@ export function supplierEntryEffect(p: Pick<SupplierPurchase, 'amount'>): { purc
   return p.amount >= 0 ? { purchased: p.amount, paid: 0 } : { purchased: 0, paid: -p.amount };
 }
 
+/**
+ * The balance after each ledger entry, oldest first (entries that share a time keep the order given).
+ * Reversals and payments lower it, credit raises it, so the last value equals the customer's balance.
+ * Returns a map from entry id to the balance right after that entry.
+ */
+export function runningBalances(
+  entries: Array<Pick<CustomerTransaction, 'id' | 'type' | 'amount' | 'description' | 'createdAt'>>
+): Map<string, number> {
+  const sorted = [...entries].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  const out = new Map<string, number>();
+  let balance = 0;
+  for (const t of sorted) {
+    const e = customerTxEffect(t);
+    balance = round2(balance + e.credit - e.paid);
+    out.set(t.id, balance);
+  }
+  return out;
+}
+
+/**
+ * Why a credit sale of `amount` would break the customer's credit limit, or null when it is fine
+ * (no limit set, or the new balance stays within it).
+ */
+export function creditLimitProblem(customer: Pick<Customer, 'name' | 'balance' | 'creditLimit'>, amount: number): string | null {
+  const limit = customer.creditLimit;
+  if (limit === undefined || limit === null || !(limit > 0)) return null;
+  const after = round2(customer.balance + amount);
+  if (after <= limit + 0.004) return null;
+  return `${customer.name} would owe Rs ${after.toLocaleString()}, over the credit limit of Rs ${limit.toLocaleString()}. Take a payment first or raise the limit on the Customers page.`;
+}
+
 /** A money amount for a ledger entry: a finite number above zero with at most two decimals. */
 export function isValidAmount(n: number): boolean {
   return Number.isFinite(n) && n > 0 && Math.abs(Math.round(n * 100) - n * 100) < 1e-6;

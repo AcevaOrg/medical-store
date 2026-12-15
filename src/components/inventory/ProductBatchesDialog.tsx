@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
+import { RemoveStockDialog } from '@/components/inventory/RemoveStockDialog';
 import { Pencil } from 'lucide-react';
 import { useStore } from '@/contexts/useStore';
+import { useProductSales } from '@/contexts/useHistory';
 import { useAuth } from '@/contexts/useAuth';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -13,7 +15,7 @@ import { sortForUse } from '@/lib/batches';
 import { parseLocalDate, todayLocal } from '@/lib/dates';
 import { daysBetween, NO_SUPPLIER_KEY, supplierLabel } from '@/lib/reports';
 import { buildSupplierProductStats } from '@/lib/supplierStock';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import type { StockBatch } from '@/types/pos';
 import { toast } from 'sonner';
 
@@ -38,9 +40,12 @@ function ExpiryCell({ date }: { date?: string }) {
 }
 
 export function ProductBatchesDialog({ productId, onClose }: { productId: string | null; onClose: () => void }) {
-  const { products, categories, suppliers, stockBatches, orders, orderItems, updateStockBatch } = useStore();
+  const { products, categories, suppliers, stockBatches, updateStockBatch } = useStore();
+  // This product's sales from any date (older ones are read from this PC's saved history).
+  const { orders, orderItems } = useProductSales(productId);
   const { isAdmin } = useAuth();
   const [editing, setEditing] = useState<StockBatch | null>(null);
+  const [removing, setRemoving] = useState<StockBatch | null>(null);
   const [form, setForm] = useState({ unitCost: '', expiryDate: '', supplierId: NO_SUPPLIER_KEY });
 
   const product = products.find((p) => p.id === productId);
@@ -53,7 +58,7 @@ export function ProductBatchesDialog({ productId, onClose }: { productId: string
       suppliers,
       stockBatches,
       orders,
-      orderItems: orderItems.filter((i) => i.productId === productId),
+      orderItems,
     });
   }, [productId, products, categories, suppliers, stockBatches, orders, orderItems]);
 
@@ -164,13 +169,13 @@ export function ProductBatchesDialog({ productId, onClose }: { productId: string
                   <TableHead className="text-right">Cost</TableHead>
                   <TableHead className="text-right">Received</TableHead>
                   <TableHead className="text-right">Remaining</TableHead>
-                  {isAdmin && <TableHead />}
+                  <TableHead />
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {batches.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={isAdmin ? 8 : 7} className="text-center py-4 text-muted-foreground">
+                    <TableCell colSpan={8} className="text-center py-4 text-muted-foreground">
                       No batches
                     </TableCell>
                   </TableRow>
@@ -198,13 +203,18 @@ export function ProductBatchesDialog({ productId, onClose }: { productId: string
                       <TableCell className="text-right">{formatPKR(b.unitCost)}</TableCell>
                       <TableCell className="text-right">{b.quantityReceived}</TableCell>
                       <TableCell className="text-right">{b.quantityRemaining}</TableCell>
-                      {isAdmin && (
-                        <TableCell className="text-right">
+                      <TableCell className="text-right whitespace-nowrap">
+                        {b.quantityRemaining > 0 && (
+                          <Button size="sm" variant="ghost" className="h-8" title="Write off or return to the supplier" onClick={() => setRemoving(b)}>
+                            Remove
+                          </Button>
+                        )}
+                        {isAdmin && (
                           <Button size="icon" variant="ghost" className="h-8 w-8" title="Correct this batch" onClick={() => startEdit(b)}>
                             <Pencil className="h-4 w-4" />
                           </Button>
-                        </TableCell>
-                      )}
+                        )}
+                      </TableCell>
                     </TableRow>
                   ))
                 )}
@@ -212,6 +222,13 @@ export function ProductBatchesDialog({ productId, onClose }: { productId: string
             </Table>
           </div>
         </section>
+
+        <RemoveStockDialog
+          batch={removing}
+          productName={product?.name ?? ''}
+          supplierName={removing ? supplierLabel(removing.supplierId || NO_SUPPLIER_KEY, suppliers) : ''}
+          onClose={() => setRemoving(null)}
+        />
 
         {editing && (
           <form onSubmit={saveEdit} className="rounded-md border p-3 space-y-3">
