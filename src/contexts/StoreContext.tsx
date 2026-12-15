@@ -70,7 +70,10 @@ import {
   isCreditReversal,
   isValidAmount,
 } from '@/lib/ledger';
-import { db, saveArrayToDexie, loadArrayFromDexie, saveSettingsToDexie, loadSettingsFromDexie } from '@/db/db';
+import { db, loadArrayFromDexie, saveSettingsToDexie, loadSettingsFromDexie } from '@/db/db';
+import { createTableWriter, dexieRowStore, type TableWriter } from '@/lib/localPersist';
+import { nextSeq, restoreQueue } from '@/lib/syncQueue';
+import { mergeRows } from '@/lib/mergeRows';
 import { billDiscount, computeEditedOrderTotals, lineDiscount } from '@/lib/orderMath';
 import {
   billNumber,
@@ -375,12 +378,14 @@ type PendingSyncOperationType =
 interface PendingSyncOperation {
   id: string;
   type: PendingSyncOperationType;
-  payload: any;
+  payload: unknown;
   createdAt: string;
   retryCount: number;
   lastError?: string;
   /** Set aside after repeated database (not connection) errors so it can't block the queue. */
   parked?: boolean;
+  /** Keeps changes made in the same millisecond in order when the queue is read back (see syncQueue.ts). */
+  seq?: number;
 }
 
 /** An upload of check-in/check-out data, which needs the shift tables (database version 4). */
@@ -407,9 +412,12 @@ const DEFAULT_SETTINGS: StoreSettings = {
   allowNegativeStock: false,
 };
 
+// The upload queue lives in the local database (one row per change). localStorage only holds an
+// emergency copy: written when the local database refuses the queue, and read at start-up in case
+// an older version (which kept the whole queue there) or such a failure left changes in it.
 const PENDING_SYNC_STORAGE_KEY = 'pos_pending_sync_ops_v1';
 
-function loadPendingSyncQueue(): PendingSyncOperation[] {
+function readQueueEmergencyCopy(): PendingSyncOperation[] {
   if (typeof window === 'undefined') return [];
   try {
     const raw = localStorage.getItem(PENDING_SYNC_STORAGE_KEY);
@@ -420,6 +428,35 @@ function loadPendingSyncQueue(): PendingSyncOperation[] {
     return [];
   }
 }
+
+function clearQueueEmergencyCopy() {
+  try {
+    localStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
+  } catch {
+    // Nothing to do: the next start reads it again and merges it harmlessly.
+  }
+}
+
+let queueCopyWarned = false;
+/** Keeps the whole queue in localStorage, the way older versions did. */
+function writeQueueEmergencyCopy(ops: readonly PendingSyncOperation[]) {
+  try {
+    localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(ops));
+    queueCopyWarned = false;
+  } catch {
+    // Storage full (only after a very long time offline): keep working, but say so once.
+    if (!queueCopyWarned) {
+      queueCopyWarned = true;
+      toast.error('Too many changes waiting to upload. Connect to the internet soon so nothing is lost if the app is closed.');
+    }
+  }
+}
+
+let latestQueue: readonly PendingSyncOperation[] = [];
+const queueWriter = createTableWriter(dexieRowStore(db.syncQueue), 'upload queue', {
+  // The local database refused a write: keep a copy where the next start will find it.
+  onError: () => writeQueueEmergencyCopy(latestQueue),
+});
 
 function calculateNextReminderDate(currentDate: string, frequency: ReminderFrequency): string {
   return nextDueDate(currentDate, frequency);
@@ -684,8 +721,46 @@ function isTransientSyncError(message: string): boolean {
 const MAX_DATABASE_ERROR_RETRIES = 5;
 // How often the background check runs. With live updates working, a full reload from the cloud
 // only happens every FULL_REFRESH_WHEN_LIVE_MS as a safety net.
+// Each local table is saved by its own writer, which writes only the rows that changed since the
+// last save (see lib/localPersist). Saving used to rewrite whole tables after every sale.
+const writers = {
+  products: createTableWriter(dexieRowStore(db.products), 'products'),
+  units: createTableWriter(dexieRowStore(db.units), 'units'),
+  categories: createTableWriter(dexieRowStore(db.categories), 'categories'),
+  customers: createTableWriter(dexieRowStore(db.customers), 'customers'),
+  customerTransactions: createTableWriter(dexieRowStore(db.customerTransactions), 'customer transactions'),
+  customerReminders: createTableWriter(dexieRowStore(db.customerReminders), 'customer reminders'),
+  suppliers: createTableWriter(dexieRowStore(db.suppliers), 'suppliers'),
+  supplierPurchases: createTableWriter(dexieRowStore(db.supplierPurchases), 'supplier purchases'),
+  supplierPaymentSchedules: createTableWriter(dexieRowStore(db.supplierPaymentSchedules), 'supplier payment schedules'),
+  cashShifts: createTableWriter(dexieRowStore(db.cashShifts), 'shifts'),
+  cashMovements: createTableWriter(dexieRowStore(db.cashMovements), 'cash movements'),
+  stockBatches: createTableWriter(dexieRowStore(db.stockBatches), 'stock batches'),
+  orders: createTableWriter(dexieRowStore(db.orders), 'orders'),
+  orderItems: createTableWriter(dexieRowStore(db.orderItems), 'order items'),
+  orderEditLogs: createTableWriter(dexieRowStore(db.orderEditLogs), 'bill history'),
+  heldCarts: createTableWriter(dexieRowStore(db.heldCarts), 'held carts'),
+};
+
+type WriterRows<K extends keyof typeof writers> = (typeof writers)[K] extends TableWriter<infer Row> ? Row[] : never;
+
+/** Reads a table from this device and tells its writer the table holds exactly that. */
+async function loadTable<K extends keyof typeof writers>(name: K): Promise<WriterRows<K>> {
+  const rows = (await loadArrayFromDexie(name)) as WriterRows<K>;
+  (writers[name] as { prime(rows: readonly unknown[]): void }).prime(rows);
+  return rows;
+}
+
+// How often the background check runs (it uploads anything waiting, or decides on a full reload).
 const BACKGROUND_REFRESH_MS = 60000;
-const FULL_REFRESH_WHEN_LIVE_MS = 10 * 60000;
+// A full reload of every table from the cloud. While the live connection is up, other PCs' changes
+// arrive on their own and this is only a safety net; without it, it is the only way changes arrive.
+const FULL_REFRESH_WHEN_LIVE_MS = 60 * 60000;
+const FULL_REFRESH_WHEN_NOT_LIVE_MS = 3 * 60000;
+// A reload waits for a quiet till: an empty cart and no change of this PC for this long. It is not
+// put off for ever though: after this many times the interval it happens regardless.
+const IDLE_BEFORE_REFRESH_MS = 30000;
+const REFRESH_OVERDUE_FACTOR = 3;
 // The database version this app needs (see MULTI_PC_SETUP.sql); uploads wait until it is there.
 const REQUIRED_SCHEMA_VERSION = 5;
 // Check-in/check-out shifts need version 4, but it is optional: until the database has it, shifts
@@ -734,6 +809,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [orderItems, setOrderItems] = useState<OrderItem[]>([]);
   const [settings, setSettings] = useState<StoreSettings>(DEFAULT_SETTINGS);
   const [cart, setCart] = useState<CartItem[]>([]);
+  const cartRef = useRef(cart);
+  cartRef.current = cart;
   const [globalDiscount, setGlobalDiscountState] = useState(0);
   const [globalDiscountType, setGlobalDiscountType] = useState<'fixed' | 'percentage'>('fixed');
   // Tax % typed for the open sale; null = use the store's tax rate (settings.taxRate).
@@ -749,7 +826,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [cashShifts, setCashShifts] = useState<CashShift[]>([]);
   const [cashMovements, setCashMovements] = useState<CashMovement[]>([]);
   const [stockBatches, setStockBatches] = useState<StockBatch[]>([]);
-  const [pendingSyncOps, setPendingSyncOps] = useState<PendingSyncOperation[]>(() => loadPendingSyncQueue());
+  // Starts empty and is filled by loadSavedQueue (below) as soon as the local database has been read.
+  const [pendingSyncOps, setPendingSyncOps] = useState<PendingSyncOperation[]>([]);
   const [loading, setLoading] = useState(true);
   // Local (IndexedDB) copies are only written once the initial load has finished,
   // otherwise the empty startup state would wipe them before they are read.
@@ -764,11 +842,51 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // The ref is the source of truth for the queue (state mirrors it for rendering and saving), so
   // timers and in-flight runs never act on a stale copy.
   const pendingSyncOpsRef = useRef<PendingSyncOperation[]>(pendingSyncOps);
+  // Until the saved queue has been read and merged in, nothing may be saved over it (an empty or
+  // short list would delete changes from the last session), uploaded, or compared with the cloud.
+  const queueReadyRef = useRef(false);
+  const queueDbOkRef = useRef(true);
+  const queueLoadRef = useRef<Promise<void> | null>(null);
+  const persistQueue = useCallback((ops: PendingSyncOperation[]) => {
+    latestQueue = ops;
+    if (!queueReadyRef.current) return;
+    if (queueDbOkRef.current) queueWriter.save(ops);
+    else writeQueueEmergencyCopy(ops);
+  }, []);
   const updateQueue = useCallback((fn: (ops: PendingSyncOperation[]) => PendingSyncOperation[]) => {
     const next = fn(pendingSyncOpsRef.current);
     pendingSyncOpsRef.current = next;
     setPendingSyncOps(next);
-  }, []);
+    persistQueue(next);
+  }, [persistQueue]);
+
+  /** Reads the queue saved on this device and merges it with anything queued meanwhile. Runs once. */
+  const loadSavedQueue = useCallback((): Promise<void> => {
+    if (!queueLoadRef.current) {
+      queueLoadRef.current = restoreQueue<PendingSyncOperation>({
+        readStored: () => db.syncQueue.toArray() as Promise<PendingSyncOperation[]>,
+        readEmergencyCopy: readQueueEmergencyCopy,
+        queuedSoFar: () => pendingSyncOpsRef.current,
+        publish: (merged, stored) => {
+          queueDbOkRef.current = stored !== null;
+          if (stored !== null) queueWriter.prime(stored);
+          queueReadyRef.current = true;
+          pendingSyncOpsRef.current = merged;
+          setPendingSyncOps(merged);
+          persistQueue(merged);
+        },
+        savedToDatabase: async () => {
+          await queueWriter.idle();
+          return queueWriter.isSynced();
+        },
+        clearEmergencyCopy: clearQueueEmergencyCopy,
+      }).then((merged) => {
+        // Changes left from the last session upload now, without waiting for the next timer.
+        if (merged.length > 0) void processQueueRef.current();
+      });
+    }
+    return queueLoadRef.current;
+  }, [persistQueue]);
   const processingRef = useRef<Promise<SyncResult> | null>(null);
   const processQueueRef = useRef<() => Promise<SyncResult>>(async () => ({ synced: 0, failed: 0 }));
   const [isSyncing, setIsSyncing] = useState(false);
@@ -798,6 +916,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const liveBufferRef = useRef<LiveChange[]>([]);
   const flushLiveBufferRef = useRef<() => void>(() => {});
   const lastFullRefreshRef = useRef(0);
+  // When this PC last saved a change, so a background reload can wait for a quiet moment.
+  const lastLocalChangeRef = useRef(0);
 
   const scheduleSync = useCallback((delayMs: number) => {
     if (pendingSyncTimer.current !== null) window.clearTimeout(pendingSyncTimer.current);
@@ -811,10 +931,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // this device; the queue uploads it in the background straight away and keeps retrying while
   // the internet is down. (Writing directly could let an older queued change land after a newer one.)
   const enqueuePendingSync = useCallback(
-    (type: PendingSyncOperationType, payload: any) => {
+    (type: PendingSyncOperationType, payload: unknown) => {
+      lastLocalChangeRef.current = Date.now();
       updateQueue((ops) => [
         ...ops,
-        { id: generateId(), type, payload, createdAt: new Date().toISOString(), retryCount: 0 },
+        { id: generateId(), type, payload, createdAt: new Date().toISOString(), retryCount: 0, seq: nextSeq() },
       ]);
       scheduleSync(0);
     },
@@ -1343,6 +1464,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (processingRef.current) return processingRef.current;
 
     const run = async (): Promise<SyncResult> => {
+      await loadSavedQueue();
       if (pendingSyncOpsRef.current.every((op) => isOnHold(op))) return { synced: 0, failed: 0 };
       setIsSyncing(true);
 
@@ -1419,7 +1541,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     });
     processingRef.current = promise;
     return promise;
-  }, [executePendingSyncOperation, user, updateQueue, scheduleSync, checkServerReady, checkShiftsReady, isOnHold]);
+  }, [executePendingSyncOperation, user, updateQueue, scheduleSync, checkServerReady, checkShiftsReady, isOnHold, loadSavedQueue]);
   processQueueRef.current = processPendingSyncQueue;
 
   // Latest data, so the background refresh can tell whether anything changed on this device meanwhile.
@@ -1437,50 +1559,50 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Bill history entries found only on this PC that were queued for upload this session.
   const editLogsQueuedRef = useRef(new Set<string>());
 
-  /** Replaces local data with the cloud copy, table by table, skipping tables that did not change. */
+  /**
+   * Brings the cloud copy in, table by table. Each table is merged row by row (see lib/mergeRows):
+   * a row whose data is the same keeps this device's object and a table with no differences is
+   * left alone, so screens and the local database only deal with what really changed. (Comparing
+   * whole tables as text, and replacing every row, used to freeze the till for longer every year.)
+   */
   const applyCloudSnapshot = useCallback((snap: CloudSnapshot) => {
     const current = dataRef.current;
-    const changed = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b);
-    if (changed(current.categories, snap.categories)) setCategories(snap.categories);
+    setCategories((prev) => mergeRows(prev, snap.categories));
     // Missing optional tables keep the local copy.
-    if (snap.units && changed(current.units, snap.units)) setUnits(snap.units);
-    if (changed(current.products, snap.products)) setProducts(snap.products);
-    if (changed(current.orders, snap.orders)) setOrders(snap.orders);
-    if (changed(current.orderItems, snap.orderItems)) setOrderItems(snap.orderItems);
+    if (snap.units) setUnits((prev) => mergeRows(prev, snap.units!));
+    setProducts((prev) => mergeRows(prev, snap.products));
+    setOrders((prev) => mergeRows(prev, snap.orders));
+    setOrderItems((prev) => mergeRows(prev, snap.orderItems));
     if (snap.settings) {
       const next = { ...snap.settings, cardFeePercent: snap.settings.cardFeePercent ?? DEFAULT_SETTINGS.cardFeePercent };
-      if (changed(current.settings, next)) setSettings(next);
+      if (JSON.stringify(current.settings) !== JSON.stringify(next)) setSettings(next);
     }
-    if (changed(current.customers, snap.customers)) setCustomers(snap.customers);
-    if (changed(current.customerTransactions, snap.customerTransactions)) setCustomerTransactions(snap.customerTransactions);
-    if (snap.customerReminders && changed(current.customerReminders, snap.customerReminders)) setCustomerReminders(snap.customerReminders);
-    if (snap.suppliers && changed(current.suppliers, snap.suppliers)) setSuppliers(snap.suppliers);
-    if (snap.supplierPurchases && changed(current.supplierPurchases, snap.supplierPurchases)) setSupplierPurchases(snap.supplierPurchases);
-    if (snap.supplierPaymentSchedules && changed(current.supplierPaymentSchedules, snap.supplierPaymentSchedules)) {
-      setSupplierPaymentSchedules(snap.supplierPaymentSchedules);
+    setCustomers((prev) => mergeRows(prev, snap.customers));
+    setCustomerTransactions((prev) => mergeRows(prev, snap.customerTransactions));
+    if (snap.customerReminders) setCustomerReminders((prev) => mergeRows(prev, snap.customerReminders!));
+    if (snap.suppliers) setSuppliers((prev) => mergeRows(prev, snap.suppliers!));
+    if (snap.supplierPurchases) setSupplierPurchases((prev) => mergeRows(prev, snap.supplierPurchases!));
+    if (snap.supplierPaymentSchedules) {
+      setSupplierPaymentSchedules((prev) => mergeRows(prev, snap.supplierPaymentSchedules!));
     }
     // Merged: shifts not uploaded yet (e.g. held until the database has the shift tables) stay.
-    if (snap.cashShifts) {
-      const next = mergeCloudShifts(snap.cashShifts, current.cashShifts);
-      if (changed(current.cashShifts, next)) setCashShifts(next);
-    }
-    if (snap.stockBatches && changed(current.stockBatches, snap.stockBatches)) setStockBatches(snap.stockBatches);
-    if (snap.cashMovements) {
-      const next = mergeCloudMovements(snap.cashMovements, current.cashMovements);
-      if (changed(current.cashMovements, next)) setCashMovements(next);
-    }
+    if (snap.cashShifts) setCashShifts((prev) => mergeRows(prev, mergeCloudShifts(snap.cashShifts!, prev)));
+    if (snap.stockBatches) setStockBatches((prev) => mergeRows(prev, snap.stockBatches!));
+    if (snap.cashMovements) setCashMovements((prev) => mergeRows(prev, mergeCloudMovements(snap.cashMovements!, prev)));
     // Bill history is only ever added to, so entries kept only on this PC (saved before the cloud
     // kept them, or still waiting to upload) are merged in rather than dropped, and uploaded once.
     if (snap.orderEditLogs) {
       const cloudLogs = snap.orderEditLogs;
       const cloudIds = new Set(cloudLogs.map((l) => l.id));
       const localOnly = current.orderEditLogs.filter((l) => !cloudIds.has(l.id));
-      setOrderEditLogs((prev) => {
-        const merged = [...cloudLogs, ...prev.filter((l) => !cloudIds.has(l.id))].sort(
-          (a, b) => Date.parse(a.editedAt) - Date.parse(b.editedAt)
-        );
-        return changed(prev, merged) ? merged : prev;
-      });
+      setOrderEditLogs((prev) =>
+        mergeRows(
+          prev,
+          [...cloudLogs, ...prev.filter((l) => !cloudIds.has(l.id))].sort(
+            (a, b) => Date.parse(a.editedAt) - Date.parse(b.editedAt)
+          )
+        )
+      );
       const toUpload = localOnly.filter((l) => !editLogsQueuedRef.current.has(l.id));
       if (toUpload.length > 0) {
         toUpload.forEach((l) => editLogsQueuedRef.current.add(l.id));
@@ -1500,6 +1622,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const { writesInFlight, lastWriteStartedAt } = getCloudWriteActivity();
     const now = dataRef.current;
     return (
+      queueReadyRef.current &&
       // Shifts held for the database update don't count: the cloud copy is merged with them.
       pendingSyncOpsRef.current.every((op) => isOnHold(op)) &&
       !processingRef.current &&
@@ -1624,7 +1747,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const loadUnitsFallback = async (): Promise<Unit[]> => {
       // Units are seeded in the database; sample data is only for local (no Supabase) mode.
-      return await loadArrayFromDexie('units');
+      return await loadTable('units');
     };
 
     // A session that is valid right now (not just stored). Without one the database would
@@ -1664,6 +1787,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
         // Show the saved local copy straight away so the app opens instantly and works offline.
         if (!isHydrated) await loadFromDexie(false);
+        // Know what is still waiting to upload before comparing with the cloud.
+        await loadSavedQueue();
 
         // Only talk to the server with a live session; otherwise keep working from the local copy.
         const liveSession = await getLiveSession();
@@ -1700,7 +1825,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
         // Held carts are not stored in Supabase, so they always come from the local database.
         // (Bill history was loaded from it above and merged with the cloud copy.)
-        setHeldCarts(await loadArrayFromDexie('heldCarts'));
+        setHeldCarts(await loadTable('heldCarts'));
         setIsHydrated(true);
       } catch (error) {
         const rawMessage =
@@ -1726,36 +1851,36 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // Sample products/units/categories are for the no-Supabase demo only. With a database they would
     // reference rows that don't exist there and break every sale that includes them.
     const loadFromDexie = async (allowSamples: boolean) => {
-      const dbProducts = await loadArrayFromDexie('products');
+      const dbProducts = await loadTable('products');
       setProducts(dbProducts);
 
-      const dbUnits = await loadArrayFromDexie('units');
+      const dbUnits = await loadTable('units');
       setUnits(dbUnits.length || !allowSamples ? dbUnits : SAMPLE_UNITS);
 
-      const dbCategories = await loadArrayFromDexie('categories');
+      const dbCategories = await loadTable('categories');
       setCategories(dbCategories.length || !allowSamples ? dbCategories : SAMPLE_CATEGORIES);
       
-      const dbOrders: Order[] = await loadArrayFromDexie('orders');
+      const dbOrders: Order[] = await loadTable('orders');
       setOrders(dbOrders.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
-      setOrderItems(await loadArrayFromDexie('orderItems'));
+      setOrderItems(await loadTable('orderItems'));
       
       const dbSettings = await loadSettingsFromDexie();
       setSettings(dbSettings ? { ...DEFAULT_SETTINGS, ...dbSettings } : DEFAULT_SETTINGS);
       
-      setHeldCarts(await loadArrayFromDexie('heldCarts'));
-      setCustomers(await loadArrayFromDexie('customers'));
-      setCustomerTransactions(await loadArrayFromDexie('customerTransactions'));
-      setCustomerReminders(await loadArrayFromDexie('customerReminders'));
-      setSuppliers(await loadArrayFromDexie('suppliers'));
-      setSupplierPurchases(await loadArrayFromDexie('supplierPurchases'));
-      setSupplierPaymentSchedules(await loadArrayFromDexie('supplierPaymentSchedules'));
-      setOrderEditLogs(await loadArrayFromDexie('orderEditLogs'));
-      setStockBatches(await loadArrayFromDexie('stockBatches'));
+      setHeldCarts(await loadTable('heldCarts'));
+      setCustomers(await loadTable('customers'));
+      setCustomerTransactions(await loadTable('customerTransactions'));
+      setCustomerReminders(await loadTable('customerReminders'));
+      setSuppliers(await loadTable('suppliers'));
+      setSupplierPurchases(await loadTable('supplierPurchases'));
+      setSupplierPaymentSchedules(await loadTable('supplierPaymentSchedules'));
+      setOrderEditLogs(await loadTable('orderEditLogs'));
+      setStockBatches(await loadTable('stockBatches'));
       // Merged, not replaced: this also runs again right after sign-in, and a check-in made while it
       // was still reading must not be wiped by the older saved copy.
-      const storedShifts: CashShift[] = await loadArrayFromDexie('cashShifts');
+      const storedShifts: CashShift[] = await loadTable('cashShifts');
       setCashShifts((prev) => mergeById(storedShifts, prev));
-      const storedMovements: CashMovement[] = await loadArrayFromDexie('cashMovements');
+      const storedMovements: CashMovement[] = await loadTable('cashMovements');
       setCashMovements((prev) => mergeById(storedMovements, prev));
       setIsHydrated(true);
     };
@@ -1763,19 +1888,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     fetchData();
   }, [user?.id, refreshKey]);
 
-  const queueSaveFailedRef = useRef(false);
+  // Read the saved queue as soon as the app opens, so changes left from the last session upload.
   useEffect(() => {
-    try {
-      localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(pendingSyncOps));
-      queueSaveFailedRef.current = false;
-    } catch {
-      // Storage full (only after a very long time offline): keep working, but say so once.
-      if (!queueSaveFailedRef.current) {
-        queueSaveFailedRef.current = true;
-        toast.error('Too many changes waiting to upload. Connect to the internet soon so nothing is lost if the app is closed.');
-      }
-    }
-  }, [pendingSyncOps]);
+    void loadSavedQueue();
+  }, [loadSavedQueue]);
 
   useEffect(() => {
     const handleOnline = () => {
@@ -1801,7 +1917,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (pendingSyncOpsRef.current.some((op) => !isOnHold(op))) {
         void processQueueRef.current();
       } else {
-        if (!isLiveRef.current || Date.now() - lastFullRefreshRef.current > FULL_REFRESH_WHEN_LIVE_MS) {
+        const every = isLiveRef.current ? FULL_REFRESH_WHEN_LIVE_MS : FULL_REFRESH_WHEN_NOT_LIVE_MS;
+        const waited = Date.now() - lastFullRefreshRef.current;
+        const quiet = cartRef.current.length === 0 && Date.now() - lastLocalChangeRef.current > IDLE_BEFORE_REFRESH_MS;
+        if (waited > every && (quiet || waited > every * REFRESH_OVERDUE_FACTOR)) {
           void refreshFromCloudRef.current();
         }
         // Shifts held for the database update upload as soon as it has been run.
@@ -1832,7 +1951,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           row: (payload.new || {}) as Record<string, unknown>,
           oldRow: (payload.old || {}) as Record<string, unknown>,
         };
-        const busy = processingRef.current !== null || pendingSyncOpsRef.current.some((op) => !isOnHold(op));
+        const busy =
+          !queueReadyRef.current || processingRef.current !== null || pendingSyncOpsRef.current.some((op) => !isOnHold(op));
         if (!busy) {
           applyLiveChange(change);
         } else if (liveBufferRef.current.length < 5000) {
@@ -1872,76 +1992,76 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Save held carts to localStorage (keep local)
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('heldCarts', heldCarts);
+    writers.heldCarts.save(heldCarts);
   }, [heldCarts, isHydrated]);
 
   // Persist reference/inventory data locally as a durability fallback even when Supabase is configured.
   // This prevents data loss on refresh if a Supabase table is missing/misconfigured.
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('products', products);
+    writers.products.save(products);
   }, [products, isHydrated]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('units', units);
+    writers.units.save(units);
   }, [units, isHydrated]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('categories', categories);
+    writers.categories.save(categories);
   }, [categories, isHydrated]);
 
   // Save customers to localStorage
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('customers', customers);
+    writers.customers.save(customers);
   }, [customers, isHydrated]);
 
   // Save customer transactions to localStorage
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('customerTransactions', customerTransactions);
+    writers.customerTransactions.save(customerTransactions);
   }, [customerTransactions, isHydrated]);
 
   // Save customer reminders to localStorage
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('customerReminders', customerReminders);
+    writers.customerReminders.save(customerReminders);
   }, [customerReminders, isHydrated]);
 
   // Save suppliers to localStorage
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('suppliers', suppliers);
+    writers.suppliers.save(suppliers);
   }, [suppliers, isHydrated]);
 
   // Save supplier purchases to localStorage
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('supplierPurchases', supplierPurchases);
+    writers.supplierPurchases.save(supplierPurchases);
   }, [supplierPurchases, isHydrated]);
 
   // Save supplier payment schedules to localStorage
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('supplierPaymentSchedules', supplierPaymentSchedules);
+    writers.supplierPaymentSchedules.save(supplierPaymentSchedules);
   }, [supplierPaymentSchedules, isHydrated]);
 
   // Shifts and their cash entries are kept on this PC too, so check-in works offline.
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('cashShifts', cashShifts);
+    writers.cashShifts.save(cashShifts);
   }, [cashShifts, isHydrated]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('cashMovements', cashMovements);
+    writers.cashMovements.save(cashMovements);
   }, [cashMovements, isHydrated]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('stockBatches', stockBatches);
+    writers.stockBatches.save(stockBatches);
   }, [stockBatches, isHydrated]);
 
   useEffect(() => {
@@ -1951,17 +2071,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Sales history, bill-edit history and settings are also kept locally so the app can start offline.
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('orders', orders);
+    writers.orders.save(orders);
   }, [orders, isHydrated]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('orderItems', orderItems);
+    writers.orderItems.save(orderItems);
   }, [orderItems, isHydrated]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    void saveArrayToDexie('orderEditLogs', orderEditLogs);
+    writers.orderEditLogs.save(orderEditLogs);
   }, [orderEditLogs, isHydrated]);
 
   useEffect(() => {
@@ -2120,8 +2240,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     if (import.meta.env.VITE_SUPABASE_URL) {
       enqueuePendingSync('product_add', { newProduct, omitStock: true });
-    } else {
-      void saveArrayToDexie('products', productsRef.current);
     }
     if (product.stockQuantity > 0) addStockAsBatch(newProduct, product.stockQuantity, 'Opening stock', supplierId);
     else if (product.stockQuantity < 0) void adjustProductStock(newProduct.id, product.stockQuantity, 'Opening stock');
@@ -2180,8 +2298,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (Object.keys(dbUpdates).length > 0) {
         enqueuePendingSync('product_update', { id, dbUpdates });
       }
-    } else {
-      void saveArrayToDexie('products', productsRef.current);
     }
     if (stockDelta !== 0) void adjustProductStock(id, stockDelta);
     return true;
@@ -2213,8 +2329,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (import.meta.env.VITE_SUPABASE_URL) {
       enqueuePendingSync('product_delete', { ids });
       enqueuePendingSync('db_writes', { writes: [{ table: 'stock_batches', kind: 'delete', in: ['product_id', ids] }] });
-    } else {
-      void saveArrayToDexie('products', productsRef.current);
     }
   };
 
@@ -2243,8 +2357,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     if (import.meta.env.VITE_SUPABASE_URL) {
       enqueuePendingSync('db_writes', { writes: [{ table: 'units', kind: 'upsert', rows: newUnit }] });
-    } else {
-      void saveArrayToDexie('units', unitsRef.current);
     }
     return true;
   };
@@ -2273,8 +2385,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       enqueuePendingSync('db_writes', {
         writes: [{ table: 'units', kind: 'update', values: { name: next.name, description: next.description ?? null }, eq: ['id', id] }],
       });
-    } else {
-      void saveArrayToDexie('units', unitsRef.current);
     }
     return true;
   };
@@ -2306,9 +2416,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (target) writes.push({ table: 'products', kind: 'update', values: { unit_id: target }, eq: ['unit_id', id] });
       writes.push({ table: 'units', kind: 'delete', eq: ['id', id] });
       enqueuePendingSync('db_writes', { writes });
-    } else {
-      void saveArrayToDexie('units', unitsRef.current);
-      void saveArrayToDexie('products', productsRef.current);
     }
     return true;
   };
@@ -2334,8 +2441,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     if (import.meta.env.VITE_SUPABASE_URL) {
       enqueuePendingSync('db_writes', { writes: [{ table: 'categories', kind: 'upsert', rows: newCategory }] });
-    } else {
-      void saveArrayToDexie('categories', categoriesRef.current);
     }
     return true;
   };
@@ -2364,8 +2469,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       enqueuePendingSync('db_writes', {
         writes: [{ table: 'categories', kind: 'update', values: { name: next.name, description: next.description }, eq: ['id', id] }],
       });
-    } else {
-      void saveArrayToDexie('categories', categoriesRef.current);
     }
     return true;
   };
@@ -2395,9 +2498,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (target) writes.push({ table: 'products', kind: 'update', values: { category_id: target }, eq: ['category_id', id] });
       writes.push({ table: 'categories', kind: 'delete', eq: ['id', id] });
       enqueuePendingSync('db_writes', { writes });
-    } else {
-      void saveArrayToDexie('categories', categoriesRef.current);
-      void saveArrayToDexie('products', productsRef.current);
     }
     return true;
   };
@@ -2782,9 +2882,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (import.meta.env.VITE_SUPABASE_URL) {
       // Uploaded in the background: checkout never waits for the internet.
       enqueuePendingSync('order_with_items', { order, orderItems: newOrderItems });
-    } else {
-      void saveArrayToDexie('orders', [order, ...orders]);
-      void saveArrayToDexie('orderItems', [...orderItems, ...newOrderItems]);
     }
 
     return order;
@@ -2814,9 +2911,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (updates.customerId !== undefined) dbUpdates.customer_id = updates.customerId;
 
       enqueuePendingSync('db_writes', { writes: [{ table: 'orders', kind: 'update', values: dbUpdates, eq: ['id', id] }] });
-    } else {
-      const updatedOrders = orders.map((o) => (o.id === id ? { ...o, ...updates } : o));
-      void saveArrayToDexie('orders', updatedOrders);
     }
   };
 
@@ -3335,7 +3429,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSettings((prev) => ({ ...prev, ...updates }));
 
     if (import.meta.env.VITE_SUPABASE_URL) {
-      const dbUpdates: any = {};
+      const dbUpdates: Record<string, unknown> = {};
       if (updates.storeName !== undefined) dbUpdates.store_name = updates.storeName;
       if (updates.address !== undefined) dbUpdates.address = updates.address;
       if (updates.phone !== undefined) dbUpdates.phone = updates.phone;

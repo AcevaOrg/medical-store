@@ -12,6 +12,7 @@ import { HeldCartsPanel } from '@/components/pos/HeldCartsPanel';
 import { printOrderReceipt } from '@/components/pos/Receipt';
 import { CancelBillDialog } from '@/components/pos/CancelBillDialog';
 import { ExchangeDialog } from '@/components/pos/ExchangeDialog';
+import { ProductCard } from '@/components/pos/ProductCard';
 import { ShiftBar } from '@/components/shift/ShiftBar';
 import { StartShiftDialog } from '@/components/shift/StartShiftDialog';
 import {
@@ -44,9 +45,10 @@ import {
   ArrowLeftRight,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { Order, PaymentMethod } from '@/types/pos';
+import { Order, PaymentMethod, Product } from '@/types/pos';
 import { format } from 'date-fns';
 import { computeEditedOrderTotals, exchangeShareLines } from '@/lib/orderMath';
+import { buildProductSearchIndex, searchProducts } from '@/lib/productSearch';
 import {
   billNumber,
   cancelBlockReason,
@@ -57,6 +59,9 @@ import {
 
 // How many bills Manage Bills lists at once (the newest, or the newest matches of a search).
 const BILL_LIST_LIMIT = 50;
+
+// How many products the till draws at once; "Show more" adds another page.
+const GRID_PAGE_SIZE = 60;
 
 /** Which way the money went on an exchange, e.g. "Refund PKR 1,100"; null for a normal bill. */
 function exchangeAmountLabel(order: Order): string | null {
@@ -201,21 +206,23 @@ export default function POSTerminal() {
   const editCardFee = editTotals?.cardFeeAmount ?? 0;
   const editTotal = editTotals?.totalAmount ?? 0;
 
-  const filteredProducts = products.filter(
-    (p) =>
-      (p.barcodeEnabled && !!p.barcode && p.barcode.toLowerCase().includes(searchQuery.toLowerCase())) ||
-      p.sku.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      p.name.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  // The product text is lowercased once per product change, not on every key press, and a scan
+  // finds its product by lookup instead of a pass over every product (see lib/productSearch).
+  const searchIndex = useMemo(() => buildProductSearchIndex(products), [products]);
+  const filteredProducts = useMemo(() => searchProducts(searchIndex, searchQuery), [searchIndex, searchQuery]);
+
+  // The grid draws a screenful at a time: a cashier scans or searches, so drawing every product of
+  // a big shop would only slow each key press down. Starts over whenever the search changes.
+  const [gridLimit, setGridLimit] = useState(GRID_PAGE_SIZE);
+  useEffect(() => setGridLimit(GRID_PAGE_SIZE), [searchQuery]);
+  const shownProducts = useMemo(() => filteredProducts.slice(0, gridLimit), [filteredProducts, gridLimit]);
 
   const cartItemsCount = cart.reduce((sum, item) => sum + item.quantity, 0);
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && searchQuery) {
       const query = searchQuery.trim().toLowerCase();
-      const barcodeProductAny = products.find(
-        (p) => p.barcode && p.barcode.toLowerCase() === query
-      );
+      const barcodeProductAny = searchIndex.byBarcodeAny.get(query);
 
       if (barcodeProductAny && !barcodeProductAny.barcodeEnabled) {
         toast.error('Barcode scanning is disabled for this product');
@@ -223,9 +230,7 @@ export default function POSTerminal() {
         return;
       }
 
-      const product =
-        products.find((p) => p.barcodeEnabled && p.barcode && p.barcode.toLowerCase() === query) ||
-        products.find((p) => p.sku.toLowerCase() === query);
+      const product = searchIndex.byBarcodeEnabled.get(query) || searchIndex.bySku.get(query);
 
       if (product) {
         if (product.stockQuantity <= 0 && !settings.allowNegativeStock) {
@@ -257,6 +262,11 @@ export default function POSTerminal() {
     toast.success(`Added ${product.name}`);
     searchInputRef.current?.focus();
   };
+  // Always the latest handler behind one function that never changes, so the product cards (which
+  // only redraw when their props change) are not redrawn every time something is added to the cart.
+  const handleProductClickRef = useRef(handleProductClick);
+  handleProductClickRef.current = handleProductClick;
+  const pickProduct = useCallback((product: Product) => handleProductClickRef.current(product), []);
 
   const handleCheckoutComplete = (order: Order) => {
     setLastOrder(order);
@@ -578,61 +588,22 @@ export default function POSTerminal() {
       {/* Product Grid */}
       <div className="flex-1 overflow-auto p-6">
         <div className="grid grid-cols-[repeat(auto-fill,minmax(10rem,1fr))] gap-4">
-          {filteredProducts.map((product) => {
-            const isLowStock =
-              product.stockQuantity > 0 &&
-              product.stockQuantity < product.lowStockThreshold;
-            const isOutOfStock = product.stockQuantity <= 0;
-
-            return (
-              <button
-                key={product.id}
-                onClick={() => handleProductClick(product)}
-                disabled={isOutOfStock && !settings.allowNegativeStock}
-                className="group relative p-4 glass-card rounded-xl text-left hover:bg-primary/5 hover:border-primary/30 transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed flex flex-col overflow-hidden"
-              >
-                <div className="absolute inset-0 bg-gradient-to-br from-primary/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
-                
-                <div className="relative z-10 flex justify-between items-start gap-2 mb-3">
-                  <span className="font-mono text-[10px] text-muted-foreground/70 bg-muted/50 px-1.5 py-0.5 rounded border border-border/50 truncate max-w-[70%]">
-                    {product.sku}
-                  </span>
-                  {isLowStock && (
-                    <Badge variant="outline" className="text-warning border-warning/50 bg-warning/10 text-[10px] px-1.5 h-5">
-                      Low
-                    </Badge>
-                  )}
-                  {isOutOfStock && (
-                    <Badge variant="destructive" className="text-[10px] px-1.5 h-5 shadow-lg shadow-destructive/20">
-                      Out
-                    </Badge>
-                  )}
-                </div>
-                
-                <p className="relative z-10 font-medium text-sm break-words text-foreground/90 group-hover:text-primary transition-colors">
-                  {product.name}
-                </p>
-                <span className={cn(
-                  "relative z-10 self-start mt-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded-md",
-                  isOutOfStock ? "bg-destructive/20 text-destructive border border-destructive/30" :
-                  isLowStock ? "bg-amber-500/20 text-amber-500 border border-amber-500/30" :
-                  "bg-success/20 text-success border border-success/30"
-                )}>
-                  Qty: {product.stockQuantity}
-                </span>
-                
-                <div className="relative z-10 mt-auto pt-3 flex items-end justify-between">
-                  <p className="text-lg font-bold text-foreground tracking-tight">
-                    {formatPKR(product.sellingPrice)}
-                  </p>
-                  <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center text-primary opacity-0 group-hover:opacity-100 transform translate-y-2 group-hover:translate-y-0 transition-all duration-300">
-                    <ShoppingCart className="w-4 h-4" />
-                  </div>
-                </div>
-              </button>
-            );
-          })}
+          {shownProducts.map((product) => (
+            <ProductCard
+              key={product.id}
+              product={product}
+              allowNegativeStock={settings.allowNegativeStock}
+              onPick={pickProduct}
+            />
+          ))}
         </div>
+        {filteredProducts.length > shownProducts.length && (
+          <div className="flex justify-center pt-6">
+            <Button variant="outline" onClick={() => setGridLimit((n) => n + GRID_PAGE_SIZE)}>
+              Show more ({filteredProducts.length - shownProducts.length} more)
+            </Button>
+          </div>
+        )}
         {filteredProducts.length === 0 && searchQuery && (
           <div className="text-center text-muted-foreground py-20 flex flex-col items-center gap-4">
             <div className="w-16 h-16 rounded-full bg-muted/50 flex items-center justify-center">

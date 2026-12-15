@@ -41,10 +41,12 @@ export class POSDatabase extends Dexie {
   syncQueue!: Table<{
     id: string;
     type: string;
-    payload: any;
+    payload: unknown;
     createdAt: string;
     retryCount: number;
     lastError?: string;
+    parked?: boolean;
+    seq?: number;
   }, string>;
 
   constructor() {
@@ -83,9 +85,9 @@ export class POSDatabase extends Dexie {
 
 export const db = new POSDatabase();
 
-export async function saveArrayToDexie(tableName: keyof POSDatabase, data: any[]) {
+export async function saveArrayToDexie(tableName: keyof POSDatabase, data: unknown[]) {
   try {
-    const table = db[tableName] as Table<any, any>;
+    const table = db[tableName] as Table<unknown, unknown>;
     if (!table) return;
     await db.transaction('rw', table, async () => {
       await table.clear();
@@ -96,9 +98,9 @@ export async function saveArrayToDexie(tableName: keyof POSDatabase, data: any[]
   }
 }
 
-export async function loadArrayFromDexie(tableName: keyof POSDatabase): Promise<any[]> {
+export async function loadArrayFromDexie(tableName: keyof POSDatabase): Promise<unknown[]> {
   try {
-    const table = db[tableName] as Table<any, any>;
+    const table = db[tableName] as Table<unknown, unknown>;
     if (!table) return [];
     return await table.toArray();
   } catch (err) {
