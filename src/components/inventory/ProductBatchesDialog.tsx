@@ -178,7 +178,21 @@ export function ProductBatchesDialog({ productId, onClose }: { productId: string
                   batches.map((b) => (
                     <TableRow key={b.id} className={b.quantityRemaining <= 0 ? 'text-muted-foreground' : undefined}>
                       <TableCell>{supplierLabel(b.supplierId || NO_SUPPLIER_KEY, suppliers)}</TableCell>
-                      <TableCell>{b.invoiceNumber || '-'}</TableCell>
+                      <TableCell>
+                        {b.invoiceNumber || '-'}
+                        {b.replacesBatchId && (
+                          <Badge
+                            variant="outline"
+                            className="ml-1"
+                            title={(() => {
+                              const old = stockBatches.find((x) => x.id === b.replacesBatchId);
+                              return old ? `Replaces stock received ${fmtDate(old.receivedAt)} (exp ${fmtDate(old.expiryDate)})` : 'Expiry exchange';
+                            })()}
+                          >
+                            Exchange
+                          </Badge>
+                        )}
+                      </TableCell>
                       <TableCell className="whitespace-nowrap">{fmtDate(b.receivedAt)}</TableCell>
                       <TableCell><ExpiryCell date={b.expiryDate} /></TableCell>
                       <TableCell className="text-right">{formatPKR(b.unitCost)}</TableCell>

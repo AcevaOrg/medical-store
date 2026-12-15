@@ -53,6 +53,37 @@ export interface StockBatch {
   expiryDate?: string; // ISO date string (YYYY-MM-DD)
   receivedAt: string;
   note?: string;
+  /** Set on stock that came back from a supplier in an expiry exchange. */
+  exchangeId?: string;
+  /** The batch this stock replaces (the near-expiry one that was sent back). */
+  replacesBatchId?: string;
+}
+
+/** One line of an expiry exchange: units of an old batch that came back as a fresh batch. */
+export interface ExpiryExchangeItem {
+  productId: string;
+  productName: string;
+  fromBatchId: string;
+  toBatchId: string;
+  quantity: number;
+  unitCost: number;
+  oldExpiry?: string;
+  newExpiry: string;
+}
+
+/**
+ * Near-expiry stock sent back to a supplier and exchanged for fresh stock. It has its own record
+ * and never touches the supplier or customer ledgers.
+ */
+export interface SupplierExchange {
+  id: string;
+  supplierId: string;
+  invoiceNumber: string;
+  exchangeDate: string; // YYYY-MM-DD
+  note?: string;
+  items: ExpiryExchangeItem[];
+  createdBy?: string;
+  createdAt: string;
 }
 
 /** Units of a bill line taken from one batch. Negative on goods brought back. */
