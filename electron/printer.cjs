@@ -44,12 +44,24 @@ public class PosRawPrint {
   }
 }
 '@
-try {
-  $bytes = [System.IO.File]::ReadAllBytes($env:POS_RAW_FILE)
-  [PosRawPrint]::Send($env:POS_RAW_PRINTER, $bytes)
-} catch {
-  [Console]::Error.WriteLine($_.Exception.Message)
-  exit 1
+# Stays running: one job per input line (JSON with the printer name and the bytes as base64),
+# one answer line per job ("OK id" or "ERR id message"). The C# above is compiled only once.
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+[Console]::Out.WriteLine("READY")
+[Console]::Out.Flush()
+while (($line = [Console]::In.ReadLine()) -ne $null) {
+  $id = "0"
+  try {
+    $job = $line | ConvertFrom-Json
+    $id = [string]$job.id
+    [PosRawPrint]::Send([string]$job.printer, [Convert]::FromBase64String([string]$job.data))
+    [Console]::Out.WriteLine("OK " + $id)
+  } catch {
+    $msg = ($_.Exception.Message -replace "[\r\n]+", " ")
+    [Console]::Out.WriteLine("ERR " + $id + " " + $msg)
+  }
+  [Console]::Out.Flush()
 }
 `;
 
@@ -59,61 +71,122 @@ const TIMEOUT_MS = 20000;
 // One job at a time, so two quick prints can never interleave on the printer.
 let queue = Promise.resolve();
 
-function runRawPrint(printerName, data) {
-  return new Promise((resolve, reject) => {
-    const id = crypto.randomBytes(8).toString('hex');
-    const dataFile = path.join(os.tmpdir(), `pos-receipt-${id}.bin`);
-    const scriptFile = path.join(os.tmpdir(), `pos-rawprint-${id}.ps1`);
-    const cleanup = () => {
-      for (const f of [dataFile, scriptFile]) {
-        try {
-          fs.unlinkSync(f);
-        } catch {
-          /* already gone */
-        }
-      }
-    };
+// The PowerShell helper starts once (see warmUp) and then takes every job over its input, so a
+// receipt no longer waits for PowerShell to start and compile each time.
+let helper = null; // { child, scriptFile, ready: Promise, pending: Map }
+let nextJobId = 1;
 
+function startHelper() {
+  const scriptFile = path.join(os.tmpdir(), `pos-rawprint-${crypto.randomBytes(8).toString('hex')}.ps1`);
+  fs.writeFileSync(scriptFile, PS_SCRIPT, 'utf8');
+  const child = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptFile],
+    { windowsHide: true }
+  );
+  const state = { child, scriptFile, pending: new Map(), buffer: '', ready: null, markReady: null, dead: false };
+  state.ready = new Promise((resolve) => {
+    state.markReady = resolve;
+  });
+
+  const finish = (error) => {
+    if (state.dead) return;
+    state.dead = true;
+    if (helper === state) helper = null;
     try {
-      fs.writeFileSync(dataFile, data);
-      fs.writeFileSync(scriptFile, PS_SCRIPT, 'utf8');
-    } catch (err) {
-      cleanup();
-      reject(new Error(`Could not prepare print job: ${err.message}`));
-      return;
+      fs.unlinkSync(scriptFile);
+    } catch {
+      /* already gone */
     }
+    for (const job of state.pending.values()) {
+      clearTimeout(job.timer);
+      job.reject(error);
+    }
+    state.pending.clear();
+    state.markReady();
+  };
 
-    const child = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptFile],
-      {
-        windowsHide: true,
-        env: { ...process.env, POS_RAW_PRINTER: printerName, POS_RAW_FILE: dataFile },
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    state.buffer += chunk;
+    let nl;
+    while ((nl = state.buffer.indexOf('\n')) >= 0) {
+      const line = state.buffer.slice(0, nl).replace(/\r$/, '');
+      state.buffer = state.buffer.slice(nl + 1);
+      if (line === 'READY') {
+        state.markReady();
+        continue;
       }
-    );
+      const m = /^(OK|ERR) (\S+)(?: (.*))?$/.exec(line);
+      if (!m) continue;
+      const job = state.pending.get(m[2]);
+      if (!job) continue;
+      state.pending.delete(m[2]);
+      clearTimeout(job.timer);
+      if (m[1] === 'OK') job.resolve();
+      else job.reject(new Error(m[3] || 'Print failed'));
+    }
+  });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk.toString();
+  });
+  child.on('error', (err) => finish(new Error(`Could not start PowerShell: ${err.message}`)));
+  child.on('close', (code) => finish(new Error(stderr.trim() || `Print helper stopped (exit code ${code})`)));
+  return state;
+}
 
-    let stderr = '';
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
-    });
+function getHelper() {
+  if (!helper) helper = startHelper();
+  return helper;
+}
 
+/** Starts the print helper ahead of the first receipt. Safe to call more than once. */
+function warmUp() {
+  try {
+    getHelper();
+  } catch {
+    /* printing will try again when a receipt is sent */
+  }
+}
+
+/** Stops the helper (when the app closes). */
+function shutdown() {
+  if (helper) {
+    try {
+      helper.child.kill();
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+async function runRawPrint(printerName, data) {
+  const state = getHelper();
+  await state.ready;
+  if (state.dead) throw new Error('Could not start the print helper');
+  const id = String(nextJobId++);
+  await new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      child.kill();
-      cleanup();
+      state.pending.delete(id);
       reject(new Error('Printing timed out'));
+      // A stuck helper is replaced by a fresh one for the next receipt. It is let go right now,
+      // not when its process finally closes, or a receipt sent straight away would be written to it.
+      if (helper === state) helper = null;
+      try {
+        state.child.kill();
+      } catch {
+        /* already gone */
+      }
     }, TIMEOUT_MS);
-
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      cleanup();
-      reject(new Error(`Could not start PowerShell: ${err.message}`));
-    });
-
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      cleanup();
-      if (code === 0) resolve();
-      else reject(new Error(stderr.trim() || `Print failed (exit code ${code})`));
+    state.pending.set(id, { resolve, reject, timer });
+    const line = JSON.stringify({ id, printer: printerName, data: data.toString('base64') }) + '\n';
+    state.child.stdin.write(line, (err) => {
+      if (err) {
+        clearTimeout(timer);
+        state.pending.delete(id);
+        reject(new Error(`Could not reach the print helper: ${err.message}`));
+      }
     });
   });
 }
@@ -135,4 +208,4 @@ function printRaw(printerName, data) {
   return job;
 }
 
-module.exports = { printRaw };
+module.exports = { printRaw, warmUp, shutdown };

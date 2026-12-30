@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import {
   useReactTable,
   getCoreRowModel,
@@ -51,25 +51,35 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Plus, Trash2, Search, ArrowUpDown, Package, FolderOpen, Edit, X } from 'lucide-react';
+import { Plus, Trash2, Search, ArrowUpDown, Package, FolderOpen, Edit, X, RefreshCw, Upload } from 'lucide-react';
 import { ProductForm } from '@/components/inventory/ProductForm';
 import { QuickAddModal } from '@/components/inventory/QuickAddModal';
+import { ExpiryExchangeModal } from '@/components/inventory/ExpiryExchangeModal';
+import { countNearExpiry, NEAR_EXPIRY_MONTHS } from '@/lib/expiryExchange';
 import { ReceiveSupplierStockModal } from '@/components/inventory/ReceiveSupplierStockModal';
 import { UnitsModal } from '@/components/inventory/UnitsModal';
+import { ProductBatchesDialog } from '@/components/inventory/ProductBatchesDialog';
+import { stockBySupplier } from '@/lib/batches';
+import { NO_SUPPLIER_KEY, supplierLabel } from '@/lib/reports';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
-import { parseLocalDate } from '@/lib/dates';
-import { formatPKR } from '@/pages/Analytics';
+import { parseLocalDate, todayLocal } from '@/lib/dates';
+import { formatPKR } from '@/lib/format';
+import { stockLevel } from '@/lib/stockStatus';
+import { ImportDialog } from '@/components/ImportDialog';
 
 export default function Inventory() {
-  const { products, units, categories, suppliers, cart, heldCarts, deleteProducts, addCategory, updateCategory, deleteCategory } =
+  const { products, units, categories, suppliers, stockBatches, cart, heldCarts, deleteProducts, addCategory, updateCategory, deleteCategory } =
     useStore();
   const [sorting, setSorting] = useState<SortingState>([]);
   const [globalFilter, setGlobalFilter] = useState('');
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
+  const [isImportOpen, setIsImportOpen] = useState(false);
   const [isReceiveSupplierStockOpen, setIsReceiveSupplierStockOpen] = useState(false);
+  const [isExpiryExchangeOpen, setIsExpiryExchangeOpen] = useState(false);
+  const nearExpiryCount = useMemo(() => countNearExpiry(stockBatches, NEAR_EXPIRY_MONTHS, todayLocal()), [stockBatches]);
   const [isUnitsModalOpen, setIsUnitsModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   
@@ -80,19 +90,42 @@ export default function Inventory() {
   const [deleteCategoryId, setDeleteCategoryId] = useState<string | null>(null);
   const [replacementCategoryId, setReplacementCategoryId] = useState('');
   const [bulkDeleteIds, setBulkDeleteIds] = useState<string[] | null>(null);
+  const [supplierFilter, setSupplierFilter] = useState('all');
+  const [batchesProductId, setBatchesProductId] = useState<string | null>(null);
 
-  const getCategoryName = (categoryId: string) => {
-    return categories.find((c) => c.id === categoryId)?.name || 'Unknown';
-  };
+  // Batches that still have stock, per product.
+  const stockedBatches = useMemo(() => {
+    const map = new Map<string, typeof stockBatches>();
+    for (const batch of stockBatches) {
+      if (batch.quantityRemaining <= 0) continue;
+      const list = map.get(batch.productId);
+      if (list) list.push(batch);
+      else map.set(batch.productId, [batch]);
+    }
+    return map;
+  }, [stockBatches]);
 
-  const getUnitName = (unitId: string) => {
-    return units.find((u) => u.id === unitId)?.name || 'Unknown';
-  };
+  const visibleProducts = useMemo(
+    () =>
+      supplierFilter === 'all'
+        ? products
+        : products.filter((p) => (stockedBatches.get(p.id) || []).some((b) => b.supplierId === supplierFilter)),
+    [products, stockedBatches, supplierFilter]
+  );
+
+  const getCategoryName = useCallback(
+    (categoryId: string) => categories.find((c) => c.id === categoryId)?.name || 'Unknown',
+    [categories]
+  );
+
+  const getUnitName = useCallback(
+    (unitId: string) => units.find((u) => u.id === unitId)?.name || 'Unknown',
+    [units]
+  );
 
   const getStockStatus = (product: Product) => {
-    if (product.stockQuantity <= 0) return 'critical';
-    if (product.stockQuantity < product.lowStockThreshold) return 'low';
-    return 'ok';
+    const level = stockLevel(product.stockQuantity, product.lowStockThreshold);
+    return level === 'out' ? 'critical' : level;
   };
 
   const getExpiryStatus = (expiryDate?: string) => {
@@ -202,16 +235,28 @@ export default function Inventory() {
         cell: ({ row }) => {
           const product = row.original;
           const status = getStockStatus(product);
+          const split = stockBySupplier(product.stockQuantity, stockedBatches.get(product.id) || []);
           return (
-            <span
-              className={cn(
-                status === 'critical' && 'stock-critical',
-                status === 'low' && 'stock-low',
-                status === 'ok' && 'stock-ok'
+            <div className="flex flex-col items-start gap-1">
+              <span
+                className={cn(
+                  status === 'critical' && 'stock-critical',
+                  status === 'low' && 'stock-low',
+                  status === 'ok' && 'stock-ok'
+                )}
+              >
+                {product.stockQuantity}
+              </span>
+              {split.some((s) => s.supplierId) && (
+                <span className="flex flex-col text-[11px] leading-tight text-muted-foreground">
+                  {split.map((s) => (
+                    <span key={s.supplierId || NO_SUPPLIER_KEY} className="whitespace-nowrap">
+                      {supplierLabel(s.supplierId || NO_SUPPLIER_KEY, suppliers)} {s.quantity}
+                    </span>
+                  ))}
+                </span>
               )}
-            >
-              {product.stockQuantity}
-            </span>
+            </div>
           );
         },
       },
@@ -219,9 +264,19 @@ export default function Inventory() {
         // Amounts without "PKR" (the header says Rs) so they stay on one line in a narrow table.
         accessorKey: 'costPrice',
         header: 'Cost (Rs)',
-        cell: ({ row }) => (
-          <span className="whitespace-nowrap">{(row.getValue('costPrice') as number).toLocaleString('en-PK')}</span>
-        ),
+        cell: ({ row }) => {
+          // A range when the stock on hand was bought at different prices.
+          const costs = (stockedBatches.get(row.original.id) || []).map((b) => b.unitCost);
+          if (costs.length === 0) costs.push(row.original.costPrice);
+          const low = Math.min(...costs);
+          const high = Math.max(...costs);
+          return (
+            <span className="whitespace-nowrap">
+              {low.toLocaleString('en-PK')}
+              {high !== low && ` – ${high.toLocaleString('en-PK')}`}
+            </span>
+          );
+        },
       },
       {
         accessorKey: 'sellingPrice',
@@ -286,21 +341,22 @@ export default function Inventory() {
       {
         id: 'actions',
         cell: ({ row }) => (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setEditingProduct(row.original)}
-          >
-            Edit
-          </Button>
+          <div className="flex flex-col items-start">
+            <Button variant="ghost" size="sm" onClick={() => setBatchesProductId(row.original.id)}>
+              Batches
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => setEditingProduct(row.original)}>
+              Edit
+            </Button>
+          </div>
         ),
       },
     ],
-    [categories, units]
+    [suppliers, stockedBatches, getCategoryName, getUnitName]
   );
 
   const table = useReactTable({
-    data: products,
+    data: visibleProducts,
     columns,
     getRowId: (row) => row.id,
     state: {
@@ -309,17 +365,24 @@ export default function Inventory() {
       rowSelection,
     },
     onSortingChange: setSorting,
-    onGlobalFilterChange: setGlobalFilter,
-    // Search looks at the name, formula, SKU, barcode and category once per row.
+    // Search looks at the name, formula, SKU, barcode and category once per row (the default looks
+    // at every column, so "100" matched prices).
     getColumnCanGlobalFilter: (column) => column.id === 'name',
-    globalFilterFn: (row, _columnId, filterValue) => {
-      const q = String(filterValue ?? '').trim().toLowerCase();
-      if (!q) return true;
+    globalFilterFn: (row, _columnId, filterValue: string) => {
       const p = row.original;
-      return [p.name, p.description, p.sku, p.barcode, getCategoryName(p.categoryId)].some((v) =>
-        (v || '').toLowerCase().includes(q)
-      );
+      const hay = `${p.name} ${p.description ?? ''} ${p.sku} ${p.barcode ?? ''} ${getCategoryName(p.categoryId)}`.toLowerCase();
+      return String(filterValue)
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean)
+        .every((word) => hay.includes(word));
     },
+    onGlobalFilterChange: (value) => {
+      setGlobalFilter(value);
+      table.setPageIndex(0); // a new search starts on its first page
+    },
+    // Saving an edit or a sale elsewhere must not throw the user back to page 1.
+    autoResetPageIndex: false,
     onRowSelectionChange: setRowSelection,
     getCoreRowModel: getCoreRowModel(),
     getFilteredRowModel: getFilteredRowModel(),
@@ -329,6 +392,13 @@ export default function Inventory() {
       pagination: { pageSize: 20 },
     },
   });
+
+  // Rows can disappear (deleted, sold out of a filter): never stay on a page that no longer exists.
+  const pageCount = table.getPageCount();
+  const pageIndex = table.getState().pagination.pageIndex;
+  useEffect(() => {
+    if (pageCount > 0 && pageIndex >= pageCount) table.setPageIndex(pageCount - 1);
+  }, [pageCount, pageIndex, table]);
 
   const selectedCount = Object.keys(rowSelection).length;
 
@@ -440,6 +510,10 @@ export default function Inventory() {
             <Package className="w-4 h-4 mr-2" />
             Quick Add Stock
           </Button>
+          <Button variant="outline" onClick={() => setIsImportOpen(true)}>
+            <Upload className="w-4 h-4 mr-2" />
+            Import from file
+          </Button>
           <Button
             variant="outline"
             onClick={() => {
@@ -452,6 +526,22 @@ export default function Inventory() {
           >
             <Package className="w-4 h-4 mr-2" />
             Receive Supplier Stock
+          </Button>
+          <Button
+            variant="outline"
+            onClick={() => {
+              if (suppliers.length === 0) {
+                toast.error('Please add at least one supplier first');
+                return;
+              }
+              setIsExpiryExchangeOpen(true);
+            }}
+          >
+            <RefreshCw className="w-4 h-4 mr-2" />
+            Expiry Exchange
+            {nearExpiryCount > 0 && (
+              <span className="ml-2 rounded-full bg-amber-500 px-1.5 text-xs font-semibold text-white">{nearExpiryCount}</span>
+            )}
           </Button>
            <Button
              variant="outline"
@@ -487,6 +577,27 @@ export default function Inventory() {
             className="pl-10"
           />
         </div>
+        {suppliers.length > 0 && (
+          <Select
+            value={supplierFilter}
+            onValueChange={(value) => {
+              setSupplierFilter(value);
+              setRowSelection({});
+            }}
+          >
+            <SelectTrigger className="w-52" aria-label="Supplier">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All suppliers</SelectItem>
+              {suppliers.map((s) => (
+                <SelectItem key={s.id} value={s.id}>
+                  {s.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
         {selectedCount > 0 && (
           <Button variant="destructive" size="sm" onClick={handleBulkDelete}>
             <Trash2 className="w-4 h-4 mr-2" />
@@ -539,7 +650,20 @@ export default function Inventory() {
         <div className="text-sm text-muted-foreground">
           Page {table.getState().pagination.pageIndex + 1} of {table.getPageCount()}
         </div>
-        <div className="flex gap-2">
+        <div className="flex items-center gap-2">
+          <Input
+            type="number"
+            min={1}
+            max={Math.max(1, table.getPageCount())}
+            placeholder="Go to page"
+            aria-label="Go to page"
+            className="h-8 w-28"
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter') return;
+              const n = Number((e.target as HTMLInputElement).value);
+              if (Number.isInteger(n) && n >= 1) table.setPageIndex(Math.min(n, Math.max(1, table.getPageCount())) - 1);
+            }}
+          />
           <Button
             variant="outline"
             size="sm"
@@ -576,8 +700,10 @@ export default function Inventory() {
 
       {/* Quick Add Stock Modal */}
       <QuickAddModal open={isQuickAddOpen} onOpenChange={setIsQuickAddOpen} />
+      <ImportDialog kind="products" open={isImportOpen} onOpenChange={setIsImportOpen} />
 
       {/* Receive Stock from Supplier Modal */}
+      <ExpiryExchangeModal open={isExpiryExchangeOpen} onOpenChange={setIsExpiryExchangeOpen} />
       <ReceiveSupplierStockModal
         open={isReceiveSupplierStockOpen}
         onOpenChange={setIsReceiveSupplierStockOpen}
@@ -774,6 +900,7 @@ export default function Inventory() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      <ProductBatchesDialog productId={batchesProductId} onClose={() => setBatchesProductId(null)} />
     </div>
   );
 }

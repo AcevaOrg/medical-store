@@ -3,7 +3,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { useStore } from '@/contexts/useStore';
 import { cn } from '@/lib/utils';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import { printReport } from '@/lib/reportExport';
 import { shiftReportText } from '@/lib/shifts';
 import type { CashShift, ShiftSummary } from '@/types/pos';
@@ -129,6 +129,15 @@ export function ShiftSummaryView({
         </div>
       </div>
 
+      {!!summary.cancelledCount && (
+        <div className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs">
+          <span className="font-semibold">
+            {summary.cancelledCount} cancelled bill{summary.cancelledCount === 1 ? '' : 's'}
+          </span>{' '}
+          worth {formatPKR(summary.cancelledAmount ?? 0)} (not counted above). Details are in Reports &gt; Activity.
+        </div>
+      )}
+
       {shift.closingNote && <p className="text-xs text-muted-foreground">Note: {shift.closingNote}</p>}
     </div>
   );
@@ -159,6 +168,9 @@ export function ShiftShareButtons({ shift, summary }: { shift: CashShift; summar
       { label: 'Bank/wallet transfer (not in drawer)', amount: summary.transferSales },
       { label: 'Udhaar sales (not in drawer)', amount: summary.creditSales }
     );
+    if (summary.cancelledCount) {
+      rows.push({ label: `Cancelled bills (${summary.cancelledCount}, not counted)`, amount: summary.cancelledAmount ?? 0 });
+    }
     printReport({
       title: 'Shift Report',
       storeName: settings.storeName,

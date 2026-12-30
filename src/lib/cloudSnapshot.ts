@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- rows come back untyped from Supabase */
 import { supabase } from '@/lib/supabase';
+import { fetchAllById, sortNewestFirst, PAGE_SIZE } from '@/lib/pagedFetch';
 import type {
   CashMovement,
   CashShift,
@@ -11,8 +12,10 @@ import type {
   OrderEditLog,
   OrderItem,
   Product,
+  StockBatch,
   StoreSettings,
   Supplier,
+  SupplierExchange,
   SupplierPaymentSchedule,
   SupplierPurchase,
   Unit,
@@ -42,35 +45,26 @@ export interface CloudSnapshot {
   /** null when the table is missing (database not updated yet): keep the local shifts. */
   cashShifts: CashShift[] | null;
   cashMovements: CashMovement[] | null;
+  /** null when the table is missing (database not updated yet): keep the local batches. */
+  stockBatches: StockBatch[] | null;
+  /** null when the table is missing (database not updated yet). */
+  supplierExchanges: SupplierExchange[] | null;
 }
-
-const PAGE_SIZE = 1000;
 
 /**
  * Reads every row of a table. Supabase returns at most 1000 rows per request, so a plain
- * select('*') silently drops older sales once a shop has more than that.
+ * select('*') silently drops older sales once a shop has more than that. Pages are read by id
+ * (see lib/pagedFetch) so rows saved by another PC meanwhile can't make a row appear twice or vanish.
  */
 async function fetchAllRows(table: string, newestFirst: boolean): Promise<any[]> {
-  const rows: any[] = [];
-  let total: number | null = null;
-  for (;;) {
-    let query = supabase
-      .from(table)
-      .select('*', rows.length === 0 ? { count: 'exact' } : undefined)
-      .range(rows.length, rows.length + PAGE_SIZE - 1);
-    // A stable order is required for paging; id breaks ties between equal timestamps.
-    if (newestFirst) query = query.order('created_at', { ascending: false });
-    query = query.order('id', { ascending: true });
-
-    const { data, error, count } = await query;
+  const rows = await fetchAllById<any>(async ({ afterId, limit }) => {
+    let query = supabase.from(table).select('*');
+    if (afterId !== null) query = query.gt('id', afterId);
+    const { data, error } = await query.order('id', { ascending: true }).limit(limit);
     if (error) throw error;
-    if (total === null) total = count ?? null;
-    const page = data || [];
-    rows.push(...page);
-    if (page.length === 0 || (total !== null && rows.length >= total) || (total === null && page.length < PAGE_SIZE)) {
-      return rows;
-    }
-  }
+    return { rows: data || [] };
+  }, PAGE_SIZE);
+  return newestFirst ? sortNewestFirst(rows) : rows;
 }
 
 /** Optional tables: a missing table must not stop the rest of the app from loading. */
@@ -83,7 +77,32 @@ async function fetchOptional(table: string, newestFirst: boolean): Promise<any[]
   }
 }
 
-// Row converters (database columns -> app objects), shared by the full load and live updates.
+// Row converters (database columns -> app objects), shared by the full load, live updates and the
+// changes-only download. Every converter picks the fields it needs by name, so extra database
+// columns (like updated_at) never leak into the app's rows and make them look changed.
+
+/**
+ * One timestamp format everywhere (the database returns '...+00:00' with microseconds, this app
+ * writes '...Z' with milliseconds): the same instant must be the same text, or rows look changed
+ * and date ranges on the local database's indexes miss rows.
+ */
+export const isoTime = (v: any): any => {
+  if (typeof v !== 'string') return v;
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? v : new Date(t).toISOString();
+};
+
+export const mapCategory = (c: any): Category => ({
+  id: c.id,
+  name: c.name,
+  description: c.description ?? '',
+});
+
+export const mapUnit = (u: any): Unit => ({
+  id: u.id,
+  name: u.name,
+  description: u.description ?? undefined,
+});
 
 export const mapProduct = (p: any): Product => ({
   id: p.id,
@@ -99,11 +118,13 @@ export const mapProduct = (p: any): Product => ({
   expiryDate: p.expiry_date,
   barcode: p.barcode,
   barcodeEnabled: p.barcode_enabled ?? false,
+  allowDecimal: p.allow_decimal ? true : undefined,
+  packs: Array.isArray(p.packs) && p.packs.length > 0 ? p.packs : undefined,
 });
 
 export const mapOrder = (o: any): Order => ({
   id: o.id,
-  createdAt: o.created_at,
+  createdAt: isoTime(o.created_at),
   cashierId: o.cashier_id,
   cashierName: o.cashier_name,
   subtotal: o.subtotal,
@@ -121,7 +142,13 @@ export const mapOrder = (o: any): Order => ({
   customerId: o.customer_id,
   cardFeeAmount: o.card_fee_amount,
   cardFeeRate: o.card_fee_rate,
+  roundingAmount: Number(o.rounding_amount ?? 0) || undefined,
+  billDiscountType: o.bill_discount_type ?? undefined,
+  billDiscountValue: o.bill_discount_value ?? undefined,
   originalOrderId: o.original_order_id ?? undefined,
+  tillId: o.till_id ?? undefined,
+  billNo: o.bill_no ?? undefined,
+  payments: o.payments ?? undefined,
 });
 
 export const mapOrderItem = (i: any): OrderItem => ({
@@ -133,14 +160,44 @@ export const mapOrderItem = (i: any): OrderItem => ({
   quantity: i.quantity,
   unitPriceAtSale: i.unit_price_at_sale,
   unitCostAtSale: i.unit_cost_at_sale ?? undefined,
+  packName: i.pack_name ?? undefined,
+  unitsPerPack: i.units_per_pack ?? undefined,
   discountAmount: i.discount_amount,
+  batchAllocations: i.batch_allocations ?? undefined,
+});
+
+export const mapStockBatch = (b: any): StockBatch => ({
+  id: b.id,
+  productId: b.product_id,
+  supplierId: b.supplier_id ?? undefined,
+  purchaseId: b.purchase_id ?? undefined,
+  invoiceNumber: b.invoice_number ?? undefined,
+  unitCost: Number(b.unit_cost ?? 0),
+  quantityReceived: Number(b.quantity_received ?? 0),
+  quantityRemaining: Number(b.quantity_remaining ?? 0),
+  expiryDate: b.expiry_date ?? undefined,
+  receivedAt: b.received_at,
+  note: b.note ?? undefined,
+  exchangeId: b.exchange_id ?? undefined,
+  replacesBatchId: b.replaces_batch_id ?? undefined,
+});
+
+export const mapSupplierExchange = (e: any): SupplierExchange => ({
+  id: e.id,
+  supplierId: e.supplier_id,
+  invoiceNumber: e.invoice_number,
+  exchangeDate: e.exchange_date,
+  note: e.note ?? undefined,
+  items: Array.isArray(e.items) ? e.items : [],
+  createdBy: e.created_by ?? undefined,
+  createdAt: e.created_at,
 });
 
 export const mapOrderEditLog = (l: any): OrderEditLog => ({
   id: l.id,
   orderId: l.order_id,
   editedBy: l.edited_by ?? '',
-  editedAt: l.edited_at,
+  editedAt: isoTime(l.edited_at),
   changesSummary: l.changes_summary ?? '',
   previousOrder: l.previous_order ?? {},
   previousItems: l.previous_items ?? [],
@@ -167,6 +224,7 @@ export const mapCustomer = (c: any): Customer => ({
   totalCredit: c.total_credit,
   totalPaid: c.total_paid,
   balance: c.balance,
+  creditLimit: c.credit_limit == null ? undefined : Number(c.credit_limit),
 });
 
 export const mapCustomerTransaction = (t: any): CustomerTransaction => ({
@@ -180,7 +238,7 @@ export const mapCustomerTransaction = (t: any): CustomerTransaction => ({
   cardFeeAmount: t.card_fee_amount || undefined,
   totalCharged: t.total_charged || undefined,
   description: t.description,
-  createdAt: t.created_at,
+  createdAt: isoTime(t.created_at),
 });
 
 export const mapCustomerReminder = (r: any): CustomerReminder => ({
@@ -235,6 +293,8 @@ export const mapCashShift = (s: any): CashShift => ({
   id: s.id,
   userId: s.user_id,
   userName: s.user_name ?? '',
+  tillId: s.till_id ?? undefined,
+  tillName: s.till_name ?? undefined,
   openedAt: s.opened_at,
   openingCash: Number(s.opening_cash ?? 0),
   openingNote: s.opening_note ?? undefined,
@@ -257,6 +317,7 @@ export const mapCashMovement = (m: any): CashMovement => ({
   reason: m.reason ?? '',
   orderId: m.order_id ?? undefined,
   customerTransactionId: m.customer_transaction_id ?? undefined,
+  tillId: m.till_id ?? undefined,
   createdBy: m.created_by ?? '',
   createdAt: m.created_at,
 });
@@ -278,6 +339,8 @@ export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
     schedulesData,
     shiftsData,
     movementsData,
+    batchesData,
+    exchangesData,
   ] = await Promise.all([
     fetchAllRows('categories', false),
     fetchOptional('units', false),
@@ -294,11 +357,13 @@ export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
     fetchOptional('supplier_payment_schedules', true),
     fetchOptional('cash_shifts', true),
     fetchOptional('cash_movements', true),
+    fetchOptional('stock_batches', true),
+    fetchOptional('supplier_exchanges', true),
   ]);
 
   return {
-    categories: categoriesData,
-    units: unitsData && unitsData.length > 0 ? unitsData : null,
+    categories: categoriesData.map(mapCategory),
+    units: unitsData && unitsData.length > 0 ? unitsData.map(mapUnit) : null,
     products: productsData.map(mapProduct),
     orders: ordersData.map(mapOrder),
     orderItems: orderItemsData.map(mapOrderItem),
@@ -312,5 +377,7 @@ export async function fetchCloudSnapshot(): Promise<CloudSnapshot> {
     supplierPaymentSchedules: schedulesData?.map(mapSupplierPaymentSchedule) ?? null,
     cashShifts: shiftsData?.map(mapCashShift) ?? null,
     cashMovements: movementsData?.map(mapCashMovement) ?? null,
+    stockBatches: batchesData?.map(mapStockBatch) ?? null,
+    supplierExchanges: exchangesData?.map(mapSupplierExchange) ?? null,
   };
 }

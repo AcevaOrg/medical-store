@@ -47,6 +47,8 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { toast } from 'sonner';
 import { Building2, Plus, ReceiptText, CalendarClock, CalendarDays, Wrench, CheckCircle2, Printer, Trash2, Edit2 } from 'lucide-react';
+import { SupplierProducts } from '@/components/suppliers/SupplierProducts';
+import { SupplierExchanges } from '@/components/suppliers/SupplierExchanges';
 
 function formatPKR(amount: number) {
   return `Rs. ${amount.toLocaleString()}`;
@@ -334,7 +336,11 @@ export default function Suppliers() {
   const deletingSupplier = deletingSupplierId ? getSupplierById(deletingSupplierId) : undefined;
   const confirmDeleteSupplier = () => {
     if (!deletingSupplier) return;
-    deleteSupplier(deletingSupplier.id);
+    // Refused (with a message) while the supplier still has a balance.
+    if (!deleteSupplier(deletingSupplier.id)) {
+      setDeletingSupplierId(null);
+      return;
+    }
     if (selectedSupplierId === deletingSupplier.id) setSelectedSupplierId('');
     toast.success('Supplier deleted');
     setDeletingSupplierId(null);
@@ -466,7 +472,6 @@ export default function Suppliers() {
           <head>
             <title>Supplier Ledger${supplier ? ` - ${escapeHtml(supplier.name)}` : ''}</title>
             <style>
-              @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
               * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -783,7 +788,7 @@ export default function Suppliers() {
             ` : ''}
             <!-- Footer -->
             <div class="receipt-footer">
-              <div class="footer-message">${settings.receiptFooterMessage}</div>
+              <div class="footer-message">${escapeHtml(settings.receiptFooterMessage)}</div>
               <div class="divider-dots">• • • • • • • • • • •</div>
               <div class="footer-generated">Generated: ${new Date().toLocaleString()}</div>
             </div>
@@ -844,6 +849,8 @@ export default function Suppliers() {
         <TabsList>
           <TabsTrigger value="records">Supplier Records</TabsTrigger>
           <TabsTrigger value="purchases">Ledger</TabsTrigger>
+          <TabsTrigger value="products">Products</TabsTrigger>
+          <TabsTrigger value="exchanges">Expiry Exchanges</TabsTrigger>
           <TabsTrigger value="schedules">Payment Schedules</TabsTrigger>
           <TabsTrigger value="quality">Quality Checks</TabsTrigger>
         </TabsList>
@@ -911,6 +918,14 @@ export default function Suppliers() {
           </Card>
         </TabsContent>
 
+        <TabsContent value="products">
+          <SupplierProducts />
+        </TabsContent>
+
+        <TabsContent value="exchanges">
+          <SupplierExchanges />
+        </TabsContent>
+
         <TabsContent value="purchases" className="space-y-4">
           <Card>
             <CardHeader>
@@ -962,7 +977,7 @@ export default function Suppliers() {
                 <Input
                   value={purchaseForm.description}
                   onChange={(e) => setPurchaseForm({ ...purchaseForm, description: e.target.value })}
-                  placeholder={purchaseForm.entryType === 'payment' ? 'e.g., Cash paid to salesman' : 'e.g., Monthly medicine stock'}
+                  placeholder={purchaseForm.entryType === 'payment' ? 'e.g., Cash paid to salesman' : 'e.g., Monthly medicine order'}
                 />
               </div>
               <div className="space-y-2">

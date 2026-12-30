@@ -30,6 +30,8 @@ import {
 } from '@/components/ui/alert-dialog';
 import { toast } from 'sonner';
 import { ThermalPrinterSettings } from '@/components/settings/ThermalPrinterSettings';
+import { BackupSettings } from '@/components/settings/BackupSettings';
+import { TillSettings } from '@/components/settings/TillSettings';
 import { useState, useRef, useEffect } from 'react';
 import type { UserCredentials, UserRole } from '@/types/pos';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -422,6 +424,10 @@ export default function Settings() {
 
         {/* Thermal printer (this computer only) */}
         <ThermalPrinterSettings storeName={form.storeName} />
+
+        {isAdmin && <TillSettings />}
+
+        {isAdmin && <BackupSettings />}
 
         <Button onClick={handleSave} size="lg" className="w-full sm:w-auto">
           Save Store Settings

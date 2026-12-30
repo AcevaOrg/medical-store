@@ -11,11 +11,14 @@ import {
   CustomerTransaction,
   CustomerReminder,
   Supplier,
+  SupplierExchange,
   SupplierPurchase,
   SupplierPaymentSchedule,
   HeldCart,
   CashShift,
   CashMovement,
+  StockBatch,
+  ActivityEntry,
 } from '@/types/pos';
 
 export class POSDatabase extends Dexie {
@@ -35,18 +38,27 @@ export class POSDatabase extends Dexie {
   heldCarts!: Table<HeldCart, string>;
   cashShifts!: Table<CashShift, string>;
   cashMovements!: Table<CashMovement, string>;
+  stockBatches!: Table<StockBatch, string>;
+  supplierExchanges!: Table<SupplierExchange, string>;
+  activityLog!: Table<ActivityEntry, string>;
+  /** Small key/value notes about syncing, e.g. when the cloud was last read. */
+  syncMeta!: Table<{ key: string; value: string }, string>;
 
   syncQueue!: Table<{
     id: string;
     type: string;
-    payload: any;
+    payload: unknown;
     createdAt: string;
     retryCount: number;
     lastError?: string;
+    parked?: boolean;
+    seq?: number;
   }, string>;
 
   constructor() {
-    super('SuperMartPOS');
+    // 'strict': a write is on disk before it counts as done, so a power cut right after a sale
+    // can't lose it. (Writes happen in the background, never while the cashier waits.)
+    super('MedicalStorePOS', { chromeTransactionDurability: 'strict' });
 
     this.version(2).stores({
       products: 'id, sku, categoryId, unitId',
@@ -71,14 +83,37 @@ export class POSDatabase extends Dexie {
       cashShifts: 'id, userId, openedAt',
       cashMovements: 'id, shiftId',
     });
+
+    // Supplier batches.
+    this.version(4).stores({
+      stockBatches: 'id, productId, supplierId',
+    });
+
+    // Expiry exchanges with suppliers.
+    this.version(5).stores({
+      supplierExchanges: 'id, supplierId',
+    });
+
+    // Activity log: who cancelled, edited or deleted what.
+    this.version(6).stores({
+      activityLog: 'id, at, userId, action',
+    });
+
+    // Old bills live only here (memory holds the recent ones): look them up by date, customer and
+    // the bill they were exchanged against. syncMeta remembers when the cloud was last read.
+    this.version(7).stores({
+      orders: 'id, createdAt, customerId, status, originalOrderId',
+      orderEditLogs: 'id, orderId, editedAt',
+      syncMeta: 'key',
+    });
   }
 }
 
 export const db = new POSDatabase();
 
-export async function saveArrayToDexie(tableName: keyof POSDatabase, data: any[]) {
+export async function saveArrayToDexie(tableName: keyof POSDatabase, data: unknown[]) {
   try {
-    const table = db[tableName] as Table<any, any>;
+    const table = db[tableName] as Table<unknown, unknown>;
     if (!table) return;
     await db.transaction('rw', table, async () => {
       await table.clear();
@@ -89,9 +124,9 @@ export async function saveArrayToDexie(tableName: keyof POSDatabase, data: any[]
   }
 }
 
-export async function loadArrayFromDexie(tableName: keyof POSDatabase): Promise<any[]> {
+export async function loadArrayFromDexie(tableName: keyof POSDatabase): Promise<unknown[]> {
   try {
-    const table = db[tableName] as Table<any, any>;
+    const table = db[tableName] as Table<unknown, unknown>;
     if (!table) return [];
     return await table.toArray();
   } catch (err) {

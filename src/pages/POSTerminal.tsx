@@ -1,17 +1,27 @@
-import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
-import { useStore } from '@/contexts/useStore';
+import { cartKey, unitsByProduct } from '@/lib/packs';
+import { paymentSummary } from '@/lib/payments';
+import { cartItemCount, roundQty, stepWithinStock } from '@/lib/quantity';
+import { useEffect, useRef, useState, useCallback, useMemo, useDeferredValue } from 'react';
+import { CustomerPicker } from '@/components/pos/CustomerPicker';
+import { useCart, useCatalog, useLedgers, useSales, useSettings, useShift, useStoreActions } from '@/contexts/storeSlices';
+import { useAuth } from '@/contexts/useAuth';
+import { expiredUnitsByProduct } from '@/lib/batches';
+import { todayLocal } from '@/lib/dates';
+import { searchOrders } from '@/lib/history';
+import { SCAN_EVENT, type ScanEventDetail } from '@/lib/scanGuard';
 import { cn } from '@/lib/utils';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { Label } from '@/components/ui/label';
-import { CartDrawer } from '@/components/pos/CartDrawer';
+import { CartDrawer, CartPanel } from '@/components/pos/CartDrawer';
 import { CheckoutModal } from '@/components/pos/CheckoutModal';
 import { HeldCartsPanel } from '@/components/pos/HeldCartsPanel';
 import { printOrderReceipt } from '@/components/pos/Receipt';
 import { CancelBillDialog } from '@/components/pos/CancelBillDialog';
 import { ExchangeDialog } from '@/components/pos/ExchangeDialog';
+import { ProductCard } from '@/components/pos/ProductCard';
 import { ShiftBar } from '@/components/shift/ShiftBar';
 import { StartShiftDialog } from '@/components/shift/StartShiftDialog';
 import {
@@ -27,7 +37,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR, formatPKRExact } from '@/lib/format';
 import {
   Search,
   ShoppingCart,
@@ -35,7 +45,6 @@ import {
   Receipt as ReceiptIcon,
   XCircle,
   Pencil,
-  Calculator,
   Trash2,
   Plus,
   Minus,
@@ -45,10 +54,10 @@ import {
   ArrowLeftRight,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { Order, PaymentMethod } from '@/types/pos';
+import { Order, PaymentMethod, Product, ProductPack } from '@/types/pos';
 import { format } from 'date-fns';
-import { POSNumpad } from '@/components/pos/POSNumpad';
 import { computeEditedOrderTotals, exchangeShareLines } from '@/lib/orderMath';
+import { refreshProductSearchIndex, searchProducts, type ProductSearchIndex } from '@/lib/productSearch';
 import {
   billNumber,
   cancelBlockReason,
@@ -59,6 +68,9 @@ import {
 
 // How many bills Manage Bills lists at once (the newest, or the newest matches of a search).
 const BILL_LIST_LIMIT = 50;
+
+// How many products the till draws at once; "Show more" adds another page.
+const GRID_PAGE_SIZE = 60;
 
 /** Which way the money went on an exchange, e.g. "Refund PKR 1,100"; null for a normal bill. */
 function exchangeAmountLabel(order: Order): string | null {
@@ -74,15 +86,15 @@ const billAmountLabel = (order: Order) => exchangeAmountLabel(order) ?? `Total: 
 
 
 export default function POSTerminal() {
+  const { products, stockBatches } = useCatalog();
+  const { cart, heldCarts, calculateTotal } = useCart();
+  const { orders } = useSales();
+  const { customers } = useLedgers();
+  const { currentShift } = useShift();
+  const settings = useSettings();
   const {
-    products,
-    cart,
-    orders,
     addToCart,
     clearCart,
-    heldCarts,
-    settings,
-    calculateTotal,
     updateOrderFull,
     cancelOrder,
     holdCart,
@@ -90,10 +102,12 @@ export default function POSTerminal() {
     removeFromCart,
     getOrderItems,
     getOrderEditLogs,
-    customers,
     getCustomerById,
-    currentShift,
-  } = useStore();
+    getExpiredStockIssue,
+    ensureBillsLoaded,
+  } = useStoreActions();
+  useSales(); // (bill lines and history are read through getOrderItems / getOrderEditLogs below)
+  const { isAdmin } = useAuth();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
@@ -117,7 +131,6 @@ export default function POSTerminal() {
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [editClientName, setEditClientName] = useState('');
   const [editClientPhone, setEditClientPhone] = useState('');
-  const [isNumpadVisible, setIsNumpadVisible] = useState(true);
   const [showEditHistory, setShowEditHistory] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -157,6 +170,7 @@ export default function POSTerminal() {
       const total = Math.abs(order.totalAmount);
       const hit =
         order.id.slice(-8).toLowerCase().includes(q) ||
+        (order.billNo || '').toLowerCase().includes(q) ||
         (order.clientName || '').toLowerCase().includes(q) ||
         (order.clientPhone || '').toLowerCase().includes(q) ||
         (!!order.customerId && (customerNames.get(order.customerId) || '').includes(q)) ||
@@ -168,6 +182,35 @@ export default function POSTerminal() {
     }
     return matches;
   }, [orders, customers, billSearch]);
+
+  // Memory holds only recent bills. A search also looks through older ones saved on this PC and
+  // brings the matches into memory, so they can be viewed, printed, edited, exchanged or cancelled.
+  const [searchingOlder, setSearchingOlder] = useState(false);
+  useEffect(() => {
+    const q = billSearch.trim();
+    if (!isManageBillsDialogOpen || q.length < 2) {
+      setSearchingOlder(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchingOlder(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const names = new Map(customers.map((c) => [c.id, c.name.toLowerCase()]));
+        const found = await searchOrders({ text: q }, names, BILL_LIST_LIMIT);
+        if (!cancelled) await ensureBillsLoaded(found.map((o) => o.id));
+      } catch (error) {
+        console.error('Could not search older bills:', error);
+      } finally {
+        if (!cancelled) setSearchingOlder(false);
+      }
+    }, 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [billSearch, isManageBillsDialogOpen]);
 
   // Bills with returns/exchanges against them that still stand.
   const exchangedBillIds = useMemo(() => {
@@ -205,64 +248,140 @@ export default function POSTerminal() {
   const editCardFee = editTotals?.cardFeeAmount ?? 0;
   const editTotal = editTotals?.totalAmount ?? 0;
 
-  const filteredProducts = products.filter(
-    (p) =>
-      (p.barcodeEnabled && !!p.barcode && p.barcode.toLowerCase().includes(searchQuery.toLowerCase())) ||
-      p.sku.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      // The formula / generic name (kept in the description), e.g. "paracetamol" finds Panadol.
-      (p.description || '').toLowerCase().includes(searchQuery.toLowerCase())
+  // The product text is lowercased once per product change, not on every key press, and a scan
+  // finds its product by lookup instead of a pass over every product (see lib/productSearch).
+  const searchIndexRef = useRef<ProductSearchIndex | null>(null);
+  const searchIndex = useMemo(() => {
+    searchIndexRef.current = refreshProductSearchIndex(searchIndexRef.current, products);
+    return searchIndexRef.current;
+  }, [products]);
+  // The text box answers at once; the grid follows a moment later, so typing never waits for a big list.
+  const deferredQuery = useDeferredValue(searchQuery.trim());
+  const filteredProducts = useMemo(() => searchProducts(searchIndex, deferredQuery), [searchIndex, deferredQuery]);
+
+  // The grid draws a screenful at a time: a cashier scans or searches, so drawing every product of
+  // a big shop would only slow each key press down. Starts over whenever the search changes.
+  const [gridLimit, setGridLimit] = useState(GRID_PAGE_SIZE);
+  useEffect(() => setGridLimit(GRID_PAGE_SIZE), [deferredQuery]);
+  const shownProducts = useMemo(() => filteredProducts.slice(0, gridLimit), [filteredProducts, gridLimit]);
+
+  // Units past their expiry date per product, for the badge on the cards. One pass over the
+  // batches, redone only when stock or products change.
+  const expiredByProduct = useMemo(
+    () => expiredUnitsByProduct(stockBatches, products, todayLocal()),
+    [stockBatches, products]
   );
 
-  const cartItemsCount = cart.reduce((sum, item) => sum + item.quantity, 0);
+  /**
+   * Adds a product unless that would use expired stock. A cashier is refused; an admin is warned
+   * and asked to confirm when paying. Returns whether it was added.
+   */
+  const addCheckedToCart = (product: Product, pack?: ProductPack): boolean => {
+    // Single units of the product already in the cart (as units and as packs), plus what is added now.
+    const live = products.find((p) => p.id === product.id);
+    const stock = live?.stockQuantity ?? product.stockQuantity;
+    const inCart = unitsByProduct(cart).get(product.id) ?? 0;
+    // Goods sold by weight: when less than 1 is left, the last fraction is added instead of refusing.
+    const byWeight = !!(live?.allowDecimal ?? product.allowDecimal) && !pack;
+    const addUnits = byWeight ? stepWithinStock(1, inCart, stock, true) : pack?.unitsPerPack ?? 1;
+    const wanted = roundQty(inCart + addUnits);
+    if ((byWeight ? addUnits <= 0 : wanted > stock) && !settings.allowNegativeStock) {
+      toast.error(pack ? `Only ${stock} units in stock, a ${pack.name} needs ${addUnits}.` : 'Out of stock');
+      return false;
+    }
+    const issue = getExpiredStockIssue(product.id, wanted);
+    if (issue) {
+      const detail = `${issue.expiredUnits} expired, ${issue.sellableUnits} in date`;
+      if (!isAdmin) {
+        toast.error(`${product.name} has expired stock (${detail}). Ask an admin.`);
+        return false;
+      }
+      toast.warning(`${product.name} has expired stock (${detail}). You will be asked to confirm at payment.`);
+    }
+    addToCart(product, byWeight ? addUnits : 1, pack);
+    return true;
+  };
+
+  const cartItemsCount = cartItemCount(cart);
+
+  // What Enter does in the search box, also used for a barcode scanned into some other box on the
+  // till (see lib/scanGuard): a barcode or SKU adds that product; a single match adds it too.
+  const addFromSearchText = (text: string) => {
+    const query = text.trim().toLowerCase();
+    if (!query) return;
+    // A pack's own barcode adds that pack.
+    const packHit = searchIndex.byPackBarcode(query);
+    if (packHit) {
+      if (addCheckedToCart(packHit.product, packHit.pack)) toast.success(`Added ${packHit.product.name} (${packHit.pack.name})`);
+      setSearchQuery('');
+      return;
+    }
+    const barcodeProductAny = searchIndex.byBarcodeAny.get(query);
+
+    if (barcodeProductAny && !barcodeProductAny.barcodeEnabled) {
+      toast.error('Barcode scanning is disabled for this product');
+      setSearchQuery('');
+      return;
+    }
+
+    const product = searchIndex.byBarcodeEnabled.get(query) || searchIndex.bySku.get(query);
+    const matches = product ? [] : text.trim() === deferredQuery ? filteredProducts : searchProducts(searchIndex, text.trim());
+    const chosen = product ?? (matches.length === 1 ? matches[0] : undefined);
+    if (!chosen) {
+      if (text !== searchQuery) toast.error(`No product found for "${text}"`);
+      return;
+    }
+    if (chosen.stockQuantity <= 0 && !settings.allowNegativeStock) {
+      toast.error('Out of stock');
+    } else if (addCheckedToCart(chosen)) {
+      toast.success(`Added ${chosen.name}`);
+    }
+    setSearchQuery('');
+  };
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' && searchQuery) {
-      const query = searchQuery.trim().toLowerCase();
-      const barcodeProductAny = products.find(
-        (p) => p.barcode && p.barcode.toLowerCase() === query
-      );
-
-      if (barcodeProductAny && !barcodeProductAny.barcodeEnabled) {
-        toast.error('Barcode scanning is disabled for this medicine');
-        setSearchQuery('');
-        return;
-      }
-
-      const product =
-        products.find((p) => p.barcodeEnabled && p.barcode && p.barcode.toLowerCase() === query) ||
-        products.find((p) => p.sku.toLowerCase() === query);
-
-      if (product) {
-        if (product.stockQuantity <= 0 && !settings.allowNegativeStock) {
-          toast.error('Out of stock');
-        } else {
-          addToCart(product);
-          toast.success(`Added ${product.name}`);
-        }
-        setSearchQuery('');
-      } else if (filteredProducts.length === 1) {
-        const singleProduct = filteredProducts[0];
-        if (singleProduct.stockQuantity <= 0 && !settings.allowNegativeStock) {
-          toast.error('Out of stock');
-        } else {
-          addToCart(singleProduct);
-          toast.success(`Added ${singleProduct.name}`);
-        }
-        setSearchQuery('');
-      }
-    }
+    if (e.key === 'Enter' && searchQuery) addFromSearchText(searchQuery);
   };
+
+  // A barcode scanned while focus was in a number box (discount, tax...) comes here, unless a
+  // window is open: then it is dropped, never added behind the window.
+  const scanHandlerRef = useRef<(code: string) => boolean>(() => false);
+  scanHandlerRef.current = (code: string) => {
+    if (isCheckoutOpen || isCartOpen || isManageBillsDialogOpen || isEditBillDialogOpen || exchangeTarget || cancelTarget || isStartShiftOpen) {
+      return false;
+    }
+    addFromSearchText(code);
+    return true;
+  };
+  useEffect(() => {
+    const onScan = (event: Event) => {
+      const detail = (event as CustomEvent<ScanEventDetail>).detail;
+      if (scanHandlerRef.current(detail.code)) detail.handled = true;
+    };
+    window.addEventListener(SCAN_EVENT, onScan);
+    return () => window.removeEventListener(SCAN_EVENT, onScan);
+  }, []);
 
   const handleProductClick = (product: typeof products[0]) => {
     if (product.stockQuantity <= 0 && !settings.allowNegativeStock) {
       toast.error('Out of stock');
       return;
     }
-    addToCart(product);
-    toast.success(`Added ${product.name}`);
+    if (addCheckedToCart(product)) toast.success(`Added ${product.name}`);
     searchInputRef.current?.focus();
   };
+  // Always the latest handler behind one function that never changes, so the product cards (which
+  // only redraw when their props change) are not redrawn every time something is added to the cart.
+  const handleProductClickRef = useRef(handleProductClick);
+  handleProductClickRef.current = handleProductClick;
+  const pickProduct = useCallback((product: Product) => handleProductClickRef.current(product), []);
+  const handlePackClick = (product: Product, pack: ProductPack) => {
+    if (addCheckedToCart(product, pack)) toast.success(`Added ${product.name} (${pack.name})`);
+    searchInputRef.current?.focus();
+  };
+  const handlePackClickRef = useRef(handlePackClick);
+  handlePackClickRef.current = handlePackClick;
+  const pickPack = useCallback((product: Product, pack: ProductPack) => handlePackClickRef.current(product, pack), []);
 
   const handleCheckoutComplete = (order: Order) => {
     setLastOrder(order);
@@ -275,7 +394,7 @@ export default function POSTerminal() {
   };
 
   const openEditBillDialog = (order: Order) => {
-    const blocked = editBlockReason(order, orders);
+    const blocked = editBlockReason(order, orders, getOrderItems(order.id));
     if (blocked) {
       toast.error(blocked);
       return;
@@ -406,10 +525,22 @@ export default function POSTerminal() {
       const isTypingElsewhere =
         !!target && !isSearchBox && !!target.closest('input, textarea, select, [contenteditable="true"]');
 
-      // If the receipt prompt is showing, P prints it
-      if (showReceipt && (e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const inAnyField = !!target?.closest('input, textarea, select, [contenteditable="true"]');
+      const plainKey = !e.ctrlKey && !e.metaKey && !e.altKey;
+
+      // If the receipt prompt is showing, P prints it. Not while a field has focus: a "p" typed
+      // into the search box (the start of the next scan or product name) must not print.
+      if (showReceipt && (e.key === 'p' || e.key === 'P') && plainKey && !inAnyField) {
         e.preventDefault();
         handlePrintReceipt();
+        return;
+      }
+
+      // Any other typing while the receipt prompt is up is the start of the next sale: close the
+      // prompt and hand the keystrokes to the search box (this key is delivered to it).
+      if (showReceipt && !inAnyField && plainKey && e.key.length === 1 && /[A-Za-z0-9]/.test(e.key)) {
+        setShowReceipt(false);
+        searchInputRef.current?.focus();
         return;
       }
 
@@ -439,6 +570,8 @@ export default function POSTerminal() {
       }
 
       if (e.key === 'F2') {
+        // In the pay window F2 picks card (see CheckoutModal).
+        if (isCheckoutOpen) return;
         e.preventDefault();
         searchInputRef.current?.focus();
       } else if (e.key === 'F12') {
@@ -452,6 +585,11 @@ export default function POSTerminal() {
           !isCheckoutOpen && !isCartOpen && !showReceipt && !!target?.closest('[role="dialog"], [role="alertdialog"]');
         if (isStartShiftOpen || inOtherDialog) return;
         e.preventDefault();
+        // Esc in a cart field (quantity, discount, tax) only leaves the field; the sale stays.
+        if (!isCheckoutOpen && !isCartOpen && !showReceipt && isTypingElsewhere) {
+          target.blur();
+          return;
+        }
         if (isCheckoutOpen) {
           setIsCheckoutOpen(false);
         } else if (isCartOpen) {
@@ -465,31 +603,41 @@ export default function POSTerminal() {
         }
       } else if (e.key === 'F9') {
         e.preventDefault();
-        if (cart.length > 0 && !billDialogOpen) {
+        // Not while the pay window (or the cart sheet) is open: holding then would empty the cart
+        // under the window and let an empty Rs 0 bill be saved.
+        if (cart.length > 0 && !billDialogOpen && !isCheckoutOpen && !isCartOpen) {
           holdCart(`Bill held at ${new Date().toLocaleTimeString()}`);
           toast.success('Bill placed on hold');
         }
       } else if (e.key === '+' || e.key === 'Add' || e.key === '-' || e.key === 'Subtract') {
         if (anyDialogOpen || isStartShiftOpen || showReceipt || isTypingElsewhere || cart.length === 0) return;
         if (target?.closest('[role="dialog"], [role="alertdialog"]')) return;
-        // In the search box these keys only work while it is empty (SKUs like GROC-001 contain "-").
+        // In the search box these keys only work while it is empty (SKUs like MED-001 contain "-").
         if (isSearchBox && (target as HTMLInputElement).value !== '') return;
 
         e.preventDefault();
         const lastItem = cart[cart.length - 1];
         if (e.key === '+' || e.key === 'Add') {
-          const newQty = lastItem.quantity + 1;
-          const liveStock =
-            products.find((p) => p.id === lastItem.product.id)?.stockQuantity ?? lastItem.product.stockQuantity;
-          if (liveStock < newQty && !settings.allowNegativeStock) {
+          const liveProduct = products.find((p) => p.id === lastItem.product.id);
+          const liveStock = liveProduct?.stockQuantity ?? lastItem.product.stockQuantity;
+          // Single units across every cart line of the product.
+          const inCart = unitsByProduct(cart).get(lastItem.product.id) ?? 0;
+          const byWeight = !!(liveProduct?.allowDecimal ?? lastItem.product.allowDecimal) && !lastItem.pack;
+          const step = byWeight ? stepWithinStock(1, inCart, liveStock, true) : 1;
+          const newQty = roundQty(lastItem.quantity + step);
+          const wantedUnits = roundQty(inCart + (byWeight ? step : lastItem.pack?.unitsPerPack ?? 1));
+          const expiredIssue = getExpiredStockIssue(lastItem.product.id, wantedUnits);
+          if ((byWeight ? step <= 0 : liveStock < wantedUnits) && !settings.allowNegativeStock) {
             toast.error('Cannot add more: Out of stock');
+          } else if (expiredIssue && !isAdmin) {
+            toast.error(`${lastItem.product.name}: only ${expiredIssue.sellableUnits} in date. Ask an admin.`);
           } else {
-            updateCartItem(lastItem.product.id, { quantity: newQty });
+            updateCartItem(cartKey(lastItem), { quantity: newQty });
           }
         } else if (lastItem.quantity > 1) {
-          updateCartItem(lastItem.product.id, { quantity: lastItem.quantity - 1 });
+          updateCartItem(cartKey(lastItem), { quantity: lastItem.quantity - 1 });
         } else {
-          removeFromCart(lastItem.product.id);
+          removeFromCart(cartKey(lastItem));
           toast.info('Item removed from cart');
         }
       }
@@ -501,6 +649,8 @@ export default function POSTerminal() {
     cart,
     products,
     settings.allowNegativeStock,
+    getExpiredStockIssue,
+    isAdmin,
     isCheckoutOpen,
     isCartOpen,
     isManageBillsDialogOpen,
@@ -525,9 +675,8 @@ export default function POSTerminal() {
     <div className="flex h-full relative overflow-hidden">
       <div className="flex-1 flex flex-col h-full relative">
       {/* Header with Search */}
-      <div className="p-6 border-b border-border/50 bg-background/40 backdrop-blur-md sticky top-0 z-10">
+      <div className="p-6 border-b border-border/50 bg-background sticky top-0 z-10">
         <div className="relative max-w-3xl mx-auto">
-          <div className="absolute inset-0 bg-primary/20 blur-xl rounded-full opacity-20 animate-pulse" />
           <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-primary" />
           <Input
             ref={searchInputRef}
@@ -552,19 +701,7 @@ export default function POSTerminal() {
         </div>
 
         {/* Bill Management */}
-        <div className="flex justify-between items-center mt-4 px-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            className={cn(
-              "text-xs gap-2",
-              isNumpadVisible ? "text-primary bg-primary/10" : "text-muted-foreground"
-            )}
-            onClick={() => setIsNumpadVisible(!isNumpadVisible)}
-          >
-            <Calculator className="w-4 h-4" />
-            {isNumpadVisible ? "Hide Numpad" : "Show Numpad"}
-          </Button>
+        <div className="flex justify-end items-center mt-4 px-2">
           <Button 
             variant="outline" 
             size="sm" 
@@ -590,67 +727,25 @@ export default function POSTerminal() {
 
       {/* Product Grid */}
       <div className="flex-1 overflow-auto p-6">
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
-          {filteredProducts.map((product) => {
-            const isLowStock =
-              product.stockQuantity > 0 &&
-              product.stockQuantity < product.lowStockThreshold;
-            const isOutOfStock = product.stockQuantity <= 0;
-
-            return (
-              <button
-                key={product.id}
-                onClick={() => handleProductClick(product)}
-                disabled={isOutOfStock && !settings.allowNegativeStock}
-                className="group relative p-4 glass-card rounded-xl text-left hover:bg-primary/5 hover:border-primary/30 transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed flex flex-col overflow-hidden"
-              >
-                <div className="absolute inset-0 bg-gradient-to-br from-primary/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
-                
-                <div className="relative z-10 flex justify-between items-start gap-2 mb-3">
-                  <span className="font-mono text-[10px] text-muted-foreground/70 bg-muted/50 px-1.5 py-0.5 rounded border border-border/50 truncate max-w-[70%]">
-                    {product.sku}
-                  </span>
-                  {isLowStock && (
-                    <Badge variant="outline" className="text-warning border-warning/50 bg-warning/10 text-[10px] px-1.5 h-5">
-                      Low
-                    </Badge>
-                  )}
-                  {isOutOfStock && (
-                    <Badge variant="destructive" className="text-[10px] px-1.5 h-5 shadow-lg shadow-destructive/20">
-                      Out
-                    </Badge>
-                  )}
-                </div>
-                
-                <div className="relative z-10 mb-1 flex items-center justify-between">
-                  <p className="font-medium text-sm line-clamp-1 flex-1 text-foreground/90 group-hover:text-primary transition-colors">
-                    {product.name}
-                  </p>
-                  <span className={cn(
-                    "text-[10px] font-bold px-1.5 py-0.5 rounded-md",
-                    isOutOfStock ? "bg-destructive/20 text-destructive border border-destructive/30" :
-                    isLowStock ? "bg-amber-500/20 text-amber-500 border border-amber-500/30" :
-                    "bg-success/20 text-success border border-success/30"
-                  )}>
-                    Qty: {product.stockQuantity}
-                  </span>
-                </div>
-                {product.description && (
-                  <p className="relative z-10 text-[11px] text-muted-foreground line-clamp-1">{product.description}</p>
-                )}
-
-                <div className="relative z-10 mt-3 flex items-end justify-between">
-                  <p className="text-lg font-bold text-foreground tracking-tight">
-                    {formatPKR(product.sellingPrice)}
-                  </p>
-                  <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center text-primary opacity-0 group-hover:opacity-100 transform translate-y-2 group-hover:translate-y-0 transition-all duration-300">
-                    <ShoppingCart className="w-4 h-4" />
-                  </div>
-                </div>
-              </button>
-            );
-          })}
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(10rem,1fr))] gap-4">
+          {shownProducts.map((product) => (
+            <ProductCard
+              key={product.id}
+              product={product}
+              allowNegativeStock={settings.allowNegativeStock}
+              expiredUnits={expiredByProduct.get(product.id) ?? 0}
+              onPick={pickProduct}
+              onPickPack={pickPack}
+            />
+          ))}
         </div>
+        {filteredProducts.length > shownProducts.length && (
+          <div className="flex justify-center pt-6">
+            <Button variant="outline" onClick={() => setGridLimit((n) => n + GRID_PAGE_SIZE)}>
+              Show more ({filteredProducts.length - shownProducts.length} more)
+            </Button>
+          </div>
+        )}
         {filteredProducts.length === 0 && searchQuery && (
           <div className="text-center text-muted-foreground py-20 flex flex-col items-center gap-4">
             <div className="w-16 h-16 rounded-full bg-muted/50 flex items-center justify-center">
@@ -662,7 +757,7 @@ export default function POSTerminal() {
       </div>
 
       {/* Bottom Cart Button */}
-      <div className="p-6 border-t border-border/50 bg-background/60 backdrop-blur-md">
+      <div className="lg:hidden p-6 border-t border-border/50 bg-background">
         {/* The count badge sits outside the button: the button clips its shimmer (overflow-hidden),
             which also cut off a badge placed inside it. */}
         <div className="relative">
@@ -691,12 +786,15 @@ export default function POSTerminal() {
       </div>
       </div>
 
-      {/* Right Sidebar Numpad */}
-      {isNumpadVisible && (
-        <div className="hidden lg:block">
-          <POSNumpad />
-        </div>
-      )}
+      {/* Cart, always in view beside the products */}
+      <aside className="hidden lg:flex flex-col shrink-0 w-80 xl:w-96 h-full border-l border-border/50 bg-card">
+        <h2 className="flex items-center gap-2 p-4 border-b text-lg font-semibold">
+          <ShoppingCart className="w-5 h-5" />
+          Cart ({cartItemsCount} items)
+        </h2>
+        <CartPanel onCheckout={openCheckout} />
+      </aside>
+
       {/* Cart Drawer */}
       <CartDrawer
         open={isCartOpen}
@@ -732,7 +830,7 @@ export default function POSTerminal() {
               {billSearch.trim()
                 ? listedOrders.length >= BILL_LIST_LIMIT
                   ? `Showing the newest ${BILL_LIST_LIMIT} matches. Type more to narrow it down.`
-                  : `${listedOrders.length} matching bill${listedOrders.length === 1 ? '' : 's'}`
+                  : `${listedOrders.length} matching bill${listedOrders.length === 1 ? '' : 's'}${searchingOlder ? ' - looking through older bills...' : ''}`
                 : `Newest ${BILL_LIST_LIMIT} bills. Search to find older ones.`}
             </p>
           </div>
@@ -780,7 +878,7 @@ export default function POSTerminal() {
                         <span>Date: {format(new Date(order.createdAt), 'MMM dd, yyyy HH:mm')}</span>
                         <span>
                           {billAmountLabel(order)}
-                          <span className="capitalize"> ({order.paymentMethod === 'credit' ? 'account' : order.paymentMethod})</span>
+                          <span className="capitalize"> ({order.paymentMethod === 'credit' ? 'account' : order.paymentMethod === 'split' ? 'split' : order.paymentMethod})</span>
                         </span>
                       </div>
                     </div>
@@ -900,7 +998,7 @@ export default function POSTerminal() {
           <DialogHeader>
             <DialogTitle className="text-xl font-bold flex items-center gap-2">
               <Pencil className="w-5 h-5 text-primary" />
-              Edit Bill {selectedOrder?.id.slice(-8).toUpperCase()}
+              Edit Bill {billNumber(selectedOrder?.id ?? '')}
             </DialogTitle>
           </DialogHeader>
 
@@ -949,13 +1047,16 @@ export default function POSTerminal() {
                         </button>
                         <Input
                           type="number"
-                          min={1}
+                          min={0}
+                          step="any"
                           value={item.quantity}
                           onChange={(e) => {
-                            const val = parseInt(e.target.value) || 1;
+                            // Goods sold by weight keep their decimals; a zero is caught when the bill is saved.
+                            const decimal = !!products.find((p) => p.id === item.productId)?.allowDecimal;
+                            const val = decimal ? roundQty(Math.max(0, Number(e.target.value) || 0)) : Math.max(1, parseInt(e.target.value) || 1);
                             setEditItems((prev) =>
                               prev.map((i) =>
-                                i.key === item.key ? { ...i, quantity: Math.max(1, val) } : i
+                                i.key === item.key ? { ...i, quantity: val } : i
                               )
                             );
                           }}
@@ -967,7 +1068,7 @@ export default function POSTerminal() {
                           onClick={() =>
                             setEditItems((prev) =>
                               prev.map((i) =>
-                                i.key === item.key ? { ...i, quantity: i.quantity + 1 } : i
+                                i.key === item.key ? { ...i, quantity: roundQty(i.quantity + 1) } : i
                               )
                             )
                           }
@@ -1006,7 +1107,7 @@ export default function POSTerminal() {
                         className="h-7 text-xs text-right [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                       />
                       <span className="text-xs font-medium text-right">
-                        {formatPKR(item.unitPrice * item.quantity - item.discountAmount)}
+                        {formatPKRExact(item.unitPrice * item.quantity - item.discountAmount)}
                       </span>
                       <button
                         title="Remove Item"
@@ -1046,7 +1147,7 @@ export default function POSTerminal() {
                         <span className="font-medium">{product.name}</span>
                         <span className="text-muted-foreground ml-2 text-xs">({product.sku})</span>
                       </div>
-                      <span className="text-xs font-mono">{formatPKR(product.sellingPrice)}</span>
+                      <span className="text-xs font-mono">{formatPKRExact(product.sellingPrice)}</span>
                     </button>
                   ))}
                 </div>
@@ -1063,37 +1164,22 @@ export default function POSTerminal() {
                     'Select Customer (Optional)'
                   )}
                 </Label>
-                <Select
+                <CustomerPicker
+                  customers={customers}
                   value={editCustomerId}
-                  onValueChange={(val) => {
-                    if (val === 'none') {
-                      setEditCustomerId('');
-                      return;
-                    }
+                  placeholder="Search or select a customer"
+                  noneLabel="--- Clear Selection ---"
+                  className="h-9 text-sm"
+                  onChange={(val) => {
                     setEditCustomerId(val);
+                    if (!val) return;
                     const customer = getCustomerById(val);
                     if (customer) {
                       setEditClientName(customer.name);
                       setEditClientPhone(customer.phone);
                     }
                   }}
-                >
-                  <SelectTrigger className="h-9 text-sm">
-                    <SelectValue placeholder="Search or select a customer" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="none">--- Clear Selection ---</SelectItem>
-                    {customers.map((c) => (
-                      <SelectItem key={c.id} value={c.id}>
-                        <div className="flex items-center gap-2">
-                          <User className="w-3.5 h-3.5 text-muted-foreground" />
-                          <span>{c.name}</span>
-                          <span className="text-[10px] text-muted-foreground">({c.phone})</span>
-                        </div>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                />
               </div>
               <div className="space-y-1">
                 <Label className="text-xs">Payment Method</Label>
@@ -1141,23 +1227,23 @@ export default function POSTerminal() {
             <div className="bg-muted/30 rounded-lg p-3 border border-border/50">
               <div className="grid grid-cols-2 gap-1 text-sm">
                 <span className="text-muted-foreground">Subtotal</span>
-                <span className="text-right font-medium">{formatPKR(editSubtotal)}</span>
+                <span className="text-right font-medium">{formatPKRExact(editSubtotal)}</span>
                 {editGlobalDiscount > 0 && (
                   <>
                     <span className="text-muted-foreground">Cart discount</span>
-                    <span className="text-right font-medium text-success">-{formatPKR(editGlobalDiscount)}</span>
+                    <span className="text-right font-medium text-success">-{formatPKRExact(editGlobalDiscount)}</span>
                   </>
                 )}
                 {editTaxRate > 0 && (
                   <>
                     <span className="text-muted-foreground">Tax ({editTaxRate}%)</span>
-                    <span className="text-right font-medium">{formatPKR(editTax)}</span>
+                    <span className="text-right font-medium">{formatPKRExact(editTax)}</span>
                   </>
                 )}
                 {editCardFee > 0 && (
                   <>
                     <span className="text-muted-foreground">Card Fee ({editCardFeeRate}%)</span>
-                    <span className="text-right font-medium">{formatPKR(editCardFee)}</span>
+                    <span className="text-right font-medium">{formatPKRExact(editCardFee)}</span>
                   </>
                 )}
                 <Separator className="col-span-2 my-1" />
@@ -1276,8 +1362,10 @@ export default function POSTerminal() {
                 <div>
                   <p className="text-muted-foreground/70">Payment</p>
                   <p className="text-foreground font-medium capitalize">
-                    {lastOrder.paymentMethod}
-                    {lastOrder.transferType && ` (${lastOrder.transferType})`}
+                    {lastOrder.paymentMethod === 'split'
+                      ? paymentSummary(lastOrder, formatPKR)
+                      : lastOrder.paymentMethod}
+                    {lastOrder.paymentMethod !== 'split' && lastOrder.transferType && ` (${lastOrder.transferType})`}
                   </p>
                 </div>
                 {lastOrder.transactionId && (
@@ -1341,7 +1429,7 @@ export default function POSTerminal() {
                     : [
                         `*${billNumber(lastOrder.id)}*`,
                         `Total: ${formatPKR(lastOrder.totalAmount)}`,
-                        `Payment: ${lastOrder.paymentMethod.toUpperCase()}`,
+                        `Payment: ${paymentSummary(lastOrder, formatPKR)}`,
                       ];
                   if (lastOrder.clientName) body.push(`Customer: ${lastOrder.clientName}`);
                   body.push('Thank you for your purchase!');

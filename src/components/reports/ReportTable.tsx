@@ -1,9 +1,9 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Download, Printer } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { useStore } from '@/contexts/useStore';
+import { useSettings } from '@/contexts/storeSlices';
 import { cn } from '@/lib/utils';
 import {
   downloadCsv,
@@ -12,6 +12,8 @@ import {
   printReport,
   type ReportColumn,
 } from '@/lib/reportExport';
+
+const ROWS_PER_PAGE = 100;
 
 interface ReportTableProps<T> {
   title: string;
@@ -44,7 +46,11 @@ export function ReportTable<T>({
   emptyText = 'No data for this period',
   toolbar,
 }: ReportTableProps<T>) {
-  const { settings } = useStore();
+  const settings = useSettings();
+  // Only the first rows are drawn (a year of sales is thousands of rows); Excel and Print still get all.
+  const [shown, setShown] = useState(ROWS_PER_PAGE);
+  useEffect(() => setShown(ROWS_PER_PAGE), [rows]);
+  const visibleRows = rows.length > shown ? rows.slice(0, shown) : rows;
   const numeric = (c: ReportColumn<T>) => isNumericFormat(c.format);
 
   return (
@@ -98,7 +104,7 @@ export function ReportTable<T>({
                   </TableCell>
                 </TableRow>
               ) : (
-                rows.map((row) => (
+                visibleRows.map((row) => (
                   <TableRow key={rowKey(row)}>
                     {columns.map((c) => (
                       <TableCell key={c.header} className={cn(numeric(c) && 'text-right whitespace-nowrap')}>
@@ -122,6 +128,16 @@ export function ReportTable<T>({
             )}
           </Table>
         </div>
+        {rows.length > shown && (
+          <div className="mt-3 flex items-center justify-between text-sm text-muted-foreground">
+            <span>
+              Showing {shown.toLocaleString()} of {rows.length.toLocaleString()} rows (Excel and Print include all)
+            </span>
+            <Button variant="outline" size="sm" onClick={() => setShown((n) => n + ROWS_PER_PAGE)}>
+              Show {Math.min(ROWS_PER_PAGE, rows.length - shown)} more
+            </Button>
+          </div>
+        )}
       </CardContent>
     </Card>
   );

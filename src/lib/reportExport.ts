@@ -1,9 +1,11 @@
+import { formatPKRExact } from '@/lib/format';
 import type { ReactNode } from 'react';
 import { format } from 'date-fns';
 import { escapeHtml as esc } from '@/lib/orderMath';
 import { parseLocalDate } from '@/lib/dates';
 
-export type CellFormat = 'money' | 'number' | 'percent' | 'date' | 'text';
+/** 'price' is a unit price: shown with paisa where there are any (33.33), unlike 'money' (whole rupees). */
+export type CellFormat = 'money' | 'price' | 'number' | 'percent' | 'date' | 'text';
 
 export interface ReportColumn<T> {
   header: string;
@@ -23,8 +25,11 @@ export function formatCell(fmt: CellFormat | undefined, value: string | number |
   switch (fmt) {
     case 'money':
       return formatMoney(Number(value));
+    case 'price':
+      return formatPKRExact(Number(value));
     case 'number':
-      return Number(value).toLocaleString('en-PK', { maximumFractionDigits: 2 });
+      // 3 decimals: goods sold by weight are counted to the gram (0.125 must not show as 0.13).
+      return Number(value).toLocaleString('en-PK', { maximumFractionDigits: 3 });
     case 'percent':
       return `${Number(value).toLocaleString('en-PK', { maximumFractionDigits: 1 })}%`;
     case 'date':
@@ -34,10 +39,21 @@ export function formatCell(fmt: CellFormat | undefined, value: string | number |
   }
 }
 
-export const isNumericFormat = (fmt?: CellFormat) => fmt === 'money' || fmt === 'number' || fmt === 'percent';
+export const isNumericFormat = (fmt?: CellFormat) => fmt === 'money' || fmt === 'price' || fmt === 'number' || fmt === 'percent';
 
-function csvField(value: string | number | null | undefined): string {
-  const s = value === null || value === undefined ? '' : String(value);
+/**
+ * Text that starts with = + - @ is run as a formula by Excel (a customer named "=HYPERLINK(...)"
+ * could do harm), and a phone number like +92300... would be turned into a number. A leading quote
+ * keeps it as plain text. Real numbers (not text) are left alone.
+ */
+export function csvSafeText(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') return String(value);
+  return /^[=+\-@\t\r]/.test(value) && !/^-?\d+(\.\d+)?$/.test(value) ? `'${value}` : value;
+}
+
+export function csvField(value: string | number | null | undefined): string {
+  const s = csvSafeText(value);
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 

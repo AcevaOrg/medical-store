@@ -2,6 +2,9 @@ import { useMemo, useState } from 'react';
 import { format, startOfMonth, endOfMonth, subMonths, startOfYear, subDays } from 'date-fns';
 import { AlertTriangle, FileBarChart } from 'lucide-react';
 import { useStore } from '@/contexts/useStore';
+import { useAuth } from '@/contexts/useAuth';
+import { useAllHistory, useHistoryRange } from '@/contexts/useHistory';
+import { ActivityReport } from '@/components/reports/ActivityReport';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -9,6 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ReportTable, StatCard } from '@/components/reports/ReportTable';
 import { ShiftsReport } from '@/components/reports/ShiftsReport';
+import { CashMovementsTab, DaySummaryTab, ExpiryByBatchTab, PurchasesByItemTab } from '@/components/reports/MoreReports';
 import { formatCell, formatMoney as money, type ReportColumn } from '@/lib/reportExport';
 import { parseLocalDate, toLocalISODate, todayLocal } from '@/lib/dates';
 import {
@@ -29,6 +33,8 @@ import {
   type PaymentRow,
   type ProfitRow,
   type StockRow,
+  type SupplierProfitRow,
+  type SupplierValueRow,
   type SupplierPaymentRow,
 } from '@/lib/reports';
 
@@ -64,8 +70,8 @@ const profitCell = (v: number) => (
 );
 
 export default function Reports() {
-  const { orders, orderItems, products, categories, customers, customerTransactions, suppliers, supplierPurchases } =
-    useStore();
+  const { products, categories, customers, customerTransactions, suppliers, supplierPurchases, stockBatches } = useStore();
+  const { isAdmin } = useAuth();
 
   const [preset, setPreset] = useState<Preset>('thisMonth');
   const [custom, setCustom] = useState<DateRange>(() => presetRange('thisMonth'));
@@ -166,13 +172,18 @@ export default function Reports() {
             <TabsTrigger value="suppliers">Supplier Payables</TabsTrigger>
             <TabsTrigger value="supplier-ledger">Supplier Ledger</TabsTrigger>
             <TabsTrigger value="stock">Stock</TabsTrigger>
+            <TabsTrigger value="expiry">Expiry by Batch</TabsTrigger>
+            <TabsTrigger value="day-summary">Day Summary</TabsTrigger>
+            <TabsTrigger value="cash-moves">Cash In/Out</TabsTrigger>
+            <TabsTrigger value="purchases">Purchases</TabsTrigger>
+            {isAdmin && <TabsTrigger value="activity">Activity</TabsTrigger>}
           </TabsList>
 
           <TabsContent value="sales">
             <SalesProfitTab
               range={range}
               period={period}
-              data={{ orders, orderItems, products, categories, customerTransactions }}
+              data={{ products, categories, customerTransactions, suppliers, stockBatches }}
             />
           </TabsContent>
 
@@ -230,8 +241,30 @@ export default function Reports() {
           </TabsContent>
 
           <TabsContent value="stock">
-            <StockTab asOf={asOfToday} data={{ products, categories, orders, orderItems }} />
+            <StockTab asOf={asOfToday} data={{ products, categories, suppliers, stockBatches }} />
           </TabsContent>
+
+          <TabsContent value="expiry">
+            <ExpiryByBatchTab asOf={asOfToday} />
+          </TabsContent>
+
+          <TabsContent value="day-summary">
+            <DaySummaryTab range={range} period={period} />
+          </TabsContent>
+
+          <TabsContent value="cash-moves">
+            <CashMovementsTab range={range} period={period} />
+          </TabsContent>
+
+          <TabsContent value="purchases">
+            <PurchasesByItemTab range={range} period={period} />
+          </TabsContent>
+
+          {isAdmin && (
+            <TabsContent value="activity">
+              <ActivityReport />
+            </TabsContent>
+          )}
         </Tabs>
       )}
     </div>
@@ -240,7 +273,7 @@ export default function Reports() {
 
 // ---------------------------------------------------------------------------
 
-type SalesView = 'day' | 'product' | 'category' | 'cashier' | 'payment';
+type SalesView = 'day' | 'product' | 'category' | 'cashier' | 'supplier' | 'productSupplier' | 'payment';
 
 function SalesProfitTab({
   range,
@@ -249,23 +282,36 @@ function SalesProfitTab({
 }: {
   range: DateRange;
   period: string;
-  data: Omit<Parameters<typeof buildSalesProfitReport>[0], 'range'>;
+  data: Omit<Parameters<typeof buildSalesProfitReport>[0], 'range' | 'orders' | 'orderItems' | 'orderEditLogs'>;
 }) {
   const [view, setView] = useState<SalesView>('day');
-  const report = useMemo(() => buildSalesProfitReport({ range, ...data }), [range.from, range.to, data.orders, data.orderItems, data.products, data.categories, data.customerTransactions]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Bills of the chosen days: from memory when recent, otherwise read from this PC's saved history.
+  const fromIso = range.from ? parseLocalDate(range.from).toISOString() : null;
+  const toIso = range.to ? new Date(parseLocalDate(range.to).getTime() + 24 * 60 * 60 * 1000 - 1).toISOString() : null;
+  const history = useHistoryRange(fromIso, toIso);
+  const report = useMemo(
+    () => buildSalesProfitReport({ range, ...data, orders: history.orders, orderItems: history.orderItems, orderEditLogs: history.orderEditLogs }),
+    [range.from, range.to, history.orders, history.orderItems, history.orderEditLogs, data.products, data.categories, data.customerTransactions, data.suppliers, data.stockBatches] // eslint-disable-line react-hooks/exhaustive-deps
+  );
 
   const labelHeader: Record<Exclude<SalesView, 'payment'>, string> = {
     day: 'Date',
     product: 'Medicine',
     category: 'Category',
     cashier: 'Cashier',
+    supplier: 'Supplier',
+    productSupplier: 'Product',
   };
+  const countsQuantity = view !== 'day' && view !== 'cashier';
 
   const profitColumns: ReportColumn<ProfitRow>[] = [
     view === 'day'
       ? { header: 'Date', value: (r) => r.key, format: 'date' }
       : { header: labelHeader[view as Exclude<SalesView, 'payment'>], value: (r) => r.label },
-    view === 'product' || view === 'category'
+    ...(view === 'productSupplier'
+      ? [{ header: 'Supplier', value: (r: ProfitRow) => (r as SupplierProfitRow).supplier }]
+      : []),
+    countsQuantity
       ? { header: 'Qty sold', value: (r) => r.quantity, format: 'number' }
       : { header: 'Bills', value: (r) => r.orders, format: 'number' },
     { header: 'Sales', value: (r) => r.sales, format: 'money' },
@@ -279,8 +325,15 @@ function SalesProfitTab({
     { header: 'Amount', value: (r) => r.amount, format: 'money' },
   ];
 
-  const rows: ProfitRow[] =
-    view === 'day' ? report.byDay : view === 'product' ? report.byProduct : view === 'category' ? report.byCategory : report.byCashier;
+  const rowsByView: Record<Exclude<SalesView, 'payment'>, ProfitRow[]> = {
+    day: report.byDay,
+    product: report.byProduct,
+    category: report.byCategory,
+    cashier: report.byCashier,
+    supplier: report.bySupplier,
+    productSupplier: report.byProductSupplier,
+  };
+  const rows = view === 'payment' ? [] : rowsByView[view];
 
   const summary: [string, string][] = [
     ['Net sales', money(report.netSales)],
@@ -308,6 +361,8 @@ function SalesProfitTab({
         <SelectItem value="product">By medicine</SelectItem>
         <SelectItem value="category">By category</SelectItem>
         <SelectItem value="cashier">By cashier</SelectItem>
+        <SelectItem value="supplier">By supplier</SelectItem>
+        <SelectItem value="productSupplier">By product &amp; supplier</SelectItem>
         <SelectItem value="payment">By payment method</SelectItem>
       </SelectContent>
     </Select>
@@ -318,6 +373,8 @@ function SalesProfitTab({
     product: 'Profit by medicine',
     category: 'Profit by category',
     cashier: 'Sales by cashier',
+    supplier: 'Profit by supplier',
+    productSupplier: 'Profit by product and supplier',
     payment: 'Sales by payment method',
   };
 
@@ -389,7 +446,8 @@ function SalesProfitTab({
           rowKey={(r) => r.key}
           footer={[
             'Total',
-            view === 'product' || view === 'category' ? report.itemsSold : report.orders,
+            ...(view === 'productSupplier' ? [''] : []),
+            countsQuantity ? report.itemsSold : report.orders,
             report.netSales,
             report.cost,
             report.profit,
@@ -741,19 +799,22 @@ function LedgerTab({
 
 type StockFilter = 'all' | 'low' | 'out' | 'expiring' | 'expired' | 'slow';
 
-function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof buildStockReport>[0], 'slowDays' | 'expiryDays'> }) {
+function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof buildStockReport>[0], 'slowDays' | 'expiryDays' | 'orders' | 'orderItems'> }) {
   const [filter, setFilter] = useState<StockFilter>('all');
   const [slowDays, setSlowDays] = useState(30);
   const [expiryDays, setExpiryDays] = useState(30);
+  // "Last sold" looks at every bill ever, so this tab reads the whole saved history.
+  const history = useAllHistory();
   const report = useMemo(
-    () => buildStockReport({ ...data, slowDays, expiryDays }),
-    [data.products, data.categories, data.orders, data.orderItems, slowDays, expiryDays] // eslint-disable-line react-hooks/exhaustive-deps
+    () => buildStockReport({ ...data, orders: history.orders, orderItems: history.orderItems, slowDays, expiryDays }),
+    [data.products, data.categories, history.orders, history.orderItems, data.suppliers, data.stockBatches, slowDays, expiryDays] // eslint-disable-line react-hooks/exhaustive-deps
   );
 
-  const rows = report.rows.filter((r) => {
+  const filtered = report.rows.filter((r) => {
     switch (filter) {
+      // The list to reorder from: what is running low and what has already run out.
       case 'low':
-        return r.status === 'low';
+        return r.status === 'low' || r.status === 'out';
       case 'out':
         return r.status === 'out';
       case 'expiring':
@@ -766,6 +827,9 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
         return true;
     }
   });
+
+  // The reorder list starts with what is emptiest.
+  const rows = filter === 'low' ? [...filtered].sort((a, b) => a.stock - b.stock || a.name.localeCompare(b.name)) : filtered;
 
   const statusBadge = (r: StockRow) => (
     <div className="flex flex-wrap gap-1">
@@ -782,13 +846,20 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
       .filter(Boolean)
       .join(', ');
 
+  const supplierColumns: ReportColumn<SupplierValueRow>[] = [
+    { header: 'Supplier', value: (r) => r.supplier },
+    { header: 'Units', value: (r) => r.units, format: 'number' },
+    { header: 'Stock value (cost)', value: (r) => r.costValue, format: 'money' },
+  ];
+
   const columns: ReportColumn<StockRow>[] = [
     { header: 'Medicine', value: (r) => r.name },
     { header: 'SKU', value: (r) => r.sku },
     { header: 'Category', value: (r) => r.category },
     { header: 'Stock', value: (r) => r.stock, format: 'number' },
-    { header: 'Cost price', value: (r) => r.costPrice, format: 'money' },
-    { header: 'Sale price', value: (r) => r.sellingPrice, format: 'money' },
+    { header: 'Alert at', value: (r) => r.lowStockThreshold, format: 'number' },
+    { header: 'Cost price', value: (r) => r.costPrice, format: 'price' },
+    { header: 'Sale price', value: (r) => r.sellingPrice, format: 'price' },
     { header: 'Stock value (cost)', value: (r) => r.costValue, format: 'money' },
     { header: 'Stock value (sale)', value: (r) => r.retailValue, format: 'money' },
     { header: `Sold (${slowDays}d)`, value: (r) => r.soldRecently, format: 'number' },
@@ -799,7 +870,7 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
 
   const filterLabels: Record<StockFilter, string> = {
     all: `All medicines (${report.rows.length})`,
-    low: `Low stock (${report.lowCount})`,
+    low: `Low and out of stock (${report.lowCount + report.outCount})`,
     out: `Out of stock (${report.outCount})`,
     expiring: `Expiring soon (${report.expiringCount})`,
     expired: `Expired (${report.expiredCount})`,
@@ -872,7 +943,7 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
         columns={columns}
         rows={rows}
         rowKey={(r) => r.id}
-        footer={['Total', '', '', sum(rows, (r) => r.stock), '', '', costValue, retailValue, '', '', '', '']}
+        footer={['Total', '', '', sum(rows, (r) => r.stock), '', '', '', costValue, retailValue, '', '', '', '']}
         summary={[
           ['Medicines', String(rows.length)],
           ['Value at cost', money(costValue)],
@@ -881,6 +952,18 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
         fileName={`stock-${filter}_${todayLocal()}`}
         toolbar={toolbar}
         emptyText="No medicines match this filter"
+      />
+
+      <ReportTable
+        title="Stock value by supplier"
+        subtitle={asOf}
+        description={`${asOf}. All products, at the price each delivery was bought for.`}
+        columns={supplierColumns}
+        rows={report.bySupplier}
+        rowKey={(r) => r.supplierKey}
+        footer={['Total', sum(report.bySupplier, (r) => r.units), report.costValue]}
+        fileName={`stock-by-supplier_${todayLocal()}`}
+        emptyText="No stock on hand"
       />
     </div>
   );

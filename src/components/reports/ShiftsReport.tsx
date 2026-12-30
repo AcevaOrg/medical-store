@@ -9,7 +9,7 @@ import { useStore } from '@/contexts/useStore';
 import { dayOf, inRange, type DateRange } from '@/lib/reports';
 import type { ReportColumn } from '@/lib/reportExport';
 import { DENOMINATIONS } from '@/lib/shifts';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import type { CashMovement, CashShift, ShiftSummary } from '@/types/pos';
 
 interface Row {
@@ -57,6 +57,7 @@ export function ShiftsReport({ range, period }: { range: DateRange; period: stri
     { header: 'Cash in', value: (r) => r.summary.cashIn, format: 'money' },
     { header: 'Cash out', value: (r) => r.summary.cashOut, format: 'money' },
     { header: 'Expected', value: (r) => r.summary.expectedCash, format: 'money' },
+    { header: 'Cancelled bills', value: (r) => r.summary.cancelledCount ?? 0 },
     { header: 'Counted', value: (r) => r.shift.countedCash ?? null, format: 'money' },
     {
       header: 'Difference',

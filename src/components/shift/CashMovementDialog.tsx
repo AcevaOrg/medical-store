@@ -7,7 +7,7 @@ import { Label } from '@/components/ui/label';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { useStore } from '@/contexts/useStore';
 import { cn } from '@/lib/utils';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 
 const QUICK_REASONS: Record<'in' | 'out', string[]> = {
   out: ['Tea / food', 'Utility bill', 'Supplier payment', 'Owner took cash', 'Staff advance'],

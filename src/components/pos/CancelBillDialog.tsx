@@ -1,3 +1,4 @@
+import { amountPaidBy, paymentSummary } from '@/lib/payments';
 import { useEffect, useState } from 'react';
 import {
   AlertDialog,
@@ -11,7 +12,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
-import { formatPKR } from '@/pages/Analytics';
+import { formatPKR } from '@/lib/format';
 import { billNumber, isExchangeOrder } from '@/lib/exchange';
 import type { Order } from '@/types/pos';
 
@@ -33,7 +34,10 @@ export function CancelBillDialog({ order, onOpenChange, onConfirm }: CancelBillD
   }, [order]);
 
   const exchange = order ? isExchangeOrder(order) : false;
-  const onAccount = !!order && order.paymentMethod === 'credit' && !!order.customerId && order.totalAmount !== 0;
+  // A split bill: the credit part comes off the account, the rest is given back as paid.
+  const creditPart = order ? amountPaidBy(order, 'credit') : 0;
+  const paidNow = order ? order.totalAmount - creditPart : 0;
+  const onAccount = !!order && creditPart !== 0 && !!order.customerId;
 
   const confirm = async () => {
     if (!order || busy) return;
@@ -64,16 +68,16 @@ export function CancelBillDialog({ order, onOpenChange, onConfirm }: CancelBillD
               )}
               {onAccount && order && (
                 <p>
-                  {order.totalAmount > 0
-                    ? `${formatPKR(order.totalAmount)} comes off the customer's account.`
-                    : `The ${formatPKR(-order.totalAmount)} refunded to the customer's account is taken back.`}
+                  {creditPart > 0
+                    ? `${formatPKR(creditPart)} comes off the customer's account.`
+                    : `The ${formatPKR(-creditPart)} refunded to the customer's account is taken back.`}
                 </p>
               )}
-              {!onAccount && order && order.totalAmount !== 0 && order.paymentMethod !== 'credit' && (
+              {order && paidNow !== 0 && (
                 <p>
-                  {order.totalAmount > 0
-                    ? `Give back the ${formatPKR(order.totalAmount)} the customer paid (${order.paymentMethod}).`
-                    : `Take back the ${formatPKR(-order.totalAmount)} refunded to the customer (${order.paymentMethod}).`}
+                  {paidNow > 0
+                    ? `Give back the ${formatPKR(paidNow)} the customer paid (${paymentSummary({ ...order, payments: order.payments?.filter((p) => p.method !== 'credit') }, formatPKR)}).`
+                    : `Take back the ${formatPKR(-paidNow)} refunded to the customer (${order.paymentMethod}).`}
                 </p>
               )}
             </div>

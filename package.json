@@ -1,7 +1,7 @@
 {
-  "name": "modern-pos-system",
+  "name": "medical-store-pos",
   "private": true,
-  "version": "1.1.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,9 +12,11 @@
     "electron:dev": "cross-env ELECTRON_DEV_URL=http://localhost:8080 electron .",
     "electron:start": "npm run build && electron .",
     "icons": "electron scripts/make-icons.cjs",
-    "dist": "npm run build && electron-builder --win nsis portable"
+    "dist": "node scripts/check-env.cjs && npm run build && electron-builder --win nsis portable"
   },
   "dependencies": {
+    "@fontsource/inter": "^5.3.2",
+    "@fontsource/jetbrains-mono": "^5.3.1",
     "@hookform/resolvers": "^3.10.0",
     "@radix-ui/react-accordion": "^1.2.11",
     "@radix-ui/react-alert-dialog": "^1.1.14",
@@ -88,13 +90,14 @@
     "tailwindcss": "^3.4.17",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.38.0",
-    "vite": "^7.3.0"
+    "vite": "^7.3.0",
+    "vitest": "^3.2.7"
   },
   "main": "electron/main.cjs",
   "description": "Medical Store POS",
-  "author": "Super Mart",
+  "author": "Aceva Technology (PVT) LTD",
   "build": {
-    "appId": "com.medicalstore.pos",
+    "appId": "com.aceva.medicalstorepos",
     "productName": "Medical Store POS",
     "directories": {
       "output": "release"

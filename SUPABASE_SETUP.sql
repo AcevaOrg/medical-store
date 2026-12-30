@@ -217,47 +217,48 @@ alter table public.store_settings add column if not exists card_fee_percent nume
 
 -- Insert default settings
 insert into public.store_settings (id, store_name, address, phone, tax_rate, card_fee_percent, receipt_footer_message, allow_negative_stock)
-values (1, 'My Medical Store', '123 Main Street', '(555) 123-4567', 10, 2, 'Thank you! Get well soon.', false)
+values (1, 'Medical Store', '', '', 0, 2, 'Thank you for your visit. Get well soon!', false)
 on conflict (id) do nothing;
 
 update public.store_settings set card_fee_percent = 2 where id = 1;
 
 -- Insert default categories (medical store). Keep in step with SAMPLE_CATEGORIES in StoreContext.tsx.
 insert into public.categories (id, name, description) values
-  ('cat_tablets', 'Tablets', 'Tablets and caplets'),
-  ('cat_capsules', 'Capsules', 'Capsules'),
-  ('cat_syrups', 'Syrups & Suspensions', 'Syrups, suspensions and oral liquids'),
-  ('cat_injections', 'Injections', 'Injections, vials, ampoules and drips'),
-  ('cat_drops', 'Drops', 'Eye, ear and nose drops'),
-  ('cat_creams', 'Creams & Ointments', 'Creams, ointments, gels and lotions'),
-  ('cat_inhalers', 'Inhalers & Sprays', 'Inhalers, nebuliser solutions and sprays'),
-  ('cat_vitamins', 'Vitamins & Supplements', 'Vitamins, minerals and supplements'),
-  ('cat_baby_care', 'Baby Care & Milk', 'Baby milk, diapers and baby care'),
-  ('cat_surgical', 'Surgical & First Aid', 'Syringes, bandages, cotton, gloves'),
-  ('cat_devices', 'Medical Devices', 'BP monitors, glucometers, thermometers, test strips'),
-  ('cat_personal_care', 'Personal Care', 'Skin, hair and hygiene products')
+  ('cat-tablets', 'Tablets', 'Tablet medicines'),
+  ('cat-capsules', 'Capsules', 'Capsule medicines'),
+  ('cat-syrups', 'Syrups & Suspensions', 'Liquid oral medicines'),
+  ('cat-injections', 'Injections', 'Injectable medicines'),
+  ('cat-drops', 'Drops', 'Eye, ear, nose and oral drops'),
+  ('cat-creams', 'Creams & Ointments', 'Applied to the skin'),
+  ('cat-surgical', 'Surgical', 'Dressings and surgical supplies'),
+  ('cat-baby', 'Baby Care', 'Baby food and care'),
+  ('cat-personal', 'Personal Care', 'Hygiene and personal care'),
+  ('cat-general', 'OTC / General', 'Over the counter and other items')
 on conflict (id) do nothing;
 
 -- Insert default units (medical store). Keep in step with SAMPLE_UNITS in StoreContext.tsx.
 insert into public.units (id, name, description) values
-  ('unit-tab', 'Tablets', 'Single tablets (loose)'),
-  ('unit-cap', 'Capsules', 'Single capsules (loose)'),
-  ('unit-strip', 'Strips', 'Strip / blister of tablets or capsules'),
-  ('unit-box', 'Boxes', 'Box / pack'),
-  ('unit-bottle', 'Bottles', 'Syrup, suspension or drops bottle'),
-  ('unit-tube', 'Tubes', 'Cream, ointment or gel tube'),
-  ('unit-vial', 'Vials / Ampoules', 'Injection vial or ampoule'),
-  ('unit-sachet', 'Sachets', 'Powder sachet (e.g. ORS)'),
-  ('unit-pcs', 'Pieces', 'Single items (syringes, devices, etc.)')
+  ('unit-pcs', 'Pieces', 'Individual pieces'),
+  ('unit-tablet', 'Tablets', 'Single tablets'),
+  ('unit-capsule', 'Capsules', 'Single capsules'),
+  ('unit-strip', 'Strips', 'Strips of tablets or capsules'),
+  ('unit-bottle', 'Bottles', 'Syrups, suspensions, drops'),
+  ('unit-box', 'Boxes', 'Box or pack'),
+  ('unit-tube', 'Tubes', 'Creams and ointments'),
+  ('unit-vial', 'Vials/Ampoules', 'Injections'),
+  ('unit-sachet', 'Sachets', 'Single sachets'),
+  ('unit-ml', 'Milliliters', 'Volume in milliliters')
 on conflict (id) do nothing;
 
 -- Earlier versions of this file added general-store categories and units. Remove those defaults
 -- from a database set up with them, but only while no product uses them and they still have their
--- original name (one the shop renamed or uses is kept).
+-- original name (one the shop renamed or uses is kept). Pieces, Boxes and Milliliters are medical
+-- defaults too, so they stay.
 delete from public.categories c
 using (values
   ('cat_electronics', 'Electronics'), ('cat_groceries', 'Groceries'), ('cat_clothing', 'Clothing'),
-  ('cat_beverages', 'Beverages'), ('cat_home_living', 'Home & Living'), ('cat_sports', 'Sports'),
+  ('cat_beverages', 'Beverages'), ('cat_personal_care', 'Personal Care'),
+  ('cat_home_living', 'Home & Living'), ('cat_sports', 'Sports'),
   ('cat_books', 'Books & Stationery')
 ) as old_default(id, name)
 where c.id = old_default.id and c.name = old_default.name
@@ -266,7 +267,7 @@ where c.id = old_default.id and c.name = old_default.name
 delete from public.units u
 using (values
   ('unit-pkt', 'Packets'), ('unit-kg', 'Kilograms'), ('unit-ltr', 'Liters'),
-  ('unit-dozen', 'Dozens'), ('unit-gram', 'Grams'), ('unit-ml', 'Milliliters')
+  ('unit-dozen', 'Dozens'), ('unit-gram', 'Grams')
 ) as old_default(id, name)
 where u.id = old_default.id and u.name = old_default.name
   and not exists (select 1 from public.products p where p.unit_id = u.id);
@@ -355,6 +356,41 @@ grant execute on function private.is_admin() to authenticated;
 
 drop function if exists public.is_admin();
 
+-- Staff check helper: true when the signed-in login has a role in this store (a row in user_roles).
+-- Every data table below is limited to staff. Before this, "signed in" was enough, and Supabase lets
+-- anyone create a login unless "Allow new users to sign up" is turned off (see README), so a stranger
+-- holding the public key from the app could read and change everything.
+create or replace function private.is_staff()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists(
+    select 1
+    from public.user_roles
+    where user_id = (select auth.uid())
+  );
+$$;
+
+revoke execute on function private.is_staff() from public, anon;
+grant execute on function private.is_staff() to authenticated;
+
+-- Roles must be linked to the login by id (the app used to also find them by email, which the new
+-- rule does not accept). This links any role saved under an email to that login's id.
+update public.user_roles r
+set user_id = u.id
+from auth.users u
+where lower(u.email) = lower(r.email)
+  and r.user_id is distinct from u.id
+  and not exists (select 1 from public.user_roles other where other.user_id = u.id and other.id <> r.id);
+
+-- Logins that still have NO role (they lose access with the rule above). Run this to see them,
+-- and delete them under Authentication > Users, or give them a role from Settings > Users:
+--   select u.email, u.created_at from auth.users u
+--   left join public.user_roles r on r.user_id = u.id where r.id is null;
+
 -- user_roles: users can read their own row, admins can read all.
 drop policy if exists "Users can read their own role" on public.user_roles;
 drop policy if exists "Users can read role by email" on public.user_roles;
@@ -377,7 +413,7 @@ create policy "Admins can read all roles" on public.user_roles
   using ((select private.is_admin()));
 
 -- ============================================================
--- Data tables: signed-in users only.
+-- Data tables: staff only (a login with a role in user_roles).
 -- The old "Allow public access" policies (USING (true)) let anyone holding the
 -- public anon key read and change every table. They are removed here.
 -- ============================================================
@@ -409,43 +445,43 @@ drop policy if exists "Authenticated can read store_settings" on public.store_se
 
 create policy "Authenticated access to categories" on public.categories
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to units" on public.units
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to products" on public.products
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to customers" on public.customers
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to customer_transactions" on public.customer_transactions
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to customer_reminders" on public.customer_reminders
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to suppliers" on public.suppliers
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to supplier_purchases" on public.supplier_purchases
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to supplier_payment_schedules" on public.supplier_payment_schedules
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to orders" on public.orders
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 create policy "Authenticated access to order_items" on public.order_items
   for all to authenticated
-  using ((select auth.uid()) is not null) with check ((select auth.uid()) is not null);
+  using ((select private.is_staff())) with check ((select private.is_staff()));
 
--- Store settings: every signed-in user reads them (receipts need the store name),
+-- Store settings: every staff member reads them (receipts need the store name),
 -- only admins can change them.
 create policy "Authenticated can read store_settings" on public.store_settings
   for select to authenticated
-  using ((select auth.uid()) is not null);
+  using ((select private.is_staff()));
 create policy "Admins can insert store_settings" on public.store_settings
   for insert to authenticated
   with check ((select private.is_admin()));

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, ReactNode, useCallback } from 'react';
 import { User, UserRole, UserCredentials } from '@/types/pos';
 import { createClient, type User as SupabaseAuthUser } from '@supabase/supabase-js';
-import { supabase } from '@/lib/supabase';
+import { supabase, CLOUD_URL, CLOUD_ANON_KEY } from '@/lib/supabase';
 import { toast } from 'sonner';
 import { AuthContext } from './AuthContextValue';
 
@@ -67,9 +67,9 @@ async function callManageUsers(body: Record<string, unknown>): Promise<{ ok: boo
 
 // ============================================================
 // Local / Demo Mode
-// Activated automatically when VITE_SUPABASE_URL is not set.
+// Only ever reached in development: a packaged app asks for a store code (see main.tsx) instead.
 // ============================================================
-const IS_LOCAL_MODE = !import.meta.env.VITE_SUPABASE_URL;
+const IS_LOCAL_MODE = !CLOUD_URL;
 
 const DEFAULT_LOCAL_USERS: UserCredentials[] = [
   { email: 'admin@pos.com', password: 'password', fullName: 'Admin User', role: 'admin' },
@@ -241,10 +241,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [appBlockedMessage, setAppBlockedMessage] = useState<string | null>(null);
   const hasLoggedProfileTimeout = useRef(false);
   const currentUserRef = useRef<User | null>(null);
+  /** Set when the last profile load found a login with no access, so `login` can report it. */
+  const accessDeniedRef = useRef(false);
 
   // Vendor block: end this PC's session and show why. Called from every path that lets someone
   // in (sign-in, reopening the app, token refresh) and from the periodic check below.
   const blockSession = useCallback((message: string) => {
+    accessDeniedRef.current = true;
     setAppBlockedMessage(message);
     toast.error(message, { id: 'app-blocked' });
     clearCachedProfile();
@@ -292,12 +295,31 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     writeCachedProfile(next);
   }, []);
 
-  /** Loads the signed-in user's role. Returns false (and signs out) if the vendor has blocked the system. */
-  const loadUserProfile = useCallback(async (userId: string, email: string, authUser: SupabaseAuthUser | null = null): Promise<boolean> => {
+  /**
+   * The server answered, and this login has no role in this store: sign it out. The database only
+   * lets staff (a row in user_roles) read or write, so such a login would see an empty app anyway;
+   * saying so is clearer. (A failed lookup is different: that keeps the last known role, see below.)
+   */
+  const denyAccess = useCallback((reason: string) => {
+    accessDeniedRef.current = true;
+    toast.error(reason, { duration: 12000 });
+    clearCachedProfile();
+    setUser(null);
+    // Not awaited here: this can run inside the auth state callback, where waiting on another
+    // auth call can deadlock.
+    window.setTimeout(() => {
+      void supabase.auth.signOut().catch(() => clearStoredSupabaseSession());
+    }, 0);
+  }, []);
+
+  const loadUserProfile = useCallback(async (userId: string, email: string, authUser: SupabaseAuthUser | null = null) => {
+    accessDeniedRef.current = false;
+    // Vendor kill switch: a blocked system signs straight back out (blockSession also sets
+    // accessDeniedRef, so `login` reports it as a failed sign-in).
     const control = await fetchAppEnabled();
     if (!control.enabled) {
       blockSession(control.message);
-      return false;
+      return;
     }
     setAppBlockedMessage(null);
 
@@ -336,7 +358,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           fullName: resolveDisplayNameFromAuthUser(authUser, email),
           role: lastKnownRoleForThisUser ?? 'cashier',
         });
-        return true;
+        return;
       }
 
       let resolvedRoleRow: UserRoleRow | null = (roleByUserId as UserRoleRow | null) || null;
@@ -370,10 +392,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             fullName: resolveDisplayNameFromAuthUser(authUser, email),
             role: lastKnownRoleForThisUser ?? 'cashier',
           });
-          return true;
+          return;
         }
 
         resolvedRoleRow = (roleByEmail as UserRoleRow | null) || null;
+
+        // A role saved under this email but linked to a different login id: the database does not
+        // treat this login as staff, so it would see nothing. Run the repair in SUPABASE_SETUP.sql.
+        const linkedTo = resolvedRoleRow?.user_id ?? resolvedRoleRow?.userId ?? null;
+        if (resolvedRoleRow && linkedTo && linkedTo !== userId) {
+          denyAccess('This account is not linked to its staff role correctly. Ask your admin to run the latest SUPABASE_SETUP.sql.');
+          return;
+        }
       }
 
 
@@ -387,13 +417,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         });
         if (resolvedRole === 'admin') fetchAllUsers();
       } else {
-        console.warn('No role row found in user_roles for this login. Falling back to cashier role.');
-        applyUser({
-          id: userId,
-          email,
-          fullName: resolveDisplayNameFromAuthUser(authUser, email),
-          role: lastKnownRoleForThisUser ?? 'cashier',
-        });
+        console.warn('No role row found in user_roles for this login: signing out.');
+        denyAccess('This account has no access to this store. Ask your admin to add you under Settings > Users.');
       }
     } catch (err) {
       const message = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
@@ -415,8 +440,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       setIsLoading(false);
     }
-    return true;
-  }, [fetchAllUsers, applyUser, blockSession]);
+  }, [fetchAllUsers, applyUser, denyAccess, blockSession]);
 
   useEffect(() => {
     if (IS_LOCAL_MODE) {
@@ -592,9 +616,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       if (data?.user) {
-        // Returns false (and signs straight back out) if the vendor has blocked the system.
-        const allowed = await loadUserProfile(data.user.id, data.user.email || email, data.user);
-        if (!allowed) return false;
+        await loadUserProfile(data.user.id, data.user.email || email, data.user);
+        // A login with no role, or a system blocked by the vendor, was already told why and signed out.
+        if (accessDeniedRef.current) return false;
       } else {
         toast.error('Login succeeded but no user session was returned.');
         return false;
@@ -728,7 +752,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     if (newCredentials.password) {
       // Check the current password with a separate client, so this session is left untouched.
-      const checker = createClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_ANON_KEY, {
+      const checker = createClient(CLOUD_URL as string, CLOUD_ANON_KEY as string, {
         auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
       });
       const { error: checkError } = await checker.auth.signInWithPassword({ email: oldEmail, password: currentPassword || '' });
