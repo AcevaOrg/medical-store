@@ -25,6 +25,10 @@ export interface AuthContextType {
   /** Email addresses can only be changed in local mode (in Supabase a change needs email confirmation). */
   canChangeEmail: boolean;
   resetPassword: (email: string) => Promise<boolean>;
+  /** Set while the vendor has blocked the system: the text to show on the login screen. */
+  appBlockedMessage: string | null;
+  /** Re-checks the vendor block switch. Returns true when the system is allowed to run. */
+  refreshAppStatus: () => Promise<boolean>;
 }
 
 export interface ManagedUser extends UserCredentials {
@@ -51,7 +55,12 @@ async function callManageUsers(body: Record<string, unknown>): Promise<{ ok: boo
       /* not JSON */
     }
   } else if (/failed to send|fetch|network|timed out|abort/i.test(message)) {
-    message = 'No connection to the server. Adding or changing users needs internet.';
+    // A function that isn't deployed also fails here (its 404 fails the browser's CORS check
+    // before any reply can be read), so only blame the internet when the PC is actually offline.
+    message =
+      typeof navigator !== 'undefined' && !navigator.onLine
+        ? 'No connection to the server. Adding or changing users needs internet.'
+        : 'Could not reach user management. Check that the "manage-users" Edge Function is deployed in Supabase (Edge Functions).';
   }
   return { ok: false, error: message };
 }
@@ -157,6 +166,42 @@ function withTimeout<T>(promise: PromiseLike<T>, timeoutMs: number, timeoutMessa
 const SESSION_REQUEST_TIMEOUT_MS = 8000;
 const PROFILE_REQUEST_TIMEOUT_MS = 10000;
 
+// ============================================================
+// Vendor kill switch
+// The vendor can disable the whole system from the Supabase dashboard
+// (app_control.is_enabled = false). The database (Row Level Security) is what
+// truly blocks the data; this client check is only so the user sees a clean
+// message and is signed out instead of a broken, empty screen.
+// On a network/setup error we treat the system as ENABLED, so a transient
+// outage (or a database where APP_KILL_SWITCH.sql hasn't been run yet) never
+// locks anyone out by mistake.
+// ============================================================
+const DEFAULT_DISABLED_MESSAGE = 'This system is currently deactivated. Please contact the vendor.';
+
+async function fetchAppEnabled(): Promise<{ enabled: boolean; message: string }> {
+  if (IS_LOCAL_MODE) return { enabled: true, message: DEFAULT_DISABLED_MESSAGE };
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { enabled: true, message: DEFAULT_DISABLED_MESSAGE };
+  }
+  try {
+    const { data, error } = await withTimeout(
+      supabase.from('app_control').select('is_enabled, message').eq('id', 1).maybeSingle(),
+      SESSION_REQUEST_TIMEOUT_MS,
+      'App control check timed out'
+    );
+    if (error) return { enabled: true, message: DEFAULT_DISABLED_MESSAGE };
+    const row = data as { is_enabled?: boolean | null; message?: string | null } | null;
+    if (!row) return { enabled: true, message: DEFAULT_DISABLED_MESSAGE };
+    return {
+      enabled: row.is_enabled !== false,
+      message: row.message || DEFAULT_DISABLED_MESSAGE,
+    };
+  } catch {
+    // Offline / timeout: cannot verify, so do not lock out.
+    return { enabled: true, message: DEFAULT_DISABLED_MESSAGE };
+  }
+}
+
 type UserRoleRow = {
   role?: string | null;
   full_name?: string | null;
@@ -193,8 +238,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [dbUsers, setDbUsers] = useState<ManagedUser[]>([]);
+  const [appBlockedMessage, setAppBlockedMessage] = useState<string | null>(null);
   const hasLoggedProfileTimeout = useRef(false);
   const currentUserRef = useRef<User | null>(null);
+
+  // Vendor block: end this PC's session and show why. Called from every path that lets someone
+  // in (sign-in, reopening the app, token refresh) and from the periodic check below.
+  const blockSession = useCallback((message: string) => {
+    setAppBlockedMessage(message);
+    toast.error(message, { id: 'app-blocked' });
+    clearCachedProfile();
+    currentUserRef.current = null;
+    setUser(null);
+    setIsLoading(false);
+    // Deferred: signing out from inside an auth event callback can deadlock the Supabase client.
+    window.setTimeout(() => {
+      supabase.auth
+        .signOut()
+        .catch(() => undefined)
+        .finally(() => clearStoredSupabaseSession());
+    }, 0);
+  }, []);
 
   // ----------------------------------------------------------
   // LOCAL MODE: simple credential check against localStorage
@@ -228,7 +292,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     writeCachedProfile(next);
   }, []);
 
-  const loadUserProfile = useCallback(async (userId: string, email: string, authUser: SupabaseAuthUser | null = null) => {
+  /** Loads the signed-in user's role. Returns false (and signs out) if the vendor has blocked the system. */
+  const loadUserProfile = useCallback(async (userId: string, email: string, authUser: SupabaseAuthUser | null = null): Promise<boolean> => {
+    const control = await fetchAppEnabled();
+    if (!control.enabled) {
+      blockSession(control.message);
+      return false;
+    }
+    setAppBlockedMessage(null);
+
     try {
       // Falls back to the role saved at the last successful sign-in, so an admin who is offline
       // is not demoted to cashier just because the role lookup could not reach the server.
@@ -264,7 +336,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           fullName: resolveDisplayNameFromAuthUser(authUser, email),
           role: lastKnownRoleForThisUser ?? 'cashier',
         });
-        return;
+        return true;
       }
 
       let resolvedRoleRow: UserRoleRow | null = (roleByUserId as UserRoleRow | null) || null;
@@ -298,7 +370,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             fullName: resolveDisplayNameFromAuthUser(authUser, email),
             role: lastKnownRoleForThisUser ?? 'cashier',
           });
-          return;
+          return true;
         }
 
         resolvedRoleRow = (roleByEmail as UserRoleRow | null) || null;
@@ -343,7 +415,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       setIsLoading(false);
     }
-  }, [fetchAllUsers, applyUser]);
+    return true;
+  }, [fetchAllUsers, applyUser, blockSession]);
 
   useEffect(() => {
     if (IS_LOCAL_MODE) {
@@ -400,6 +473,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
 
         if (session?.user) {
+          // Also checks the vendor block switch and signs out if the system is blocked.
           await loadUserProfile(session.user.id, session.user.email!, session.user);
         } else if (cached && !navigator.onLine) {
           setIsLoading(false);
@@ -444,6 +518,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [loadUserProfile]);
 
   // ----------------------------------------------------------
+  // Vendor block switch: re-check it while the app is open, so signed-in users are
+  // logged out shortly after the vendor blocks the system, and the login screen's
+  // "blocked" notice goes away once the vendor unblocks it.
+  // ----------------------------------------------------------
+  const refreshAppStatus = useCallback(async (): Promise<boolean> => {
+    if (IS_LOCAL_MODE) return true;
+    const control = await fetchAppEnabled();
+    if (control.enabled) {
+      setAppBlockedMessage(null);
+      return true;
+    }
+    if (currentUserRef.current) blockSession(control.message);
+    else setAppBlockedMessage(control.message);
+    return false;
+  }, [blockSession]);
+
+  useEffect(() => {
+    if (IS_LOCAL_MODE) return;
+
+    const check = () => { void refreshAppStatus(); };
+    const interval = window.setInterval(check, 60000);
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', check);
+
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [refreshAppStatus]);
+
+  // ----------------------------------------------------------
   // Login
   // ----------------------------------------------------------
   const login = async (email: string, password: string): Promise<boolean> => {
@@ -486,7 +592,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       if (data?.user) {
-        await loadUserProfile(data.user.id, data.user.email || email, data.user);
+        // Returns false (and signs straight back out) if the vendor has blocked the system.
+        const allowed = await loadUserProfile(data.user.id, data.user.email || email, data.user);
+        if (!allowed) return false;
       } else {
         toast.error('Login succeeded but no user session was returned.');
         return false;
@@ -765,6 +873,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setUserPassword,
         canChangeEmail: IS_LOCAL_MODE,
         resetPassword,
+        appBlockedMessage,
+        refreshAppStatus,
       }}
     >
       {children}

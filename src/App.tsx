@@ -8,6 +8,7 @@ import { useAuth } from "@/contexts/useAuth";
 import { StoreProvider } from "@/contexts/StoreContext";
 import { ThemeProvider } from "@/contexts/ThemeContext";
 import { AppLayout } from "@/components/layout/AppLayout";
+import { VendorControlHotkey } from "@/components/VendorControlDialog";
 import Login from "./pages/Login";
 import POSTerminal from "./pages/POSTerminal";
 import Inventory from "./pages/Inventory";
@@ -65,6 +66,7 @@ const App = () => (
             <StoreProvider>
               <AppRoutes />
             </StoreProvider>
+            <VendorControlHotkey />
           </AuthProvider>
         </HashRouter>
       </TooltipProvider>

@@ -51,7 +51,10 @@ npm install
 3.  **Run the multi-PC / feature update**: in a new query, run `MULTI_PC_SETUP.sql` the same way
     (stock movements, ledger-based balances, live updates between PCs, returns/exchanges and bill
     history). It is safe to run again.
-4.  **After updating the app**: if the sidebar says the database needs an update, run
+4.  **Database set up with an older version** (it still shows categories like Groceries,
+    Electronics or Clothing): run `MEDICAL_STORE_DEFAULTS.sql` once to switch to the medical store
+    categories and units.
+5.  **After updating the app**: if the sidebar says the database needs an update, run
     `MULTI_PC_SETUP.sql` again. Until then, sales and other changes are kept on the PC and upload
     once it has been run.
 

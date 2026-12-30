@@ -6,7 +6,7 @@ import { useState, useEffect } from 'react';
 import {
   LayoutDashboard,
   ShoppingCart,
-  Package,
+  Pill,
   Truck,
   BarChart3,
   Settings,
@@ -25,12 +25,12 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useTheme } from '@/contexts/ThemeContext';
-import appIcon from '@/assets/supermart-icon.svg';
+import appIcon from '@/assets/medical-icon.svg';
 import { formatDistanceToNow } from 'date-fns';
 
 const adminNavItems = [
   { path: '/pos', icon: ShoppingCart, label: 'POS Terminal' },
-  { path: '/inventory', icon: Package, label: 'Inventory' },
+  { path: '/inventory', icon: Pill, label: 'Medicines' },
   { path: '/customers', icon: Users, label: 'Customers' },
   { path: '/suppliers', icon: Truck, label: 'Suppliers' },
   { path: '/analytics', icon: BarChart3, label: 'Analytics' },
@@ -40,7 +40,7 @@ const adminNavItems = [
 
 const cashierNavItems = [
   { path: '/pos', icon: ShoppingCart, label: 'POS Terminal' },
-  { path: '/inventory', icon: Package, label: 'Inventory' },
+  { path: '/inventory', icon: Pill, label: 'Medicines' },
   { path: '/customers', icon: Users, label: 'Customers' },
   { path: '/suppliers', icon: Truck, label: 'Suppliers' },
 ];
@@ -84,7 +84,7 @@ export function Sidebar() {
               />
             </div>
           ) : (
-            <img src={appIcon} alt="Super Mart POS" className="w-8 h-8 rounded-lg" />
+            <img src={appIcon} alt="Medical Store POS" className="w-8 h-8 rounded-lg" />
           )}
           <h1 className="font-bold text-base text-white truncate">
             {settings.storeName || 'Point of Sale'}
@@ -118,7 +118,7 @@ export function Sidebar() {
         isMobileOpen ? "translate-x-0" : "-translate-x-full md:translate-x-0"
       )}>
       {/* Logo/Brand Section */}
-      <div className="p-6 border-b border-border/50">
+      <div className="shrink-0 p-6 border-b border-border/50">
         <div className="flex items-center gap-3">
           {settings.logo ? (
             <div className="w-10 h-10 rounded-xl overflow-hidden bg-sidebar-accent/50 backdrop-blur-sm flex items-center justify-center border border-border/50 shadow-inner">
@@ -129,7 +129,7 @@ export function Sidebar() {
               />
             </div>
           ) : (
-            <img src={appIcon} alt="Super Mart POS" className="w-10 h-10 rounded-xl" />
+            <img src={appIcon} alt="Medical Store POS" className="w-10 h-10 rounded-xl" />
           )}
           <div className="flex-1 min-w-0">
             <h1 className="font-bold text-lg tracking-tight text-sidebar-foreground truncate">
@@ -145,8 +145,8 @@ export function Sidebar() {
         </div>
       </div>
 
-      {/* Navigation */}
-      <nav className="flex-1 p-4 space-y-2">
+      {/* Navigation: scrolls on short screens so Sign Out below always stays visible */}
+      <nav className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2">
         {navItems.map((item) => (
           <NavLink
             key={item.path}
@@ -172,7 +172,7 @@ export function Sidebar() {
       </nav>
 
       {/* User Section */}
-      <div className="p-4 border-t border-border/50 bg-sidebar-accent/30">
+      <div className="shrink-0 p-4 border-t border-border/50 bg-sidebar-accent/30">
         <div className="flex items-center gap-3 mb-4 px-2">
           <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-primary/80 to-purple-500/80 flex items-center justify-center text-xs font-bold text-white shadow-lg">
             {user?.fullName?.charAt(0)}

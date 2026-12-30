@@ -63,7 +63,7 @@ export function ReceiveSupplierStockModal({
   const addItemByProductId = (productId: string) => {
     const product = products.find((p) => p.id === productId);
     if (!product) {
-      toast.error('Product not found');
+      toast.error('Medicine not found');
       return;
     }
 
@@ -100,7 +100,7 @@ export function ReceiveSupplierStockModal({
       products.find((p) => p.barcode && p.barcode.toLowerCase() === query);
 
     if (!matchedProduct) {
-      toast.error('No product matched this SKU/barcode');
+      toast.error('No medicine matched this SKU/barcode');
       return;
     }
 
@@ -148,7 +148,7 @@ export function ReceiveSupplierStockModal({
     for (const item of items) {
       const product = products.find((p) => p.id === item.productId);
       if (!product) {
-        toast.error('Please select a valid product for each row');
+        toast.error('Please select a valid medicine for each row');
         return;
       }
 
@@ -277,15 +277,15 @@ export function ReceiveSupplierStockModal({
                 items.map((item, index) => (
                   <div key={`${item.productId}-${index}`} className="grid grid-cols-12 gap-2 items-end border rounded-md p-2">
                     <div className="col-span-4 space-y-1">
-                      <Label className="text-xs">Product</Label>
+                      <Label className="text-xs">Medicine</Label>
                       <select
                         value={item.productId}
                         onChange={(e) => updateItem(index, 'productId', e.target.value)}
                         className="w-full h-9 rounded-md border border-input bg-background px-2 text-sm"
-                        aria-label={`Product row ${index + 1}`}
-                        title={`Product row ${index + 1}`}
+                        aria-label={`Medicine row ${index + 1}`}
+                        title={`Medicine row ${index + 1}`}
                       >
-                        <option value="">Select product</option>
+                        <option value="">Select medicine</option>
                         {products.map((product) => (
                           <option key={product.id} value={product.id}>
                             {product.sku} - {product.name}

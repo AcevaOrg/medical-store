@@ -86,13 +86,13 @@ export function UnitsModal({ open, onOpenChange }: UnitsModalProps) {
   const handleDeleteUnit = () => {
     if (!deleteUnitId) return;
     if (deleteCount > 0 && !replacementUnitId) {
-      toast.error('Choose a unit to move the products to');
+      toast.error('Choose a unit to move the medicines to');
       return;
     }
     if (!deleteUnit(deleteUnitId, replacementUnitId || undefined)) return;
     toast.success(
       deleteCount > 0
-        ? `Unit deleted. ${deleteCount} product${deleteCount === 1 ? '' : 's'} moved to ${unitName(replacementUnitId)}.`
+        ? `Unit deleted. ${deleteCount} medicine${deleteCount === 1 ? '' : 's'} moved to ${unitName(replacementUnitId)}.`
         : 'Unit deleted successfully'
     );
     if (editingUnit?.id === deleteUnitId) resetForm();
@@ -220,13 +220,13 @@ export function UnitsModal({ open, onOpenChange }: UnitsModalProps) {
             <AlertDialogTitle>Delete Unit</AlertDialogTitle>
             <AlertDialogDescription>
               {deleteCount > 0
-                ? `${deleteCount} product${deleteCount === 1 ? '' : 's'} still use "${unitName(deleteUnitId || '')}". Choose a unit to move ${deleteCount === 1 ? 'it' : 'them'} to, then the unit is deleted.`
+                ? `${deleteCount} medicine${deleteCount === 1 ? '' : 's'} still use "${unitName(deleteUnitId || '')}". Choose a unit to move ${deleteCount === 1 ? 'it' : 'them'} to, then the unit is deleted.`
                 : `Are you sure you want to delete "${unitName(deleteUnitId || '')}"? This action cannot be undone.`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           {deleteCount > 0 && (
             <div className="space-y-2">
-              <Label>Move products to</Label>
+              <Label>Move medicines to</Label>
               <Select value={replacementUnitId} onValueChange={setReplacementUnitId}>
                 <SelectTrigger>
                   <SelectValue placeholder="Select unit" />
@@ -242,7 +242,7 @@ export function UnitsModal({ open, onOpenChange }: UnitsModalProps) {
                 </SelectContent>
               </Select>
               {units.length < 2 && (
-                <p className="text-xs text-muted-foreground">Add another unit first, then move the products to it.</p>
+                <p className="text-xs text-muted-foreground">Add another unit first, then move the medicines to it.</p>
               )}
             </div>
           )}
@@ -253,7 +253,7 @@ export function UnitsModal({ open, onOpenChange }: UnitsModalProps) {
               disabled={deleteCount > 0 && !replacementUnitId}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
-              {deleteCount > 0 ? 'Move Products & Delete' : 'Delete'}
+              {deleteCount > 0 ? 'Move Medicines & Delete' : 'Delete'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

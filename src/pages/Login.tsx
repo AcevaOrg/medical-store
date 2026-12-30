@@ -5,7 +5,7 @@ import { useStore } from '@/contexts/useStore';
 import { useTheme } from '@/contexts/ThemeContext';
 import { AlertCircle, Eye, EyeOff, ArrowLeft, Mail, Lock, Loader2, ShieldCheck, Zap, BarChart3, Sun, Moon } from 'lucide-react';
 import { toast } from 'sonner';
-import appIcon from '@/assets/supermart-icon.svg';
+import appIcon from '@/assets/medical-icon.svg';
 
 /* ──────────────────────────────────────────────────────────────
    Particles — tiny floating dots for the left hero panel
@@ -191,14 +191,14 @@ export default function Login() {
   const [isForgotPassword, setIsForgotPassword] = useState(false);
   const [mounted, setMounted] = useState(false);
   const [focusedField, setFocusedField] = useState<string | null>(null);
-  const { login, resetPassword } = useAuth();
+  const { login, resetPassword, appBlockedMessage, refreshAppStatus } = useAuth();
   const { theme, toggle } = useTheme();
   const isDark = theme === 'dark';
   const navigate = useNavigate();
   const clock = useClock();
   const typedText = useTypewriter([
     'Fast Billing',
-    'Smart Inventory',
+    'Medicine Stock & Expiry',
     'Real-time Analytics',
     'Customer Ledger',
     'Supplier Management',
@@ -208,6 +208,11 @@ export default function Login() {
     const t = setTimeout(() => setMounted(true), 100);
     return () => clearTimeout(t);
   }, []);
+
+  // Show straight away if the vendor has blocked the system.
+  useEffect(() => {
+    void refreshAppStatus();
+  }, [refreshAppStatus]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -219,6 +224,9 @@ export default function Login() {
     if (success) {
       toast.success('Welcome back!');
       navigate('/pos');
+    } else if (!(await refreshAppStatus().catch(() => true))) {
+      // Blocked by the vendor: the notice above the form explains it.
+      setError('');
     } else {
       setError('Invalid email or password');
     }
@@ -298,7 +306,7 @@ export default function Login() {
               {settings.logo ? (
                 <img src={settings.logo} alt={storeName} className="w-full h-full object-contain p-2" />
               ) : (
-                <img src={appIcon} alt="Super Mart POS" className="w-full h-full object-contain p-1" />
+                <img src={appIcon} alt="Medical Store POS" className="w-full h-full object-contain p-1" />
               )}
             </div>
             <div className="lg-hero-logo-pulse" />
@@ -309,7 +317,7 @@ export default function Login() {
           </h1>
 
           <p className="lg-hero-tagline">
-            Point of Sale System
+            Medical Store Point of Sale
           </p>
 
           {/* Typing animation */}
@@ -356,7 +364,7 @@ export default function Login() {
               {settings.logo ? (
                 <img src={settings.logo} alt={storeName} className="w-full h-full object-contain" />
               ) : (
-                <img src={appIcon} alt="Super Mart POS" className="w-full h-full object-contain" />
+                <img src={appIcon} alt="Medical Store POS" className="w-full h-full object-contain" />
               )}
             </div>
             <span className="lg-mobile-brand-text">{storeName}</span>
@@ -374,8 +382,16 @@ export default function Login() {
             </p>
           </div>
 
+          {/* Blocked by the vendor */}
+          {appBlockedMessage && (
+            <div className="lg-error" role="alert">
+              <Lock className="lg-error-icon" />
+              <span>{appBlockedMessage}</span>
+            </div>
+          )}
+
           {/* Error */}
-          {error && (
+          {error && !appBlockedMessage && (
             <div className="lg-error">
               <AlertCircle className="lg-error-icon" />
               <span>{error}</span>

@@ -62,7 +62,7 @@ export function CartDrawer({ open, onOpenChange, onCheckout }: CartDrawerProps) 
             <div className="flex flex-col items-center justify-center h-full text-muted-foreground p-8">
               <ShoppingCart className="w-16 h-16 mb-4 opacity-30" />
               <p className="text-lg">Cart is empty</p>
-              <p className="text-sm">Add products to begin</p>
+              <p className="text-sm">Add medicines to begin</p>
             </div>
           ) : (
             <div className="divide-y">

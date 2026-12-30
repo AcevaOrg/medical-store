@@ -375,12 +375,12 @@ interface SyncResult {
 }
 
 const DEFAULT_SETTINGS: StoreSettings = {
-  storeName: 'My Store',
+  storeName: 'My Medical Store',
   address: '123 Main Street, City',
   phone: '(555) 123-4567',
   taxRate: 10,
   cardFeePercent: 2,
-  receiptFooterMessage: 'Thank you for your purchase!',
+  receiptFooterMessage: 'Thank you! Get well soon.',
   allowNegativeStock: false,
 };
 
@@ -406,35 +406,42 @@ function calculateNextScheduleDate(currentDate: string, frequency: ScheduleFrequ
   return nextDueDate(currentDate, frequency);
 }
 
+// Medical store defaults. Keep these in step with the inserts in SUPABASE_SETUP.sql.
 const SAMPLE_UNITS: Unit[] = [
-  { id: 'unit-pcs', name: 'Pieces', description: 'Individual pieces' },
-  { id: 'unit-pkt', name: 'Packets', description: 'Packets/Packs' },
-  { id: 'unit-kg', name: 'Kilograms', description: 'Weight in kilograms' },
-  { id: 'unit-ltr', name: 'Liters', description: 'Volume in liters' },
-  { id: 'unit-box', name: 'Boxes', description: 'Box/carton' },
-  { id: 'unit-dozen', name: 'Dozens', description: 'Set of 12 items' },
-  { id: 'unit-gram', name: 'Grams', description: 'Weight in grams' },
-  { id: 'unit-ml', name: 'Milliliters', description: 'Volume in milliliters' },
+  { id: 'unit-tab', name: 'Tablets', description: 'Single tablets (loose)' },
+  { id: 'unit-cap', name: 'Capsules', description: 'Single capsules (loose)' },
+  { id: 'unit-strip', name: 'Strips', description: 'Strip / blister of tablets or capsules' },
+  { id: 'unit-box', name: 'Boxes', description: 'Box / pack' },
+  { id: 'unit-bottle', name: 'Bottles', description: 'Syrup, suspension or drops bottle' },
+  { id: 'unit-tube', name: 'Tubes', description: 'Cream, ointment or gel tube' },
+  { id: 'unit-vial', name: 'Vials / Ampoules', description: 'Injection vial or ampoule' },
+  { id: 'unit-sachet', name: 'Sachets', description: 'Powder sachet (e.g. ORS)' },
+  { id: 'unit-pcs', name: 'Pieces', description: 'Single items (syringes, devices, etc.)' },
 ];
 
 const SAMPLE_CATEGORIES: Category[] = [
-  { id: 'cat-grocery', name: 'Grocery', description: 'Fresh and packaged grocery items' },
-  { id: 'cat-toys-sports', name: 'Toys/Sports', description: 'Toys and sports equipment' },
-  { id: 'cat-cleaning', name: 'Cleaning', description: 'Cleaning supplies and products' },
-  { id: 'cat-fragrances', name: 'Fragrances', description: 'Perfumes and fragrances' },
-  { id: 'cat-cosmetics', name: 'Cosmetics', description: 'Beauty and cosmetic products' },
-  { id: 'cat-food', name: 'Food', description: 'Ready-to-eat food and snacks' },
-  { id: 'cat-detergents', name: 'Detergents', description: 'Laundry and cleaning detergents' },
-  { id: 'cat-frozen', name: 'Frozen Items', description: 'Frozen foods and ice cream' },
+  { id: 'cat_tablets', name: 'Tablets', description: 'Tablets and caplets' },
+  { id: 'cat_capsules', name: 'Capsules', description: 'Capsules' },
+  { id: 'cat_syrups', name: 'Syrups & Suspensions', description: 'Syrups, suspensions and oral liquids' },
+  { id: 'cat_injections', name: 'Injections', description: 'Injections, vials, ampoules and drips' },
+  { id: 'cat_drops', name: 'Drops', description: 'Eye, ear and nose drops' },
+  { id: 'cat_creams', name: 'Creams & Ointments', description: 'Creams, ointments, gels and lotions' },
+  { id: 'cat_inhalers', name: 'Inhalers & Sprays', description: 'Inhalers, nebuliser solutions and sprays' },
+  { id: 'cat_vitamins', name: 'Vitamins & Supplements', description: 'Vitamins, minerals and supplements' },
+  { id: 'cat_baby_care', name: 'Baby Care & Milk', description: 'Baby milk, diapers and baby care' },
+  { id: 'cat_surgical', name: 'Surgical & First Aid', description: 'Syringes, bandages, cotton, gloves' },
+  { id: 'cat_devices', name: 'Medical Devices', description: 'BP monitors, glucometers, thermometers, test strips' },
+  { id: 'cat_personal_care', name: 'Personal Care', description: 'Skin, hair and hygiene products' },
 ];
 
+// Demo items for local mode only. The description holds the formula / generic name.
 const SAMPLE_PRODUCTS: Product[] = [
-  { id: 'prod-1', sku: 'GROC-001', name: 'Organic Coffee', description: '500g ground coffee', categoryId: 'cat-grocery', unitId: 'unit-pkt', costPrice: 1200, sellingPrice: 2200, stockQuantity: 65, lowStockThreshold: 15, expiryDate: '2026-09-15', barcode: '9780201379624', barcodeEnabled: true },
-  { id: 'prod-2', sku: 'GROC-002', name: 'Green Tea Pack', description: '50 tea bags', categoryId: 'cat-grocery', unitId: 'unit-box', costPrice: 600, sellingPrice: 1100, stockQuantity: 3, lowStockThreshold: 10, expiryDate: '2026-12-31', barcode: '9780067234005', barcodeEnabled: true },
-  { id: 'prod-3', sku: 'FOOD-001', name: 'Milk 1L', description: 'Fresh milk', categoryId: 'cat-food', unitId: 'unit-ltr', costPrice: 80, sellingPrice: 150, stockQuantity: 25, lowStockThreshold: 5, expiryDate: '2026-04-02', barcode: '5000157101066', barcodeEnabled: true },
-  { id: 'prod-4', sku: 'FOOD-002', name: 'Bread', description: 'Whole wheat bread', categoryId: 'cat-food', unitId: 'unit-pcs', costPrice: 60, sellingPrice: 120, stockQuantity: 8, lowStockThreshold: 10, expiryDate: '2026-03-28', barcode: '5000275041222', barcodeEnabled: true },
-  { id: 'prod-5', sku: 'FROZEN-001', name: 'Ice Cream', description: 'Vanilla ice cream', categoryId: 'cat-frozen', unitId: 'unit-box', costPrice: 150, sellingPrice: 300, stockQuantity: 12, lowStockThreshold: 5, expiryDate: '2027-01-31', barcode: '0020000028420', barcodeEnabled: true },
-  { id: 'prod-6', sku: 'CLEAN-001', name: 'Dish Soap', description: '500ml dish cleaning liquid', categoryId: 'cat-cleaning', unitId: 'unit-ltr', costPrice: 120, sellingPrice: 200, stockQuantity: 35, lowStockThreshold: 8, barcode: '5901362011915', barcodeEnabled: true },
+  { id: 'prod-1', sku: 'MED-001', name: 'Paracetamol 500mg', description: 'Paracetamol', categoryId: 'cat_tablets', unitId: 'unit-strip', costPrice: 25, sellingPrice: 35, stockQuantity: 120, lowStockThreshold: 20, expiryDate: '2028-06-30', barcode: '8961000000011', barcodeEnabled: true },
+  { id: 'prod-2', sku: 'MED-002', name: 'Amoxicillin 500mg', description: 'Amoxicillin', categoryId: 'cat_capsules', unitId: 'unit-strip', costPrice: 180, sellingPrice: 240, stockQuantity: 40, lowStockThreshold: 10, expiryDate: '2027-08-31', barcode: '8961000000028', barcodeEnabled: true },
+  { id: 'prod-3', sku: 'MED-003', name: 'Cough Syrup 120ml', description: 'Dextromethorphan + Chlorpheniramine', categoryId: 'cat_syrups', unitId: 'unit-bottle', costPrice: 110, sellingPrice: 150, stockQuantity: 6, lowStockThreshold: 10, expiryDate: '2027-01-10', barcode: '8961000000035', barcodeEnabled: true },
+  { id: 'prod-4', sku: 'MED-004', name: 'Multivitamin 30 Tablets', description: 'Multivitamins & Minerals', categoryId: 'cat_vitamins', unitId: 'unit-box', costPrice: 450, sellingPrice: 600, stockQuantity: 15, lowStockThreshold: 5, expiryDate: '2027-11-30', barcode: '8961000000042', barcodeEnabled: true },
+  { id: 'prod-5', sku: 'MED-005', name: 'Antiseptic Cream 20g', description: 'Povidone-Iodine', categoryId: 'cat_creams', unitId: 'unit-tube', costPrice: 90, sellingPrice: 130, stockQuantity: 25, lowStockThreshold: 5, expiryDate: '2026-11-30', barcode: '8961000000059', barcodeEnabled: true },
+  { id: 'prod-6', sku: 'MED-006', name: 'Disposable Syringe 5ml', description: '', categoryId: 'cat_surgical', unitId: 'unit-pcs', costPrice: 12, sellingPrice: 20, stockQuantity: 200, lowStockThreshold: 50, barcode: '8961000000066', barcodeEnabled: true },
 ];
 
 
