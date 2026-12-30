@@ -256,7 +256,7 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
           </div>
           <div className="border rounded-lg overflow-hidden">
             <div className="grid grid-cols-[1fr_70px_60px_70px_120px_90px] gap-2 px-3 py-2 bg-muted/50 text-xs font-medium text-muted-foreground">
-              <span>Product</span>
+              <span>Medicine</span>
               <span className="text-right">Price</span>
               <span className="text-center">Sold</span>
               <span className="text-center">Can return</span>
@@ -361,7 +361,7 @@ function ExchangeForm({ order, onClose, onComplete }: { order: Order; onClose: (
           {newLines.length > 0 && (
             <div className="border rounded-lg overflow-hidden">
               <div className="grid grid-cols-[1fr_110px_90px_70px_90px_36px] gap-2 px-3 py-2 bg-muted/50 text-xs font-medium text-muted-foreground">
-                <span>Product</span>
+                <span>Medicine</span>
                 <span className="text-center">Qty</span>
                 <span className="text-right">Price</span>
                 <span className="text-right">Disc %</span>

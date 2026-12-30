@@ -16,6 +16,9 @@ You need Node.js 20 or newer and a [Supabase](https://supabase.com) account.
 1. Create a new project in the Supabase dashboard.
 2. Open **SQL Editor**, paste the whole of `SUPABASE_SETUP.sql` and click **Run**.
 3. In a new query, run `MULTI_PC_SETUP.sql` the same way. It is safe to run again.
+   A database first set up with the old general store version (it still shows categories like
+   Groceries, Electronics or Clothing): also run `MEDICAL_STORE_DEFAULTS.sql` once to switch to the
+   medical store categories and units.
 4. **Turn off public sign-up:** **Authentication > Sign In / Providers > Email**, switch off
    **Allow new users to sign up** (and keep **Confirm email** on). Staff are added by an admin
    from Settings. The database only accepts logins that have a role, but sign-up should be off as
@@ -77,6 +80,14 @@ code or a built-in address asks for a store code and cannot start in demo mode.
 
 Install, sign in as the admin, and open **Settings** to enter the store name, address, phone, logo,
 tax rate and receipt printer. These print on every receipt.
+
+### Vendor on/off switch (optional)
+
+To be able to turn a client's system off remotely (for example when a payment is overdue), write a
+password at the bottom of `APP_KILL_SWITCH.sql` and run it in the SQL Editor. Then press
+**Ctrl + Shift + F12** (or **Ctrl + Shift + Alt + L**) in the app, type the password and press
+**Turn OFF** or **Turn ON**. While it is off everyone is signed out and nobody can sign in; the data
+stays as it is. Never give the password to the client.
 
 ## Updating
 

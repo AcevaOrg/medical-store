@@ -222,7 +222,7 @@ on conflict (id) do nothing;
 
 update public.store_settings set card_fee_percent = 2 where id = 1;
 
--- Insert default categories
+-- Insert default categories (medical store). Keep in step with SAMPLE_CATEGORIES in StoreContext.tsx.
 insert into public.categories (id, name, description) values
   ('cat-tablets', 'Tablets', 'Tablet medicines'),
   ('cat-capsules', 'Capsules', 'Capsule medicines'),
@@ -236,7 +236,7 @@ insert into public.categories (id, name, description) values
   ('cat-general', 'OTC / General', 'Over the counter and other items')
 on conflict (id) do nothing;
 
--- Insert default units
+-- Insert default units (medical store). Keep in step with SAMPLE_UNITS in StoreContext.tsx.
 insert into public.units (id, name, description) values
   ('unit-pcs', 'Pieces', 'Individual pieces'),
   ('unit-tablet', 'Tablets', 'Single tablets'),
@@ -249,6 +249,28 @@ insert into public.units (id, name, description) values
   ('unit-sachet', 'Sachets', 'Single sachets'),
   ('unit-ml', 'Milliliters', 'Volume in milliliters')
 on conflict (id) do nothing;
+
+-- Earlier versions of this file added general-store categories and units. Remove those defaults
+-- from a database set up with them, but only while no product uses them and they still have their
+-- original name (one the shop renamed or uses is kept). Pieces, Boxes and Milliliters are medical
+-- defaults too, so they stay.
+delete from public.categories c
+using (values
+  ('cat_electronics', 'Electronics'), ('cat_groceries', 'Groceries'), ('cat_clothing', 'Clothing'),
+  ('cat_beverages', 'Beverages'), ('cat_personal_care', 'Personal Care'),
+  ('cat_home_living', 'Home & Living'), ('cat_sports', 'Sports'),
+  ('cat_books', 'Books & Stationery')
+) as old_default(id, name)
+where c.id = old_default.id and c.name = old_default.name
+  and not exists (select 1 from public.products p where p.category_id = c.id);
+
+delete from public.units u
+using (values
+  ('unit-pkt', 'Packets'), ('unit-kg', 'Kilograms'), ('unit-ltr', 'Liters'),
+  ('unit-dozen', 'Dozens'), ('unit-gram', 'Grams')
+) as old_default(id, name)
+where u.id = old_default.id and u.name = old_default.name
+  and not exists (select 1 from public.products p where p.unit_id = u.id);
 
 -- Deleting a product or customer that already appears on sales used to fail in the database
 -- (and the app kept retrying). Sales keep their own copy of the product name/SKU and customer
@@ -486,5 +508,25 @@ create index if not exists idx_suppliers_phone on public.suppliers(phone);
 create index if not exists idx_supplier_purchases_supplier_id on public.supplier_purchases(supplier_id);
 create index if not exists idx_supplier_payment_schedules_supplier_id on public.supplier_payment_schedules(supplier_id);
 create index if not exists idx_supplier_payment_schedules_next_date on public.supplier_payment_schedules(next_payment_date);
+
+-- ============================================================
+-- Table access for signed-in users
+-- ============================================================
+-- Newer Supabase projects no longer give the API roles access to new tables by themselves. Without
+-- these grants every read by the app fails with "permission denied" (the signed-in admin is shown
+-- as a cashier and nothing loads). Every table above has row level security, so the policies still
+-- decide which rows a user can see or change. Nothing is granted to anon (not signed in).
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on all tables in schema public to authenticated;
+grant usage, select on all sequences in schema public to authenticated;
+alter default privileges in schema public grant select, insert, update, delete on tables to authenticated;
+alter default privileges in schema public grant usage, select on sequences to authenticated;
+-- The server-side role the "manage-users" Edge Function uses: without this it can't read
+-- user_roles, so even the admin is refused ("Only an admin can manage users").
+grant usage on schema public to service_role;
+grant all on all tables in schema public to service_role;
+grant all on all sequences in schema public to service_role;
+alter default privileges in schema public grant all on tables to service_role;
+alter default privileges in schema public grant all on sequences to service_role;
 
 -- Next: run MULTI_PC_SETUP.sql (stock movements, ledger-based totals, live updates between PCs).

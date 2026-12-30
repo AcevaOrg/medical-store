@@ -11,6 +11,7 @@ import { ThemeProvider } from "@/contexts/ThemeContext";
 import { AutoBackup } from "@/components/AutoBackup";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { AppLayout } from "@/components/layout/AppLayout";
+import { VendorControlHotkey } from "@/components/VendorControlDialog";
 import Login from "./pages/Login";
 import POSTerminal from "./pages/POSTerminal";
 import Inventory from "./pages/Inventory";
@@ -73,6 +74,7 @@ const App = () => (
                 <AppRoutes />
               </ErrorBoundary>
             </StoreProvider>
+            <VendorControlHotkey />
           </AuthProvider>
         </HashRouter>
       </TooltipProvider>

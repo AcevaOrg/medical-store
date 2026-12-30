@@ -4,7 +4,7 @@ import { packByBarcode } from '@/lib/packs';
 
 /*
  * Product search for the till. The text of every product is lowercased once, and again only when a
- * product is added, deleted or has its name, SKU or barcode changed: a sale changes stock, which
+ * product is added, deleted or has its name, formula, SKU or barcode changed: a sale changes stock, which
  * changes the product list, but must not rebuild the search. Scanning a barcode or SKU is a lookup
  * by id rather than a pass over every product.
  */
@@ -13,6 +13,8 @@ interface SearchEntry {
   id: string;
   name: string;
   sku: string;
+  /** The formula / generic name (kept in the description), e.g. "paracetamol" finds Panadol. */
+  formula: string;
   /** Empty unless barcode scanning is enabled for the product: a disabled barcode is not searched. */
   barcode: string;
 }
@@ -85,6 +87,7 @@ export function buildProductSearchIndex(products: Product[]): ProductSearchIndex
       id: product.id,
       name: product.name.toLowerCase(),
       sku,
+      formula: (product.description || '').toLowerCase(),
       barcode: product.barcodeEnabled ? barcode : '',
     });
     // The first product wins when two share a code, as when the list was searched in order.
@@ -103,11 +106,11 @@ const packCodes = (p: Product) => (p.packs ?? []).map((x) => x.barcode ?? '').jo
 
 const sameSearchFields = (a: Product, b: Product) =>
   a === b ||
-  (a.id === b.id && packCodes(a) === packCodes(b) && a.name === b.name && a.sku === b.sku && a.barcode === b.barcode && a.barcodeEnabled === b.barcodeEnabled);
+  (a.id === b.id && packCodes(a) === packCodes(b) && a.name === b.name && a.description === b.description && a.sku === b.sku && a.barcode === b.barcode && a.barcodeEnabled === b.barcodeEnabled);
 
 /**
  * The index for a new product list: the old one carried over (pointing at the new products) when
- * no product was added, removed or renamed and no SKU or barcode changed, otherwise rebuilt.
+ * no product was added, removed or renamed and no formula, SKU or barcode changed, otherwise rebuilt.
  */
 export function refreshProductSearchIndex(prev: ProductSearchIndex | null, products: Product[]): ProductSearchIndex {
   if (prev && prev.source.length === products.length) {
@@ -123,14 +126,14 @@ export function refreshProductSearchIndex(prev: ProductSearchIndex | null, produ
   return buildProductSearchIndex(products);
 }
 
-/** Products whose name, SKU or (scannable) barcode contains the text, in list order. */
+/** Products whose name, formula, SKU or (scannable) barcode contains the text, in list order. */
 export function searchProducts(index: ProductSearchIndex, query: string): Product[] {
   const q = query.toLowerCase();
   if (!q) return index.products;
   const found: Product[] = [];
   for (let i = 0; i < index.entries.length; i++) {
     const e = index.entries[i];
-    if ((e.barcode !== '' && e.barcode.includes(q)) || e.sku.includes(q) || e.name.includes(q)) {
+    if ((e.barcode !== '' && e.barcode.includes(q)) || e.sku.includes(q) || e.name.includes(q) || e.formula.includes(q)) {
       const product = index.resolve(e.id);
       if (product) found.push(product);
     }

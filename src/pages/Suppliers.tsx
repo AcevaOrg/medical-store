@@ -932,7 +932,7 @@ export default function Suppliers() {
               <CardTitle className="flex items-center gap-2"><ReceiptText className="h-5 w-5" /> Add Purchase or Payment</CardTitle>
               <CardDescription>
                 A purchase adds to what you owe the supplier; a payment to the supplier takes it off. Stock is received
-                from Inventory → Receive Supplier Stock.
+                from Medicines → Receive Supplier Stock.
               </CardDescription>
             </CardHeader>
             <CardContent className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1286,7 +1286,7 @@ export default function Suppliers() {
             {editingLedgerEntry && isStockIntakeEntry(editingLedgerEntry) && (
               <div className="p-3 rounded-md border border-amber-500/30 bg-amber-500/10 text-sm">
                 This entry was made by Receive Supplier Stock. Changing it only changes the supplier's balance; the stock
-                that was received stays as it is (adjust it in Inventory if needed).
+                that was received stays as it is (adjust it in Medicines if needed).
               </div>
             )}
             <div className="grid grid-cols-2 gap-3">
@@ -1376,7 +1376,7 @@ export default function Suppliers() {
                 {deletingLedgerEntry && isStockIntakeEntry(deletingLedgerEntry) && (
                   <p className="text-amber-600">
                     This entry was made by Receive Supplier Stock. Deleting it does not remove the stock that was
-                    received; adjust stock in Inventory if needed.
+                    received; adjust stock in Medicines if needed.
                   </p>
                 )}
                 <p>This action cannot be undone.</p>
@@ -1411,7 +1411,7 @@ export default function Suppliers() {
                   <p>
                     All their purchases and payments ({getSupplierPurchases(deletingSupplier.id).length} ledger entries)
                     and payment schedules ({getSupplierPaymentSchedules(deletingSupplier.id).length}) will be deleted too.
-                    Stock already received stays in Inventory. This action cannot be undone.
+                    Stock already received stays in Medicines. This action cannot be undone.
                   </p>
                 )}
               </div>

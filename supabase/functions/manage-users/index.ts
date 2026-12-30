@@ -60,7 +60,14 @@ Deno.serve(async (req) => {
     return reply({ ok: true });
   }
 
-  const { data: callerRole } = await admin.from('user_roles').select('role').eq('user_id', caller.id).maybeSingle();
+  const { data: callerRole, error: roleError } = await admin
+    .from('user_roles')
+    .select('role')
+    .eq('user_id', caller.id)
+    .maybeSingle();
+  // A database error (e.g. "permission denied" when service_role has no grant on user_roles) is
+  // reported as it is, not as "you are not an admin".
+  if (roleError) return reply({ error: `Could not check your role: ${roleError.message}` }, 500);
   if (callerRole?.role !== 'admin') return reply({ error: 'Only an admin can manage users.' }, 403);
 
   /** True when `userId` is an admin and no other admin would be left. */

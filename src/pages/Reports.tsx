@@ -296,7 +296,7 @@ function SalesProfitTab({
 
   const labelHeader: Record<Exclude<SalesView, 'payment'>, string> = {
     day: 'Date',
-    product: 'Product',
+    product: 'Medicine',
     category: 'Category',
     cashier: 'Cashier',
     supplier: 'Supplier',
@@ -358,7 +358,7 @@ function SalesProfitTab({
       </SelectTrigger>
       <SelectContent>
         <SelectItem value="day">Day by day</SelectItem>
-        <SelectItem value="product">By product</SelectItem>
+        <SelectItem value="product">By medicine</SelectItem>
         <SelectItem value="category">By category</SelectItem>
         <SelectItem value="cashier">By cashier</SelectItem>
         <SelectItem value="supplier">By supplier</SelectItem>
@@ -370,7 +370,7 @@ function SalesProfitTab({
 
   const viewTitle: Record<SalesView, string> = {
     day: 'Daily sales & profit',
-    product: 'Profit by product',
+    product: 'Profit by medicine',
     category: 'Profit by category',
     cashier: 'Sales by cashier',
     supplier: 'Profit by supplier',
@@ -418,7 +418,7 @@ function SalesProfitTab({
             {report.estimatedCostLines > 0 &&
               `${report.estimatedCostLines} sale line(s) are from before cost tracking started, so today's cost price is used and their profit is an estimate. `}
             {report.missingCostLines > 0 &&
-              `${report.missingCostLines} sale line(s) are for deleted products with no known cost (counted as zero cost).`}
+              `${report.missingCostLines} sale line(s) are for deleted medicines with no known cost (counted as zero cost).`}
           </p>
         </div>
       )}
@@ -853,7 +853,7 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
   ];
 
   const columns: ReportColumn<StockRow>[] = [
-    { header: 'Product', value: (r) => r.name },
+    { header: 'Medicine', value: (r) => r.name },
     { header: 'SKU', value: (r) => r.sku },
     { header: 'Category', value: (r) => r.category },
     { header: 'Stock', value: (r) => r.stock, format: 'number' },
@@ -869,7 +869,7 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
   ];
 
   const filterLabels: Record<StockFilter, string> = {
-    all: `All products (${report.rows.length})`,
+    all: `All medicines (${report.rows.length})`,
     low: `Low and out of stock (${report.lowCount + report.outCount})`,
     out: `Out of stock (${report.outCount})`,
     expiring: `Expiring soon (${report.expiringCount})`,
@@ -945,13 +945,13 @@ function StockTab({ asOf, data }: { asOf: string; data: Omit<Parameters<typeof b
         rowKey={(r) => r.id}
         footer={['Total', '', '', sum(rows, (r) => r.stock), '', '', '', costValue, retailValue, '', '', '', '']}
         summary={[
-          ['Products', String(rows.length)],
+          ['Medicines', String(rows.length)],
           ['Value at cost', money(costValue)],
           ['Value at sale price', money(retailValue)],
         ]}
         fileName={`stock-${filter}_${todayLocal()}`}
         toolbar={toolbar}
-        emptyText="No products match this filter"
+        emptyText="No medicines match this filter"
       />
 
       <ReportTable

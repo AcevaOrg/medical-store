@@ -181,7 +181,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
         setIsSubmitting(false);
         return;
       }
-      toast.success('Product updated');
+      toast.success('Medicine updated');
     } else {
       if (data.stockQuantity < 0) return fail('stockQuantity', 'Must be non-negative');
       const saved = addProduct({
@@ -204,7 +204,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
         setIsSubmitting(false);
         return;
       }
-      toast.success('Product created');
+      toast.success('Medicine added');
     }
 
     setIsSubmitting(false);
@@ -222,7 +222,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
               <FormItem>
                 <FormLabel>SKU</FormLabel>
                 <FormControl>
-                  <Input {...field} placeholder="PROD-001" className="font-mono" />
+                  <Input {...field} placeholder="MED-001" className="font-mono" />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -234,9 +234,9 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
             name="name"
             render={({ field }) => (
               <FormItem>
-                <FormLabel>Product Name</FormLabel>
+                <FormLabel>Medicine Name</FormLabel>
                 <FormControl>
-                  <Input {...field} placeholder="Product name" />
+                  <Input {...field} placeholder="e.g., Panadol 500mg" />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -254,7 +254,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
                 <Select onValueChange={field.onChange} defaultValue={field.value}>
                   <FormControl>
                     <SelectTrigger>
-                      <SelectValue placeholder="Select category" />
+                      <SelectValue placeholder="Select type (Tablet, Syrup...)" />
                     </SelectTrigger>
                   </FormControl>
                   <SelectContent>
@@ -301,9 +301,9 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
           name="description"
           render={({ field }) => (
             <FormItem>
-              <FormLabel>Description</FormLabel>
+              <FormLabel>Formula / Generic Name</FormLabel>
               <FormControl>
-                <Textarea {...field} placeholder="Optional description" rows={2} />
+                <Textarea {...field} placeholder="e.g., Paracetamol (optional, lets you search a medicine by its formula)" rows={2} />
               </FormControl>
               <FormMessage />
             </FormItem>
@@ -444,7 +444,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
                 />
               </FormControl>
               <FormLabel className="font-normal cursor-pointer">
-                Enable barcode scanning for this product
+                Enable barcode scanning for this medicine
               </FormLabel>
             </FormItem>
           )}
@@ -464,7 +464,7 @@ export function ProductForm({ product, onSuccess }: ProductFormProps) {
 
         <div className="flex justify-end gap-2 pt-4">
           <Button type="submit" disabled={isSubmitting}>
-            {product ? 'Update Product' : 'Create Product'}
+            {product ? 'Update Medicine' : 'Add Medicine'}
           </Button>
         </div>
       </form>

@@ -224,7 +224,8 @@ export default function POSTerminal() {
     ? products.filter(
         (p) =>
           p.name.toLowerCase().includes(editProductSearch.toLowerCase()) ||
-          p.sku.toLowerCase().includes(editProductSearch.toLowerCase())
+          p.sku.toLowerCase().includes(editProductSearch.toLowerCase()) ||
+          (p.description || '').toLowerCase().includes(editProductSearch.toLowerCase())
       ).slice(0, 5)
     : [];
 
@@ -682,7 +683,7 @@ export default function POSTerminal() {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             onKeyDown={handleSearchKeyDown}
-            placeholder="Scan barcode or search product... (F2)"
+            placeholder="Scan barcode or search medicine / formula... (F2)"
             className="pl-12 h-14 text-lg barcode-input bg-muted/50 border-border/50 focus:border-primary/50 focus:ring-primary/20 rounded-xl shadow-inner transition-all"
           />
         </div>
@@ -750,7 +751,7 @@ export default function POSTerminal() {
             <div className="w-16 h-16 rounded-full bg-muted/50 flex items-center justify-center">
               <Search className="w-8 h-8 opacity-50" />
             </div>
-            <p>No products found for "{searchQuery}"</p>
+            <p>No medicines found for "{searchQuery}"</p>
           </div>
         )}
       </div>
@@ -1007,7 +1008,7 @@ export default function POSTerminal() {
               <Label className="text-sm font-semibold mb-2 block">Items</Label>
               <div className="border rounded-lg overflow-hidden">
                 <div className="grid grid-cols-[1fr_80px_100px_90px_80px_40px] gap-2 px-3 py-2 bg-muted/50 text-xs font-medium text-muted-foreground">
-                  <span>Product</span>
+                  <span>Medicine</span>
                   <span className="text-center">Qty</span>
                   <span className="text-right">Price</span>
                   <span className="text-right">Discount</span>
@@ -1016,7 +1017,7 @@ export default function POSTerminal() {
                 </div>
                 {editItems.length === 0 ? (
                   <div className="text-center text-muted-foreground py-6 text-sm">
-                    No items. Add products below.
+                    No items. Add medicines below.
                   </div>
                 ) : (
                   editItems.map((item, idx) => (
@@ -1125,13 +1126,13 @@ export default function POSTerminal() {
               </div>
             </div>
 
-            {/* Add Product */}
+            {/* Add Medicine */}
             <div className="relative">
-              <Label className="text-sm font-semibold mb-1 block">Add Product</Label>
+              <Label className="text-sm font-semibold mb-1 block">Add Medicine</Label>
               <Input
                 value={editProductSearch}
                 onChange={(e) => setEditProductSearch(e.target.value)}
-                placeholder="Search products to add..."
+                placeholder="Search medicines to add..."
                 className="h-9 text-sm"
               />
               {editFilteredProducts.length > 0 && (

@@ -107,7 +107,7 @@ export function QuickAddModal({ open, onOpenChange }: QuickAddModalProps) {
           )}
 
           {sku && !foundProduct && (
-            <p className="text-sm text-destructive">Product not found</p>
+            <p className="text-sm text-destructive">Medicine not found</p>
           )}
 
           <div className="space-y-2">

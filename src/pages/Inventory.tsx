@@ -191,6 +191,15 @@ export default function Inventory() {
             <ArrowUpDown className="ml-2 h-3 w-3" />
           </Button>
         ),
+        // The formula (kept in the description field) is shown under the name.
+        cell: ({ row }) => (
+          <div className="flex flex-col">
+            <span>{row.original.name}</span>
+            {row.original.description && (
+              <span className="text-[11px] text-muted-foreground line-clamp-1">{row.original.description}</span>
+            )}
+          </div>
+        ),
       },
       {
         accessorKey: 'categoryId',
@@ -356,10 +365,12 @@ export default function Inventory() {
       rowSelection,
     },
     onSortingChange: setSorting,
-    // Search only name, SKU and barcode (the default looks at every column, so "100" matched prices).
+    // Search looks at the name, formula, SKU, barcode and category once per row (the default looks
+    // at every column, so "100" matched prices).
+    getColumnCanGlobalFilter: (column) => column.id === 'name',
     globalFilterFn: (row, _columnId, filterValue: string) => {
       const p = row.original;
-      const hay = `${p.name} ${p.sku} ${p.barcode ?? ''}`.toLowerCase();
+      const hay = `${p.name} ${p.description ?? ''} ${p.sku} ${p.barcode ?? ''} ${getCategoryName(p.categoryId)}`.toLowerCase();
       return String(filterValue)
         .toLowerCase()
         .split(/\s+/)
@@ -485,9 +496,9 @@ export default function Inventory() {
     <div className="p-6">
       <div className="flex flex-wrap items-start justify-between gap-4 mb-6">
         <div>
-          <h1 className="text-2xl font-semibold text-foreground">Inventory</h1>
+          <h1 className="text-2xl font-semibold text-foreground">Medicines</h1>
           <p className="text-sm text-muted-foreground">
-            Manage your product catalog and stock levels
+            Manage your medicines, stock levels and expiry dates
           </p>
         </div>
         <div className="flex flex-wrap justify-end gap-2">
@@ -543,12 +554,12 @@ export default function Inventory() {
             <DialogTrigger asChild>
               <Button>
                 <Plus className="w-4 h-4 mr-2" />
-                Add Product
+                Add Medicine
               </Button>
             </DialogTrigger>
             <DialogContent className="max-w-lg">
               <DialogHeader>
-                <DialogTitle>Add New Product</DialogTitle>
+                <DialogTitle>Add New Medicine</DialogTitle>
               </DialogHeader>
               <ProductForm onSuccess={() => setIsAddDialogOpen(false)} />
             </DialogContent>
@@ -560,7 +571,7 @@ export default function Inventory() {
         <div className="relative flex-1 max-w-sm">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
           <Input
-            placeholder="Search by SKU or name..."
+            placeholder="Search by name, formula, SKU or barcode..."
             value={globalFilter}
             onChange={(e) => setGlobalFilter(e.target.value)}
             className="pl-10"
@@ -594,7 +605,7 @@ export default function Inventory() {
           </Button>
         )}
         <span className="text-sm text-muted-foreground ml-auto">
-          {table.getFilteredRowModel().rows.length} products
+          {table.getFilteredRowModel().rows.length} medicines
         </span>
       </div>
 
@@ -627,7 +638,7 @@ export default function Inventory() {
             ) : (
               <TableRow>
                 <TableCell colSpan={columns.length} className="h-24 text-center">
-                  No products found.
+                  No medicines found.
                 </TableCell>
               </TableRow>
             )}
@@ -672,11 +683,11 @@ export default function Inventory() {
         </div>
       </div>
 
-      {/* Edit Product Dialog */}
+      {/* Edit Medicine Dialog */}
       <Dialog open={!!editingProduct} onOpenChange={() => setEditingProduct(null)}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
-            <DialogTitle>Edit Product</DialogTitle>
+            <DialogTitle>Edit Medicine</DialogTitle>
           </DialogHeader>
           {editingProduct && (
             <ProductForm
@@ -710,7 +721,7 @@ export default function Inventory() {
           <DialogHeader>
             <DialogTitle>Manage Categories</DialogTitle>
             <DialogDescription>
-              Add, edit, or delete product categories
+              Medicine types such as Tablets, Syrups and Injections
             </DialogDescription>
           </DialogHeader>
           
@@ -722,7 +733,7 @@ export default function Inventory() {
                 <Input
                   value={categoryForm.name}
                   onChange={(e) => setCategoryForm({ ...categoryForm, name: e.target.value })}
-                  placeholder="Enter category name"
+                  placeholder="e.g., Tablets"
                 />
               </div>
               <div className="space-y-2">
@@ -761,7 +772,7 @@ export default function Inventory() {
                 <TableRow>
                   <TableHead>Name</TableHead>
                   <TableHead>Description</TableHead>
-                  <TableHead className="text-center">Products</TableHead>
+                  <TableHead className="text-center">Medicines</TableHead>
                   <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
@@ -818,13 +829,13 @@ export default function Inventory() {
             <AlertDialogTitle>Delete Category</AlertDialogTitle>
             <AlertDialogDescription>
               {deleteCategoryProductCount > 0
-                ? `${deleteCategoryProductCount} product${deleteCategoryProductCount === 1 ? '' : 's'} still use "${getCategoryName(deleteCategoryId || '')}". Choose a category to move ${deleteCategoryProductCount === 1 ? 'it' : 'them'} to, then the category is deleted.`
+                ? `${deleteCategoryProductCount} medicine${deleteCategoryProductCount === 1 ? '' : 's'} still use "${getCategoryName(deleteCategoryId || '')}". Choose a category to move ${deleteCategoryProductCount === 1 ? 'it' : 'them'} to, then the category is deleted.`
                 : `Are you sure you want to delete "${getCategoryName(deleteCategoryId || '')}"? This action cannot be undone.`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           {deleteCategoryProductCount > 0 && (
             <div className="space-y-2">
-              <Label>Move products to</Label>
+              <Label>Move medicines to</Label>
               <Select value={replacementCategoryId} onValueChange={setReplacementCategoryId}>
                 <SelectTrigger>
                   <SelectValue placeholder="Select category" />
@@ -840,7 +851,7 @@ export default function Inventory() {
                 </SelectContent>
               </Select>
               {categories.length < 2 && (
-                <p className="text-xs text-muted-foreground">Add another category first, then move the products to it.</p>
+                <p className="text-xs text-muted-foreground">Add another category first, then move the medicines to it.</p>
               )}
             </div>
           )}
@@ -851,7 +862,7 @@ export default function Inventory() {
               disabled={deleteCategoryProductCount > 0 && !replacementCategoryId}
               className="bg-destructive hover:bg-destructive/90"
             >
-              {deleteCategoryProductCount > 0 ? 'Move Products & Delete' : 'Delete'}
+              {deleteCategoryProductCount > 0 ? 'Move Medicines & Delete' : 'Delete'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -862,12 +873,12 @@ export default function Inventory() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              Delete {bulkDeleteIds?.length ?? 0} product{bulkDeleteIds?.length === 1 ? '' : 's'}?
+              Delete {bulkDeleteIds?.length ?? 0} medicine{bulkDeleteIds?.length === 1 ? '' : 's'}?
             </AlertDialogTitle>
             <AlertDialogDescription asChild>
               <div className="space-y-2">
                 <p>
-                  Sales history is kept: past bills and reports still show the product name and SKU.
+                  Sales history is kept: past bills and reports still show the medicine name and SKU.
                 </p>
                 {bulkDeleteWithStock > 0 && (
                   <p className="text-amber-600">

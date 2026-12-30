@@ -86,7 +86,7 @@ export function ReceiveSupplierStockModal({
   const addItemByProductId = (productId: string) => {
     const product = products.find((p) => p.id === productId);
     if (!product) {
-      toast.error('Product not found');
+      toast.error('Medicine not found');
       return;
     }
 
@@ -123,7 +123,7 @@ export function ReceiveSupplierStockModal({
       products.find((p) => p.barcode && p.barcode.toLowerCase() === query);
 
     if (!matchedProduct) {
-      toast.error('No product matched this SKU/barcode');
+      toast.error('No medicine matched this SKU/barcode');
       return;
     }
 
@@ -171,7 +171,7 @@ export function ReceiveSupplierStockModal({
     for (const item of items) {
       const product = products.find((p) => p.id === item.productId);
       if (!product) {
-        toast.error('Please select a valid product for each row');
+        toast.error('Please select a valid medicine for each row');
         return;
       }
 
@@ -315,12 +315,12 @@ export function ReceiveSupplierStockModal({
                 items.map((item, index) => (
                   <div key={`${item.productId}-${index}`} className="grid grid-cols-12 gap-2 items-end border rounded-md p-2">
                     <div className="col-span-4 space-y-1">
-                      <Label className="text-xs">Product</Label>
+                      <Label className="text-xs">Medicine</Label>
                       <ProductPicker
                         products={products}
                         value={item.productId}
                         onChange={(id) => updateItem(index, 'productId', id)}
-                        label={`Product row ${index + 1}`}
+                        label={`Medicine row ${index + 1}`}
                       />
                     </div>
                     <div className="col-span-2 space-y-1">

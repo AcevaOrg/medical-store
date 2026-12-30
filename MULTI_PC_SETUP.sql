@@ -344,6 +344,15 @@ begin
 end;
 $$;
 
+-- Table access for signed-in users, for the tables this file adds (newer Supabase projects don't
+-- grant it by themselves; row level security above still decides which rows). Nothing for anon.
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on all tables in schema public to authenticated;
+grant usage, select on all sequences in schema public to authenticated;
+grant usage on schema public to service_role;
+grant all on all tables in schema public to service_role;
+grant all on all sequences in schema public to service_role;
+
 -- ---------------------------------------------------------------------------
 -- 7. Supplier batches (database version 5)
 -- ---------------------------------------------------------------------------

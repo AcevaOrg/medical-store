@@ -38,6 +38,11 @@ describe('searchProducts', () => {
     expect(searchProducts(index, '').map((p) => p.id)).toEqual(['1', '2', '3', '4']);
   });
 
+  it('finds a medicine by its formula / generic name (kept in the description)', () => {
+    const withFormula = buildProductSearchIndex([{ ...products[0], description: 'Paracetamol' }, products[1]]);
+    expect(searchProducts(withFormula, 'PARACET').map((p) => p.id)).toEqual(['1']);
+  });
+
   it('gives the same answer as the filter it replaces', () => {
     for (const q of ['', 'a', 'PAN', 'pan-', '89', '8902', 'xyz', ' ', 'mg', 'augmentin']) {
       expect(searchProducts(index, q)).toEqual(originalFilter(products, q));
@@ -85,5 +90,13 @@ describe('refreshProductSearchIndex', () => {
     expect(searchProducts(renamed, 'extra')).toHaveLength(1);
     const added = refreshProductSearchIndex(renamed, [make('1', 'Panadol Extra', 10), make('2', 'Brufen', 1)]);
     expect(searchProducts(added, 'brufen')).toHaveLength(1);
+  });
+
+  it('is rebuilt when the formula changes', () => {
+    const a = refreshProductSearchIndex(null, [{ ...make('1', 'Panadol', 10), description: 'Paracetamol' }]);
+    const changed = refreshProductSearchIndex(a, [{ ...make('1', 'Panadol', 10), description: 'Acetaminophen' }]);
+    expect(changed.entries).not.toBe(a.entries);
+    expect(searchProducts(changed, 'acetamin')).toHaveLength(1);
+    expect(searchProducts(changed, 'paracet')).toHaveLength(0);
   });
 });

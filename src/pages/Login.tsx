@@ -200,7 +200,7 @@ export default function Login() {
     void hasLocalShopData().then((has) => setCanChangeStore(!has));
   }, []);
   const [focusedField, setFocusedField] = useState<string | null>(null);
-  const { login, resetPassword } = useAuth();
+  const { login, resetPassword, appBlockedMessage, refreshAppStatus } = useAuth();
   const { theme, toggle } = useTheme();
   const isDark = theme === 'dark';
   const navigate = useNavigate();
@@ -218,6 +218,11 @@ export default function Login() {
     return () => clearTimeout(t);
   }, []);
 
+  // Show straight away if the vendor has blocked the system.
+  useEffect(() => {
+    void refreshAppStatus();
+  }, [refreshAppStatus]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -228,6 +233,9 @@ export default function Login() {
     if (success) {
       toast.success('Welcome back!');
       navigate('/pos');
+    } else if (!(await refreshAppStatus().catch(() => true))) {
+      // Blocked by the vendor: the notice above the form explains it.
+      setError('');
     } else {
       setError('Invalid email or password');
     }
@@ -318,7 +326,7 @@ export default function Login() {
           </h1>
 
           <p className="lg-hero-tagline">
-            Point of Sale System
+            Medical Store Point of Sale
           </p>
 
           {/* Typing animation */}
@@ -383,8 +391,16 @@ export default function Login() {
             </p>
           </div>
 
+          {/* Blocked by the vendor */}
+          {appBlockedMessage && (
+            <div className="lg-error" role="alert">
+              <Lock className="lg-error-icon" />
+              <span>{appBlockedMessage}</span>
+            </div>
+          )}
+
           {/* Error */}
-          {error && (
+          {error && !appBlockedMessage && (
             <div className="lg-error">
               <AlertCircle className="lg-error-icon" />
               <span>{error}</span>
