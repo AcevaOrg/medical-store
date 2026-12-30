@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { KeyRound, Loader2, Power, PowerOff, RefreshCw } from 'lucide-react';
-import { supabase } from '@/lib/supabase';
+import { supabase, CLOUD_URL } from '@/lib/supabase';
 import { useAuth } from '@/contexts/useAuth';
 import {
   Dialog,
@@ -23,7 +23,8 @@ import { Textarea } from '@/components/ui/textarea';
 // the client nothing.
 // ============================================================
 
-const IS_LOCAL_MODE = !import.meta.env.VITE_SUPABASE_URL;
+// Same connection as the rest of the app: a store code or the address built in from .env.
+const IS_LOCAL_MODE = !CLOUD_URL;
 const MIN_PASSWORD_LENGTH = 6;
 
 type Status = { isEnabled: boolean; message: string; updatedAt: string | null };

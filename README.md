@@ -81,6 +81,11 @@ code or a built-in address asks for a store code and cannot start in demo mode.
 Install, sign in as the admin, and open **Settings** to enter the store name, address, phone, logo,
 tax rate and receipt printer. These print on every receipt.
 
+The app asks for the email and password every time it starts. Without internet, only the last person
+who signed in on that PC while online can sign in (their password is checked against a salted hash
+saved at that sign-in; the password itself is not stored). Signing out, a vendor block or a removed
+role ends that. So sign every PC in once while online, with the person who will usually open it.
+
 ### Vendor on/off switch (optional)
 
 To be able to turn a client's system off remotely (for example when a payment is overdue), write a
