@@ -237,7 +237,8 @@ export default function Login() {
       // Blocked by the vendor: the notice above the form explains it.
       setError('');
     } else {
-      setError('Invalid email or password');
+      // Offline, the reason (wrong password, or not the last person signed in here) is in the message.
+      setError(navigator.onLine ? 'Invalid email or password' : 'Could not sign in without internet. See the message.');
     }
 
     setIsLoading(false);

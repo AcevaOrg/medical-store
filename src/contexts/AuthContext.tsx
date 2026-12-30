@@ -4,6 +4,14 @@ import { createClient, type User as SupabaseAuthUser } from '@supabase/supabase-
 import { supabase, CLOUD_URL, CLOUD_ANON_KEY } from '@/lib/supabase';
 import { toast } from 'sonner';
 import { AuthContext } from './AuthContextValue';
+import {
+  checkOfflineVerifier,
+  clearOfflineVerifier,
+  loadOfflineVerifier,
+  makeOfflineVerifier,
+  saveOfflineVerifier,
+  storedSessionUserId,
+} from '@/lib/offlineLogin';
 
 export interface AuthContextType {
   user: User | null;
@@ -91,8 +99,9 @@ function saveLocalUsers(users: UserCredentials[]) {
 
 // ============================================================
 // Saved profile
-// The signed-in user is remembered on this PC until they sign out, so the app can
-// reopen (even without internet) without asking the server who they are.
+// The last signed-in user's profile is remembered on this PC until they sign out. The app still
+// asks for the password on every start; without internet, that user's password is checked against
+// the hash saved at their last online sign-in (lib/offlineLogin) and the app opens from this profile.
 // ============================================================
 const CACHED_PROFILE_KEY = 'pos_cached_profile_v1';
 
@@ -117,6 +126,8 @@ function clearCachedProfile() {
   try {
     localStorage.removeItem(CACHED_PROFILE_KEY);
   } catch { /* ignore */ }
+  // Whoever loses the saved profile (sign-out, vendor block, no role) must not sign in offline either.
+  clearOfflineVerifier();
 }
 
 function cachedRoleFor(userId: string): UserRole | null {
@@ -243,11 +254,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const currentUserRef = useRef<User | null>(null);
   /** Set when the last profile load found a login with no access, so `login` can report it. */
   const accessDeniedRef = useRef(false);
+  /**
+   * Becomes true once someone types their password in this run of the app. Until then the saved
+   * session (kept for syncing) must not open the app, not even when it refreshes in the background.
+   */
+  const unlockedRef = useRef(false);
 
   // Vendor block: end this PC's session and show why. Called from every path that lets someone
   // in (sign-in, reopening the app, token refresh) and from the periodic check below.
   const blockSession = useCallback((message: string) => {
     accessDeniedRef.current = true;
+    unlockedRef.current = false;
     setAppBlockedMessage(message);
     toast.error(message, { id: 'app-blocked' });
     clearCachedProfile();
@@ -302,6 +319,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
    */
   const denyAccess = useCallback((reason: string) => {
     accessDeniedRef.current = true;
+    unlockedRef.current = false;
     toast.error(reason, { duration: 12000 });
     clearCachedProfile();
     setUser(null);
@@ -461,63 +479,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    // Open straight from the saved profile (works offline); the checks below confirm it.
-    const cached = readCachedProfile();
-    if (cached) {
-      setUser(cached);
-      setIsLoading(false);
-    }
-
-    const endSession = () => {
-      clearCachedProfile();
-      clearStoredSupabaseSession();
-      setUser(null);
-      setIsLoading(false);
-    };
-
-    const checkSession = async () => {
-      if (!cached) setIsLoading(true);
-      try {
-        const { data: { session }, error } = await withTimeout(
-          supabase.auth.getSession(),
-          SESSION_REQUEST_TIMEOUT_MS,
-          'Auth session request timed out'
-        );
-
-        if (error) {
-          if (isNetworkLikeError(error) || !navigator.onLine) {
-            // Can't reach the server: stay signed in from the saved profile.
-            setIsLoading(false);
-            return;
-          }
-          // The server rejected the stored session (e.g. revoked): sign out for real.
-          console.error('Auth session error:', error);
-          endSession();
-          return;
-        }
-
-        if (session?.user) {
-          // Also checks the vendor block switch and signs out if the system is blocked.
-          await loadUserProfile(session.user.id, session.user.email!, session.user);
-        } else if (cached && !navigator.onLine) {
-          setIsLoading(false);
-        } else {
-          endSession();
-        }
-      } catch (err) {
-        // Timeout or no connection: keep working from the saved profile.
-        const message = err instanceof Error ? err.message : String(err);
-        console.warn('Could not verify the session (offline?):', message);
-        setIsLoading(false);
-      }
-    };
-
-    void checkSession();
+    // Every start of the app opens on the login screen: the saved session is not enough to get in.
+    // It stays on this PC only so that a sign-in without internet (see login) can upload once the
+    // connection is back. Signing in checks the vendor block switch and the role (loadUserProfile).
+    setIsLoading(false);
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (event === 'INITIAL_SESSION') return;
 
       if (session?.user) {
+        // A background token refresh before anyone typed a password in this run must not open
+        // the app. (`login` loads the profile itself once the password is accepted.)
+        if (!unlockedRef.current) return;
+
         const existingUser = currentUserRef.current;
 
         // Only trigger global loading if we don't have a user yet, or if the user changed.
@@ -530,6 +504,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         await loadUserProfile(session.user.id, session.user.email!, session.user);
       } else {
+        unlockedRef.current = false;
         clearCachedProfile();
         setUser(null);
         setIsLoading(false);
@@ -606,19 +581,31 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     // SUPABASE MODE
     try {
-      // Sign-in is the one step that needs internet. (Auto refresh is stopped after an offline sign-out.)
+      // Without internet the server cannot check the password: try the offline sign-in at once.
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return await offlineLogin(email, password);
+
+      // (Auto refresh is stopped after an offline sign-out.)
       void supabase.auth.startAutoRefresh();
       const { data, error } = await supabase.auth.signInWithPassword({ email, password });
 
       if (error) {
+        if (isNetworkLikeError(error)) return await offlineLogin(email, password);
         toast.error(error.message);
         return false;
       }
 
       if (data?.user) {
+        unlockedRef.current = true;
         await loadUserProfile(data.user.id, data.user.email || email, data.user);
         // A login with no role, or a system blocked by the vendor, was already told why and signed out.
-        if (accessDeniedRef.current) return false;
+        if (accessDeniedRef.current) {
+          unlockedRef.current = false;
+          return false;
+        }
+        // Lets this person sign in on this PC again during an internet outage (the password itself
+        // is not stored, only a salted hash of it).
+        const verifier = await makeOfflineVerifier(data.user.id, data.user.email || email, password).catch(() => null);
+        if (verifier && !accessDeniedRef.current) saveOfflineVerifier(verifier);
       } else {
         toast.error('Login succeeded but no user session was returned.');
         return false;
@@ -626,29 +613,50 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       return true;
     } catch (err) {
-      const rawMessage =
-        err instanceof Error ? err.message : typeof err === 'string' ? err : JSON.stringify(err);
-      const message = rawMessage.toLowerCase();
-      const isNetworkError =
-        message.includes('failed to fetch') ||
-        message.includes('networkerror') ||
-        message.includes('err_name_not_resolved') ||
-        message.includes('name_not_resolved');
-
-      if (isNetworkError) {
-        // Signing in is the one step that needs internet; say which problem it is.
-        toast.error(
-          typeof navigator !== 'undefined' && !navigator.onLine
-            ? 'No internet connection. You need to be online to sign in.'
-            : 'Cannot reach the server. Check the internet connection and that the Supabase project is running.'
-        );
-      } else {
-        toast.error('Login failed. Please try again.');
-      }
+      if (isNetworkLikeError(err)) return await offlineLogin(email, password);
+      toast.error('Login failed. Please try again.');
       return false;
     } finally {
       setIsLoading(false);
     }
+  };
+
+  /**
+   * Sign-in when the server cannot be reached. Only the last person who signed in on this PC while
+   * online can do it, with the same password: their saved profile, the hash of their password and
+   * their saved session (which uploads the offline work later) must all belong to the same login.
+   */
+  const offlineLogin = async (email: string, password: string): Promise<boolean> => {
+    const cached = readCachedProfile();
+    const verifier = loadOfflineVerifier();
+    const sessionUserId = storedSessionUserId();
+    const usable =
+      !!cached && !!verifier && cached.id === verifier.userId && cached.id === sessionUserId &&
+      cached.email.trim().toLowerCase() === email.trim().toLowerCase();
+
+    if (!usable) {
+      const problem =
+        typeof navigator !== 'undefined' && !navigator.onLine
+          ? 'No internet connection.'
+          : 'Cannot reach the server (check the internet connection and that the Supabase project is running).';
+      toast.error(
+        `${problem} Without a connection, only the last person who signed in on this PC can sign in.`,
+        { duration: 10000 }
+      );
+      return false;
+    }
+    if (!(await checkOfflineVerifier(verifier, email, password))) {
+      toast.error('Invalid email or password');
+      return false;
+    }
+
+    unlockedRef.current = true;
+    accessDeniedRef.current = false;
+    setUser(cached);
+    toast.warning('Signed in without internet. Sales are saved on this PC and upload when the connection is back.', {
+      duration: 8000,
+    });
+    return true;
   };
 
   // ----------------------------------------------------------
@@ -657,7 +665,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = async () => {
     // Clear any on-screen messages (e.g. a sync in progress) so none are left over on the login screen.
     toast.dismiss();
-    // Forget the saved profile first so the app can never reopen as this user after sign-out.
+    // Forget the saved profile (and the offline sign-in) first so the app can never reopen as this
+    // user after sign-out.
+    unlockedRef.current = false;
     clearCachedProfile();
     setUser(null);
 
