@@ -223,7 +223,12 @@ on conflict (id) do nothing;
 update public.store_settings set card_fee_percent = 2 where id = 1;
 
 -- Insert default categories (medical store). Keep in step with SAMPLE_CATEGORIES in StoreContext.tsx.
-insert into public.categories (id, name, description) values
+-- Only for a store with no medical categories yet (a new database, or one set up with the old
+-- general-store defaults). A store that already has them, from this or an earlier version, keeps
+-- its own list, and a name the store already has is never added twice (names are not unique here).
+insert into public.categories (id, name, description)
+select v.id, v.name, v.description
+from (values
   ('cat-tablets', 'Tablets', 'Tablet medicines'),
   ('cat-capsules', 'Capsules', 'Capsule medicines'),
   ('cat-syrups', 'Syrups & Suspensions', 'Liquid oral medicines'),
@@ -234,9 +239,13 @@ insert into public.categories (id, name, description) values
   ('cat-baby', 'Baby Care', 'Baby food and care'),
   ('cat-personal', 'Personal Care', 'Hygiene and personal care'),
   ('cat-general', 'OTC / General', 'Over the counter and other items')
+) as v(id, name, description)
+where not exists (select 1 from public.categories c where lower(c.name) = 'tablets')
+  and not exists (select 1 from public.categories c where lower(c.name) = lower(v.name))
 on conflict (id) do nothing;
 
 -- Insert default units (medical store). Keep in step with SAMPLE_UNITS in StoreContext.tsx.
+-- A unit whose id or name the store already has is skipped (an earlier version used other ids).
 insert into public.units (id, name, description) values
   ('unit-pcs', 'Pieces', 'Individual pieces'),
   ('unit-tablet', 'Tablets', 'Single tablets'),
@@ -248,7 +257,7 @@ insert into public.units (id, name, description) values
   ('unit-vial', 'Vials/Ampoules', 'Injections'),
   ('unit-sachet', 'Sachets', 'Single sachets'),
   ('unit-ml', 'Milliliters', 'Volume in milliliters')
-on conflict (id) do nothing;
+on conflict do nothing;
 
 -- Earlier versions of this file added general-store categories and units. Remove those defaults
 -- from a database set up with them, but only while no product uses them and they still have their
@@ -257,8 +266,7 @@ on conflict (id) do nothing;
 delete from public.categories c
 using (values
   ('cat_electronics', 'Electronics'), ('cat_groceries', 'Groceries'), ('cat_clothing', 'Clothing'),
-  ('cat_beverages', 'Beverages'), ('cat_personal_care', 'Personal Care'),
-  ('cat_home_living', 'Home & Living'), ('cat_sports', 'Sports'),
+  ('cat_beverages', 'Beverages'), ('cat_home_living', 'Home & Living'), ('cat_sports', 'Sports'),
   ('cat_books', 'Books & Stationery')
 ) as old_default(id, name)
 where c.id = old_default.id and c.name = old_default.name
